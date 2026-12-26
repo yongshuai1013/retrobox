@@ -3923,7 +3923,34 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * and jemalloc's extent reuse already handles; MAP_FIXED
          * over a kept range replaces it as usual.  Once the
          * verdict is in, either restore plain munmap or teach
-         * the bump allocator a free list of kept ranges. */
+         * the bump allocator a free list of kept ranges.
+         *
+         * That outcome is now in: path=arena-anon-dontneed -> 0
+         * and jemalloc still prints "Error in munmap(): Success"
+         * x4, so the host munmap semantics are exonerated and the
+         * suspect is the return-value path between this handler
+         * and the guest wrapper.  Through a bionic aarch64 stub
+         * (mov x8,#215; svc; cmn x0,#4096; cneg/b.hi to
+         * __set_errno_internal) errno 0 with a nonzero return
+         * means x0 after the svc was positive — most simply the
+         * original addr, i.e. the writeback never landed or was
+         * overwritten.  Static reading still shows no overwrite
+         * (r[0] = res, pc += 4, reassert does not touch uc, the
+         * trampoline epilogue writes only below the sigframe),
+         * so add the discriminant instead of guessing: log
+         * x0_before here, the instruction words around pc (is
+         * this really the bionic stub, or an inlined/other
+         * wrapper whose post-svc check differs?), and r[0]/pc
+         * pre/post writeback and final at done: below.  Reading
+         * the verdict: final r0=0 with stub-shaped insns and
+         * jemalloc still erroring exonerates the handler
+         * writeback — what remains is sigreturn restoring a
+         * stale x0, the failing munmap being a different,
+         * untrapped call, or the errno/strerror print path;
+         * final r0 != 0 localises the overwrite inside the
+         * handler by which of pre/post/final first differs;
+         * non-stub insns kill the wrapper assumption.  Remove
+         * these lines with the rest of the bisect. */
         uintptr_t addr = (uintptr_t)r[0];
         size_t len = (size_t)r[1];
         const char *path;
@@ -3961,6 +3988,35 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                (unsigned long)uc->uc_mcontext.pc,
                (unsigned long)rb_trace[trace_slot].lr,
                (unsigned long)rb_arena_next);
+        {
+            /* x0_before is still the guest addr here: nothing in
+             * this case writes r[0]; the generic writeback below
+             * is the first store.  Peek pc-4..pc+12 via
+             * /proc/self/mem (rb_peek's road: pread returns -EIO
+             * instead of faulting in-handler, and process_vm_readv
+             * is on the host app seccomp blocklist).  Debug-gated
+             * so quiet mode keeps zero behaviour change. */
+            unsigned int insn[5] = { 0, 0, 0, 0, 0 };
+            long peeked = -1;
+            uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+            if (rb_debug_on && pc >= 4) {
+                long mfd = HOST_CALL(__NR_openat, AT_FDCWD,
+                                     (long)"/proc/self/mem",
+                                     O_RDONLY, 0, 0, 0);
+                if (mfd >= 0) {
+                    peeked = HOST_CALL(__NR_pread64, mfd, (long)insn,
+                                       (long)sizeof(insn),
+                                       (long)(pc - 4), 0, 0);
+                    HOST_CALL(__NR_close, mfd, 0, 0, 0, 0, 0);
+                }
+            }
+            rb_log("munmap writeback: x0_before=%lx res=%ld pc=%lx "
+                   "lr=%lx uc=%p peeked=%ld "
+                   "insn[pc-4..pc+12]=%08x %08x %08x %08x %08x",
+                   (unsigned long)r[0], res, (unsigned long)pc,
+                   (unsigned long)r[30], (void *)uc, peeked,
+                   insn[0], insn[1], insn[2], insn[3], insn[4]);
+        }
         break;
     }
 #endif
@@ -4013,10 +4069,32 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                           (unsigned long)rb_trace[trace_slot].lr);
         if (tn > 0) HOST_CALL(__NR_write, 2, (long)tb, (long)tn, 0, 0, 0);
     }
+#ifdef __NR_munmap
+    if (nr == __NR_munmap)
+        rb_log("munmap writeback: pre r0=%lx res=%ld pc=%lx",
+               (unsigned long)r[0], res,
+               (unsigned long)uc->uc_mcontext.pc);
+#endif
     r[0] = res;
     uc->uc_mcontext.pc += 4;   /* skip the svc instruction */
+#ifdef __NR_munmap
+    if (nr == __NR_munmap)
+        rb_log("munmap writeback: post r0=%lx pc=%lx",
+               (unsigned long)r[0],
+               (unsigned long)uc->uc_mcontext.pc);
+#endif
 done:
     rb_reassert_host_altstack();
+#ifdef __NR_munmap
+    /* Last handler touch before the trampoline returns into
+     * sigreturn: re-read uc so an overwrite anywhere between
+     * the writeback and here shows up as final != post.  The
+     * execve goto-done paths have nr != munmap and stay quiet. */
+    if (nr == __NR_munmap)
+        rb_log("munmap writeback: final r0=%lx pc=%lx uc=%p",
+               (unsigned long)r[0],
+               (unsigned long)uc->uc_mcontext.pc, (void *)uc);
+#endif
     __asm__ volatile("msr tpidr_el0, %0" :: "r"(saved_tpidr) : "memory");
 }
 

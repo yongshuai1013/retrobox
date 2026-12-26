@@ -137,8 +137,19 @@ const unsigned char *QemuPipeStream::readFully(void *buf, size_t len)
     //DBG(">> QemuPipeStream::readFully %d\n", len);
     if (!valid()) return NULL;
     if (!buf) {
-        if (len>0) ERR("QemuPipeStream::readFully failed, buf=NULL, len %d", len);
-        return NULL;  // do not allow NULL buf in that implementation
+        // A NULL out-parameter (e.g. glGetProgramInfoLog's length) still
+        // has len response bytes on the wire.  Returning without
+        // consuming them desyncs the stream: every later readback
+        // returns the previous response's tail.  Read and discard.
+        char scratch[256];
+        size_t res = len;
+        while (res > 0) {
+            size_t chunk = res < sizeof(scratch) ? res : sizeof(scratch);
+            if (!readFully(scratch, chunk))
+                return NULL;
+            res -= chunk;
+        }
+        return NULL;
     }
     size_t res = len;
     while (res > 0) {

@@ -146,11 +146,18 @@ glGetProgramiv
 
 
 #void glGetProgramInfoLog(GLuint program, GLsizei bufsize, GLsizei *length, GLchar *infolog)
+# length must be nullAllowed (as in glGetShaderInfoLog below): HWUI/SF
+# pass NULL on link failure, and without it the encoder readback(NULL, 4)
+# consumed nothing, leaving 4 response bytes in the stream.  Every later
+# readback then returned the previous response's tail -- attrib/uniform
+# locations came back as stale buffer bytes (e.g. " tra") and were cached
+# by the caller, so glVertexAttribPointer got garbage indx every draw.
 glGetProgramInfoLog
 	dir infolog out
 	len infolog bufsize
 	dir length out
 	len length sizeof(GLsizei)
+	var_flag length nullAllowed
 
 #void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params)
 glGetRenderbufferParameteriv

@@ -71,9 +71,17 @@
 
 #define ASHMEM_SET_NAME         0x41007701u
 #define ASHMEM_GET_NAME         0x81007702u
+/* SET_SIZE=_IOW(0x77,3,size_t)、SET_PROT_MASK=_IOW(0x77,5,unsigned long)：
+ * 型別寬度隨客體位寬變，arm32 是 4 字節、aarch64 是 8 字節，兩種 req 都認
+ * （arm64 TWRP 實測 SET_SIZE=0x40087703，舊表只認 32 位版落 default EINVAL
+ * 害 minui abort）。其餘不隨位寬變：SET/GET_NAME 是 char[256]、GET_SIZE/
+ * GET_PROT_MASK/GET_PIN_STATUS/PURGE_ALL_CACHES 是 _IO、PIN/UNPIN 的
+ * struct ashmem_pin{__u32,__u32} 兩邊都是 8 字節。 */
 #define ASHMEM_SET_SIZE         0x40047703u
+#define ASHMEM_SET_SIZE64       0x40087703u
 #define ASHMEM_GET_SIZE         0x00007704u
 #define ASHMEM_SET_PROT_MASK    0x40047705u
+#define ASHMEM_SET_PROT_MASK64  0x40087705u
 #define ASHMEM_GET_PROT_MASK    0x00007706u
 #define ASHMEM_PIN              0x40087707u
 #define ASHMEM_UNPIN            0x40087708u
@@ -113,7 +121,7 @@
 static struct region {
     int used;
     int fd;
-    uint32_t size;
+    uint64_t size;
     uint32_t prot;
     char name[ASHMEM_NAME_LEN];
 } regs[MAXREG];
@@ -409,16 +417,24 @@ int guest_ashmem_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
         return 1;
 
     case ASHMEM_SET_SIZE:
+    case ASHMEM_SET_SIZE64:
         /*
          * ⚠️ Размер приходит ЗНАЧЕНИЕМ (size_t), а не указателем: у ashmem
          * этот ioctl объявлен _IOW(…, size_t), и ядро берёт arg как число.
+         * arg 是 abi_ulong：arm 客體 32 位、aarch64 客體 64 位，整寬取用、
+         * 不截 uint32；只擋超出 off_t 的值（轉負數），其餘交 ftruncate 判。
          */
-        if (ftruncate(fd, (off_t)(uint32_t)arg) < 0) {
+        if ((uint64_t)arg > (uint64_t)INT64_MAX) {
+            errno = EINVAL;
+            *ret = -1;
+            return 1;
+        }
+        if (ftruncate(fd, (off_t)arg) < 0) {
             *ret = -1;
             return 1;
         }
         if (r) {
-            r->size = (uint32_t)arg;
+            r->size = (uint64_t)arg;
         }
         *ret = 0;
         return 1;
@@ -438,11 +454,13 @@ int guest_ashmem_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
     }
 
     case ASHMEM_SET_PROT_MASK:
+    case ASHMEM_SET_PROT_MASK64:
         /*
          * ★ Р-130в: маску можно только СУЖАТЬ — как у настоящего ashmem (`(asma->prot_mask & prot) != prot` →
          * EINVAL). Раньше расширение молча возвращало запись, а теперь маска шима значима (отказ mmap на запись).
+         * 檢查用 arg 整寬（aarch64 的 unsigned long 64 位）：高位有位元一樣是擴權、照樣 EINVAL，不先截 uint32 放行。
          */
-        if (((uint32_t)arg & ~prot_of(fd)) != 0) {
+        if (((uint64_t)arg & ~(uint64_t)prot_of(fd)) != 0) {
             errno = EINVAL;
             *ret = -1;
             return 1;
