@@ -31,6 +31,7 @@
 # 韌體才能確認。匯入成功不代表開得起來。
 include common
 include wifi-wpa-eth0
+include wifi-wpa-wlan0
 include telephony
 include dalvik-heap
 include external-storage
@@ -145,3 +146,19 @@ END
 # RIL 協定版本；格式仍是 v6 那套（見 radiod 的 ril_format.h），
 # 8.0 的框架依 UNSOL_RIL_CONNECTED 回報的版本解析，我們回報 8。
 ril = 8
+
+# 8.0 第一階段 init 的 fs_mgr 先讀 /fstab.<ro.hardware>（retrobox）掛
+# /system（Treble 映像還有 /vendor），掛完才 exec 進第二階段。原本的
+# fstab.retrobox 只有 voldmanaged 那一行（給 vold 用的），fs_mgr 找不到
+# /system 條目，第一階段就以為掛載失敗。裝置節點是假的、掛載由引擎
+# （QEMU 模式）或 rbself 的 mount 代答（原生模式）模擬，所以 src 不用
+# 存在；千萬不要加 verify／avb／check 旗標——fs_mgr 會真的去對假裝置
+# 做 verity 檢查或 fsck。vold 只挑 voldmanaged= 那一行，額外條目不影響它。
+[files]
+fstab.retrobox <<END
+# Android fstab file.
+#<src>                   <mnt_point>  <type>  <mnt_flags and options>  <fs_mgr_flags>
+/dev/block/system        /system      ext4    ro,relatime            wait
+/dev/block/vendor        /vendor      ext4    ro,relatime            wait
+/devices/platform/goldfish_mmc.0*  auto  auto  defaults  voldmanaged=sdcard:auto,noemulatedsd
+END

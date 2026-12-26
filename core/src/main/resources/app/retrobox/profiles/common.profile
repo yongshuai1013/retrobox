@@ -6,6 +6,14 @@
 egl = software
 # 原廠 HAL（相機、音效、感測器…）需要真實硬體，只留通用的 framebuffer gralloc。
 keep-hal = gralloc.default
+# keystore／keymaster／gatekeeper 的軟體模組例外保留：Android 4.0 起的
+# keystore 守護行程找不到 keymaster 模組會反覆退出（4.1.2 診斷表裡
+# 「keystore 服務會反覆重啟」就是這條），連帶 AndroidKeyStore 與 VPN
+# App 的金鑰存取壞掉。模組檔名世代不同（keymaster.* 與 keystore.*、
+# 平台變體如 keymaster.msm8974.so），兩個前綴都要留；gatekeeper 是
+# 6.0 起的鎖屏憑證模組，同理。1.x–2.x 沒有這些 HAL，多留前綴無作用。
+keep-hal += keystore. keymaster. gatekeeper.
+expose-hal += keystore. keymaster. gatekeeper.
 # 沒有 adb，也刪掉原廠的 GPU 函式庫。
 delete = system/vendor/lib/egl system/vendor/lib/hw sbin/adbd system/bin/adbd
 

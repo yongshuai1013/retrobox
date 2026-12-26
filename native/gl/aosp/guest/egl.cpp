@@ -1171,7 +1171,7 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
 
     }
 
-    if (tInfo->currentContext)
+    if (tInfo->currentContext && tInfo->currentContext != context)
         tInfo->currentContext->flags &= ~EGLContext_t::IS_CURRENT;
 
     //Now make current
@@ -1296,10 +1296,9 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface eglSurface)
         setErrorReturn(EGL_BAD_DISPLAY, EGL_FALSE);
 
     // post the surface
-    d->swapBuffers();
-
+    EGLBoolean ok = d->swapBuffers();
     hostCon->flush();
-    return EGL_TRUE;
+    return ok;
 }
 
 EGLBoolean eglCopyBuffers(EGLDisplay dpy, EGLSurface surface, EGLNativePixmapType target)

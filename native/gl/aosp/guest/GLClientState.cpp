@@ -32,10 +32,7 @@ GLClientState::GLClientState(int nLocations)
     }
     m_nLocations = nLocations;
     m_states = new VertexAttribState[m_nLocations];
-    for (int i = 0; i < m_nLocations; i++) {
-        m_states[i].enabled = 0;
-        m_states[i].enableDirty = false;
-    }
+    memset(m_states, 0, sizeof(VertexAttribState) * m_nLocations);
     m_currentArrayVbo = 0;
     m_currentIndexVbo = 0;
     // init gl constans;

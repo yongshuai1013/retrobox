@@ -31,7 +31,7 @@
 | WiFi | 一個可直接連上、不需密碼的網路，名稱是手機目前的 WiFi（讀不到時顯示「RetroBox」） |
 | 行動數據 | 一張測試 SIM（001/01），流量走手機目前的網路；沒有通話和簡訊 |
 | VPN | 客體裡的 VPN App 可以建立通道（`VpnService`／TUN 由引擎與 radiod 模擬），其他客體 App 的流量走通道 |
-| 藍牙 | 可開關；搜尋和配對交給手機的藍牙做；沒有耳機、傳檔等資料通道。Android 4.2 以上的客體不支援 |
+| 藍牙 | 可開關；搜尋和配對交給手機的藍牙做；沒有耳機、傳檔等資料通道。4.1 以前走 BlueZ 代答（radiod 扮演 bluetoothd）；4.2–7.1 走 Bluedroid，`bluetooth` HAL 保留、HCI 由引擎代答。搜尋與配對仍未實測 |
 
 VPN 的限制：只轉送 TCP 和 UDP（不能 ping）；開 VPN 前就建立的連線仍走原本的網路；VPN 沒有下發 DNS 時 DNS 直接走手機網路；
 只有 IPv4 全流量通道時 IPv6 不通。需要較新 Android 的 VPN App（v2rayNG、新版 WireGuard、Clash 等）裝不進目前測過的客體。
@@ -65,7 +65,7 @@ Android 2.3–4.1（API 9–16）的客體用 AOSP 模擬器的 emugl：客體�
 |---|---|
 | SDK 映像 1.1–7.1.1（API 2–19、21–25）：匯入、開機到桌面 | ✅ x86_64、軟體繪圖（見下表） |
 | 2.3.6（soju-grk39f）：匯入、開機精靈、鎖屏、主畫面、所有應用程式、設定、關屏／喚醒、繁中與台北時區、瀏覽器（3G）、Wi-Fi、藍牙開啟 | ✅ x86_64 |
-| 4.1.2（soju-jzo54k）：匯入、開機精靈、主畫面、瀏覽器 | ✅ x86_64（`keystore` 服務會反覆重啟） |
+| 4.1.2（soju-jzo54k）：匯入、開機精靈、主畫面、瀏覽器 | ✅ x86_64（舊版 `keystore` 因 HAL 被刪而反覆重啟；現已保留 keystore／keymaster／gatekeeper 軟體模組，待實機重驗） |
 | VPN（4.1.2）：授權對話框、Intra、OpenVPN for Android 0.7.24 ↔ SoftEther 伺服器 | ✅ x86_64 |
 | GPU 加速（2.3.6、4.1.2） | ✅ x86_64 + llvmpipe |
 | 兩套系統同時執行：畫面與觸控各自獨立、關掉一套不影響另一套 | ✅ x86_64（兩套 2.3.6） |
@@ -97,7 +97,7 @@ Android 2.3–4.1（API 9–16）的客體用 AOSP 模擬器的 emugl：客體�
 
 - 客體架構：32 位元 ARM（Android 1.5–7.1.2，引擎 libqemu.so）與 64 位元 arm64-v8a（Android 8.0，引擎 libqemu64.so）並存，依韌體的 `ro.product.cpu.abi` 自動選引擎；Nexus S 的 2.3.6 和 4.1.2 是唯二實機韌體，其餘版本用 Google 的 SDK 映像測。
 - Android 8.0（API 26）之後的版本（8.1+／9+）還沒有對應的啟動設定：8.0 起 SDK 映像改在 `/system/etc/init` 之外多了 vendor 服務定義、vold 與 fs_mgr 的行為也跟著 Treble 調整，逐版往上要逐版驗證，不能只改 sdk 範圍。
-- Android 8.0 arm64 目前是「程式碼就緒、未驗證開機」：64 位元 binder 結構（協定版本 8）、`lib64` 路徑、vendor.img 匯入、24 位元組的 input_event、`--binder64` 旗標都已實作，但還沒有在實機或桌面把 8.0 映像開進桌面過。已知的未定點：Google 原廠映像的 SetupWizard 是否認 `ro.setupwizard.mode=DISABLED`、vold 對 `/storage/emulated/legacy` 的 8.0 行為、fs_mgr 對原廠 fstab/verity 的檢查、GMS 登入。匯入成功、開機卡住時請開「詳細紀錄」匯出診斷紀錄回報。
+- Android 8.0 arm64 目前是「程式碼就緒、未驗證開機」：64 位元 binder 結構（協定版本 8）、`lib64` 路徑、vendor.img 匯入、24 位元組的 input_event、`--binder64` 旗標都已實作，但還沒有在實機或桌面把 8.0 映像開進桌面過。已知的未定點：Google 原廠映像的 SetupWizard 是否認 `ro.setupwizard.mode=DISABLED`、vold 對 `/storage/emulated/legacy` 的 8.0 行為、fs_mgr 對原廠映像自帶 fstab 的取捨（profile 已種下無 verity 的 fstab.retrobox 供第一階段 fs_mgr 使用）、GMS 登入。匯入成功、開機卡住時請開「詳細紀錄」匯出診斷紀錄回報。
 - Android 6.0／7.x 的處理（都已在 profiles 裡）：6.0 起 vold 會把外接儲存包成 FUSE（`/system/bin/sdcard`）並等它掛好，引擎沒有 FUSE，改用 `sdcard-stub`（`/system/bin/sdcard` 替身，改寫 `/mnt/runtime/*` 後長睡）；7.0 起 init 要求 `/proc/sys/vm/mmap_rnd_bits` 讀寫成功（引擎給假檔）、`ashmem` 的 fstat 必須是字元裝置（引擎在 fstat 上回答）、服務定義搬到 `/system/etc/init/*.rc` 而 `/init.rc` 沒有 import 它（profile 補一行）；7.1 還要把 `<系統家>/owners` 當成引擎自己的檔案藏起來，並用 `ro.setupwizard.mode=DISABLED` 跳過 Google 版映像的設定精靈。
 - 7.x（特別是 7.1.1 的 Google 版映像）很吃記憶體：2 GB 的機器上開到桌面時可用記憶體只剩約 100 MB。
 - 沒有聲音、相機、感測器、通話、簡訊；藍牙不能傳資料。

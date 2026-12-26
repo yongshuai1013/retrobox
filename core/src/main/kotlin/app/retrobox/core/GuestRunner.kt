@@ -447,6 +447,17 @@ class GuestRunner(
                 }
             }
             if (permissive.isFile) permissive.setExecutable(true, false)
+            // etc/twrp.fstab 缺件時 TWRP 分區表為空；種最小表對映樹目錄。
+            val etc = File(tree, "etc").apply { mkdirs() }
+            val twrpFstab = File(etc, "twrp.fstab")
+            if (!twrpFstab.isFile) {
+                twrpFstab.writeText(
+                    "/system ext4 /dev/block/by-name/system\n" +
+                    "/data ext4 /dev/block/by-name/userdata\n" +
+                    "/cache ext4 /dev/block/by-name/cache\n" +
+                    "/recovery emmc /dev/block/by-name/recovery\n"
+                )
+            }
             seedTwresResources(tree)
         }
         paths.flip.writeBytes(ByteArray(16))

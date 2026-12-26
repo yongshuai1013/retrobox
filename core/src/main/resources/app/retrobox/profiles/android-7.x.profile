@@ -1,7 +1,10 @@
 # Android 7.0–7.1（Nougat，API 24–25）
+# Wi-Fi 介面 wlan0 與藍牙 Bluedroid 同 5.x，理由見 android-5.x.profile。
 include common
 include wifi-wpa-eth0
+include wifi-wpa-wlan0
 include telephony
+include bluetooth-bluedroid
 include dalvik-heap
 include external-storage
 include external-storage-vold-noemu

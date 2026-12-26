@@ -22,14 +22,12 @@
  * exact: guest code can only live inside it.
  *
  * Stage 1 limits (deliberate):
- * - binder ioctls are not translated yet (the /dev/binder fd is a
- *   socket to binderd; BC_* ioctls return ENOSYS and log once), so a
- *   full boot will stall when the guest first talks to binder.
  * - mount() is a fake success; the virtual mount table used by the
  *   QEMU engine (engine/rb/rb_mount.c) is not consulted yet.
- * - brk() is passed through to the host (guest bionic malloc mostly
- *   uses mmap arenas, so this is rarely observable).
- * - virtual uid/gid are per-process globals, not per-thread.
+ * - virtual uid/gid and SELinux process-attr strings are per-process
+ *   globals, not per-thread.
+ * Binder ioctls are translated by rb_binder.c onto the same binderd
+ * socket the QEMU engine uses.
  *
  * Usage: librbself.so <tree> -- <guest argv...>
  * Environment: the usual RetroBox guest environment (GUEST_BINDER…)
@@ -48,6 +46,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +92,10 @@ static char **rb_argv;                        /* host copies */
 static uid_t v_uid, v_euid;
 static gid_t v_gid, v_egid, v_sgid;
 static uid_t v_suid;
+/* Supplementary groups as the guest set them (setgroups/getgroups are
+ * trapped; the host app's real groups must not leak through). */
+static gid_t rb_groups[64];
+static int rb_groups_count;
 static uid_t rb_fsuid, rb_fsgid;
 #define RB_CAP_SETGID 6
 #define RB_CAP_SETUID 7
@@ -110,8 +113,11 @@ static uintptr_t rb_arena_next = ARENA_START;
 static uintptr_t rb_heap_cur;
 static uintptr_t rb_stack_next = STACK_START;
 
-enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4 };
+enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5 };
 static unsigned char rb_fd_kind[4096];
+/* /proc/self/attr/<name> write sinks: which attribute a memfd opened for
+ * writing must be committed to on close (see rb_attr_apply). */
+static unsigned char rb_fd_attr[4096];
 
 /* Guest-world state for trapped syscalls (see handler): the host app uid
  * (files in the tree belong to it; the guest must see its own ids),
@@ -120,9 +126,22 @@ static unsigned char rb_fd_kind[4096];
 static uid_t rb_real_uid;
 static char rb_abstract_prefix[64];
 static char rb_ctx[128] = "u:r:init:s0";
+/* SELinux process attributes other than current (see the /proc attr
+ * handling in the trap code).  Empty string = not set (kernel reads
+ * back 0 bytes for exec/fscreate/keycreate/sockcreate then). */
+static char rb_attr_exec[128];
+static char rb_attr_fscreate[128];
+static char rb_attr_keycreate[128];
+static char rb_attr_sockcreate[128];
 static char rb_props_host[PATH_MAX_RB];
 static char rb_execctx_host[PATH_MAX_RB];
+static char rb_rndbits_host[PATH_MAX_RB];
+static char rb_rndcompat_host[PATH_MAX_RB];
 static char rb_socks_dir[PATH_MAX_RB];
+
+/* Defined further below, before their first callers. */
+static void rb_cmdline_put(void);
+static int rb_ids_get(int pid, uid_t *u, gid_t *g);
 
 
 static void rb_log(const char *fmt, ...)
@@ -667,6 +686,9 @@ static void rb_remember_argv(int argc, char **argv)
     }
     free(rb_guest_exe);
     rb_guest_exe = strdup(argc ? argv[0] : "");
+    /* Let other guest processes find this pid's cmdline under
+     * /proc/<pid>/cmdline (see rb_open_pidfile below). */
+    rb_cmdline_put();
 }
 
 /* ---------- fake /proc files ---------- */
@@ -703,6 +725,260 @@ static int rb_status_content(char *buf, size_t cap)
 }
 
 
+/* ---------- /proc/<pid>/cmdline for other guest processes ----------
+ * Guest pid == host pid in native mode (fork-on-exec children are
+ * host processes), but the host /proc/<pid>/cmdline would show the
+ * librbself invocation, not the guest argv.  rb_cmdline_put records
+ * each guest process's argv under <run>/cmdline/<pid> at exec time
+ * (same place rb_ids_put keeps uids), and the readers below serve
+ * /proc/<pid>/{cmdline,status,exe} from it. */
+
+static void rb_cmdline_put(void)
+{
+    char dir[PATH_MAX_RB], path[PATH_MAX_RB];
+    const char *slash;
+    long fd;
+    size_t total = 0;
+    int i;
+    if (!rb_guest_cmdline || !rb_socks_dir[0]) return;
+    slash = strrchr(rb_socks_dir, '/');
+    if (!slash || slash == rb_socks_dir) return;
+    snprintf(dir, sizeof(dir), "%.*s/cmdline", (int)(slash - rb_socks_dir), rb_socks_dir);
+    HOST_CALL(__NR_mkdirat, AT_FDCWD, (long)dir, 0755, 0, 0, 0);
+    snprintf(path, sizeof(path), "%s/%ld", dir,
+             (long)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
+    for (i = 0; i < rb_argc; i++) total += strlen(rb_argv[i]) + 1;
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path,
+                   O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
+    if (fd >= 0) {
+        if (total)
+            HOST_CALL(__NR_write, fd, (long)rb_guest_cmdline, (long)total, 0, 0, 0);
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    }
+}
+
+static bool rb_cmdline_path_for(long pid, char *out, size_t outsz)
+{
+    const char *slash;
+    if (!rb_socks_dir[0]) return false;
+    slash = strrchr(rb_socks_dir, '/');
+    if (!slash || slash == rb_socks_dir) return false;
+    snprintf(out, outsz, "%.*s/cmdline/%ld", (int)(slash - rb_socks_dir), rb_socks_dir, pid);
+    return true;
+}
+
+enum { RB_PID_CMDLINE = 1, RB_PID_STATUS = 2, RB_PID_EXE = 3 };
+
+/* "/proc/<pid>/cmdline|status|exe" (numeric pid only; the /proc/self
+ * forms keep their existing handling). */
+static bool rb_parse_pid_file(const char *ag, long *pid_out, int *what_out)
+{
+    const char *s;
+    char *end;
+    long pid;
+    int what;
+    if (!ag || strncmp(ag, "/proc/", 6)) return false;
+    s = ag + 6;
+    if (*s < '0' || *s > '9') return false;
+    pid = strtol(s, &end, 10);
+    if (pid <= 0) return false;
+    if (!strcmp(end, "/cmdline")) what = RB_PID_CMDLINE;
+    else if (!strcmp(end, "/status")) what = RB_PID_STATUS;
+    else if (!strcmp(end, "/exe")) what = RB_PID_EXE;
+    else return false;
+    *pid_out = pid;
+    *what_out = what;
+    return true;
+}
+
+/* Host backing file for a /proc/<pid>/cmdline|status path (the argv
+ * file doubles as the existence/size source for stat). */
+static bool rb_pid_file_hostpath(const char *ag, char *out, size_t outsz)
+{
+    long pid;
+    int what;
+    if (!rb_parse_pid_file(ag, &pid, &what) || what == RB_PID_EXE) return false;
+    return rb_cmdline_path_for(pid, out, outsz);
+}
+
+static long rb_read_cmdline_memfd(long pid)
+{
+    char path[PATH_MAX_RB];
+    char buf[1024];
+    long fd, out, n;
+    if (!rb_cmdline_path_for(pid, path, sizeof(path))) return -1;
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) return -1;
+    out = HOST_CALL(__NR_memfd_create, (long)"rbself-cmdline", 0, 0, 0, 0, 0);
+    if (out < 0) {
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    while ((n = HOST_CALL(__NR_read, fd, (long)buf, (long)sizeof(buf), 0, 0, 0)) > 0)
+        HOST_CALL(__NR_write, out, (long)buf, n, 0, 0, 0);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    HOST_CALL(__NR_lseek, out, 0, SEEK_SET, 0, 0, 0);
+    return out;
+}
+
+/* Full recorded argv[0] for a pid (the guest exe path). */
+static bool rb_pid_argv0_full(long pid, char *out, size_t outsz)
+{
+    char path[PATH_MAX_RB];
+    long fd, n;
+    size_t len;
+    if (!rb_cmdline_path_for(pid, path, sizeof(path))) return false;
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) return false;
+    n = HOST_CALL(__NR_read, fd, (long)out, (long)outsz - 1, 0, 0, 0);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) return false;
+    len = strnlen(out, (size_t)n);
+    out[len] = 0;
+    return len > 0;
+}
+
+static bool rb_pid_argv0(long pid, char *out, size_t outsz)
+{
+    char path[PATH_MAX_RB];
+    char buf[PATH_MAX_RB];
+    long fd, n;
+    const char *base;
+    size_t len;
+    if (!rb_cmdline_path_for(pid, path, sizeof(path))) return false;
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) return false;
+    n = HOST_CALL(__NR_read, fd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    base = strrchr(buf, '/');
+    base = base ? base + 1 : buf;
+    len = strnlen(base, outsz - 1);
+    memcpy(out, base, len);
+    out[len] = 0;
+    return len > 0;
+}
+
+static int rb_status_for_pid(long pid, char *buf, size_t cap)
+{
+    char name[64];
+    uid_t u, g;
+    if (pid == (long)getpid()) return rb_status_content(buf, cap);
+    if (!rb_pid_argv0(pid, name, sizeof(name))) snprintf(name, sizeof(name), "guest");
+    u = v_uid;
+    g = v_gid;
+    rb_ids_get((int)pid, &u, &g);
+    return snprintf(buf, cap,
+        "Name:\t%.32s\nState:\tR (running)\nPid:\t%ld\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+        name, pid, (unsigned)u, (unsigned)u, (unsigned)u, (unsigned)u,
+        (unsigned)g, (unsigned)g, (unsigned)g, (unsigned)g);
+}
+
+/* ---------- SELinux process attributes (/proc/.../attr/<name>) ----------
+ * libselinux reads and writes these constantly: init calls setcon /
+ * setexeccon / setfscreatecon / setsockcreatecon for every service,
+ * and getcon feeds is_selinux_enabled and the property-service
+ * access check.  Writes land in a memfd sink tagged in rb_fd_attr
+ * and are committed on close (rb_attr_apply); reads answer from the
+ * per-process strings.  Paths covered: /proc/self/attr/<name>,
+ * /proc/thread-self/attr/<name>, /proc/<pid>/attr/<name> and the task/ forms
+ * libselinux walks through.  For another pid only current is
+ * readable (we cannot see its later setcon calls — the same fiction
+ * the QEMU engine uses, SENSES patch 0086). */
+
+enum {
+    RB_ATTR_NONE = 0, RB_ATTR_CURRENT = 1, RB_ATTR_EXEC = 2,
+    RB_ATTR_FSCREATE = 3, RB_ATTR_KEYCREATE = 4, RB_ATTR_SOCKCREATE = 5,
+    RB_ATTR_PREV = 6,
+};
+
+static bool rb_parse_proc_attr(const char *ag, bool *is_self, int *kind_out)
+{
+    const char *p = NULL;
+    bool self = false;
+    int kind = RB_ATTR_NONE;
+    if (!ag) return false;
+    if (!strncmp(ag, "/proc/self/attr/", 16)) {
+        p = ag + 16;
+        self = true;
+    } else if (!strncmp(ag, "/proc/thread-self/attr/", 23)) {
+        p = ag + 23;
+        self = true;
+    } else if (!strncmp(ag, "/proc/self/task/", 16)) {
+        const char *t = strchr(ag + 16, '/');
+        if (!t || strncmp(t, "/attr/", 6)) return false;
+        p = t + 7;
+        self = true;
+    } else if (!strncmp(ag, "/proc/", 6) && ag[6] >= '0' && ag[6] <= '9') {
+        char *end;
+        long pid = strtol(ag + 6, &end, 10);
+        if (pid <= 0) return false;
+        if (!strncmp(end, "/attr/", 6)) {
+            p = end + 7;
+        } else if (!strncmp(end, "/task/", 6)) {
+            const char *t = strchr(end + 6, '/');
+            if (!t || strncmp(t, "/attr/", 6)) return false;
+            p = t + 7;
+        } else {
+            return false;
+        }
+        self = (pid == (long)getpid());
+    } else {
+        return false;
+    }
+    if (!p || !*p || strchr(p, '/')) return false;
+    if (!strcmp(p, "current")) kind = RB_ATTR_CURRENT;
+    else if (!strcmp(p, "exec")) kind = RB_ATTR_EXEC;
+    else if (!strcmp(p, "fscreate")) kind = RB_ATTR_FSCREATE;
+    else if (!strcmp(p, "keycreate")) kind = RB_ATTR_KEYCREATE;
+    else if (!strcmp(p, "sockcreate")) kind = RB_ATTR_SOCKCREATE;
+    else if (!strcmp(p, "prev")) kind = RB_ATTR_PREV;
+    else return false;
+    *is_self = self;
+    *kind_out = kind;
+    return true;
+}
+
+static const char *rb_attr_value(int kind)
+{
+    switch (kind) {
+    case RB_ATTR_CURRENT:
+    case RB_ATTR_PREV: return rb_ctx;
+    case RB_ATTR_EXEC: return rb_attr_exec;
+    case RB_ATTR_FSCREATE: return rb_attr_fscreate;
+    case RB_ATTR_KEYCREATE: return rb_attr_keycreate;
+    case RB_ATTR_SOCKCREATE: return rb_attr_sockcreate;
+    default: return "";
+    }
+}
+
+/* Commit a finished attr write: strip trailing NUL/space/newline,
+ * ignore malformed contexts, empty write clears exec/fscreate/
+ * keycreate/sockcreate (and is refused for current by the kernel). */
+static void rb_attr_apply(int kind, const char *buf, size_t len)
+{
+    char tmp[128];
+    char *dst = NULL;
+    while (len > 0 && (buf[len - 1] == '\0' || buf[len - 1] == '\n' || buf[len - 1] == ' '))
+        len--;
+    if (kind == RB_ATTR_CURRENT || kind == RB_ATTR_PREV) dst = rb_ctx;
+    else if (kind == RB_ATTR_EXEC) dst = rb_attr_exec;
+    else if (kind == RB_ATTR_FSCREATE) dst = rb_attr_fscreate;
+    else if (kind == RB_ATTR_KEYCREATE) dst = rb_attr_keycreate;
+    else if (kind == RB_ATTR_SOCKCREATE) dst = rb_attr_sockcreate;
+    if (!dst || kind == RB_ATTR_PREV) return;
+    if (len == 0) {
+        if (kind != RB_ATTR_CURRENT) dst[0] = 0;
+        return;
+    }
+    if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+    memcpy(tmp, buf, len);
+    tmp[len] = 0;
+    if (!strchr(tmp, ':')) return;    /* not context-shaped: keep old */
+    snprintf(dst, 128, "%s", tmp);
+}
+
 /* Early-init fake files: native mode has no fwinit synthesising
  * /proc, /sys/fs/selinux or /dev/kmsg the way the QEMU engine does,
  * so 8.0 init's first probes (kmsg logging, cmdline, selinuxfs)
@@ -711,6 +987,16 @@ static int rb_status_content(char *buf, size_t cap)
 static int rb_fake_content(const char *ag, char *buf, size_t cap)
 {
     const char *c = NULL;
+    bool attr_self;
+    int attr_kind;
+    if (rb_parse_proc_attr(ag, &attr_self, &attr_kind)) {
+        const char *v = rb_attr_value(attr_kind);
+        int n;
+        if (!attr_self && attr_kind != RB_ATTR_CURRENT && attr_kind != RB_ATTR_PREV)
+            v = "";
+        n = snprintf(buf, cap, "%s", v);
+        return v[0] ? n + 1 : n;    /* kernel attr reads carry a NUL */
+    }
     if (!strcmp(ag, "/dev/kmsg") || !strcmp(ag, "/dev/console"))
         c = "";
     else if (!strcmp(ag, "/proc/cmdline")) {
@@ -737,6 +1023,22 @@ static int rb_fake_content(const char *ag, char *buf, size_t cap)
          * guest has no host /proc to write to, so report the value it
          * would have set.  Writes land in the memfd and are dropped. */
         c = "1\n";
+    else if (!strcmp(ag, "/proc/sys/vm/mmap_rnd_bits") ||
+             !strcmp(ag, "/proc/sys/vm/mmap_rnd_compat_bits"))
+        /* 7.0+ init raises these to its arch minimum and verifies by
+         * reading back: a missing file or a failed write is the
+         * fatal "Security failure; rebooting into recovery" path.
+         * Open goes to a persistent backing file (see openat) so the
+         * verify-what-you-wrote sequence sees the guest's own value;
+         * stat/access land here and report the starting value. */
+        c = "28\n";
+    else if (!strcmp(ag, "/proc/mountinfo") || !strcmp(ag, "/proc/self/mountinfo"))
+        c = "1 0 0:1 / /proc rw,relatime - proc proc rw\n"
+            "2 0 0:2 / /sys rw,relatime - sysfs sysfs rw\n"
+            "3 0 0:3 / /sys/fs/selinux rw,relatime - selinuxfs selinuxfs rw\n"
+            "4 0 0:4 / /dev rw,relatime - tmpfs tmpfs rw\n"
+            "5 0 98:0 / /system ro,relatime - ext4 /dev/block/system ro\n"
+            "6 0 98:1 / /data rw,relatime - ext4 /dev/block/data rw\n";
     else if (!strcmp(ag, "/sys/fs/selinux/policyvers"))
         c = "30\n";
     else if (!strncmp(ag, "/sys/fs/selinux/", 16))
@@ -801,11 +1103,11 @@ static void rb_props_log_header(const char *when, long fd)
            hdr[0], hdr[1], hdr[2], hdr[3]);
 }
 
-static void rb_props_seed(int reset)
+static void rb_props_seed_path(const char *path, int reset)
 {
     long fd;
-    if (!rb_props_host[0]) return;
-    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+    if (!path || !path[0]) return;
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path,
                    O_RDWR | O_CREAT, 0644, 0, 0);
     if (fd < 0) {
         rb_log("props: seed open failed res=%ld", fd);
@@ -830,11 +1132,267 @@ static void rb_props_seed(int reset)
     HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
 }
 
-/* stat/access/open of the property area must see the same seeded
- * file main() prepared, not a nonexistent tree path. */
-static void rb_props_ensure(void)
+/* /dev/__properties__ is a real directory (Oreo bionic is_dir()
+ * splits serialized vs split contexts on it; a plain file there is
+ * a state real devices never present and AreaInit fatals on it).
+ * Each per-context name is its own seeded area file under it. */
+static const char *rb_props_host_for(const char *ag, char *buf, size_t n)
 {
-    rb_props_seed(0);
+    const char *name;
+    if (!ag || !strcmp(ag, "/dev/__properties__")) return rb_props_host;
+    name = ag + 20; /* after /dev/__properties__/ */
+    if (!*name || strchr(name, '/')) return rb_props_host;
+    snprintf(buf, n, "%s/%s", rb_props_host, name);
+    return buf;
+}
+
+static void rb_props_ensure_path(const char *host)
+{
+    if (host && strcmp(host, rb_props_host)) rb_props_seed_path(host, 0);
+}
+
+/* ---------- SELinux selinuxfs transaction files ----------
+ * /sys/fs/selinux/{access,context,create,relabel,member,user} are
+ * write-a-query/read-the-answer transactions in the kernel
+ * (simple_transaction).  A plain memfd cannot answer: the answer
+ * depends on the query the guest writes after open.  Trap read/write
+ * is not an option (it would serialise every guest I/O on the
+ * handler stack, and block forever behind a blocking read), so each
+ * transaction fd is one end of a socketpair and a small host thread
+ * (untrapped: host PC) reads queries and writes computed answers on
+ * the other end.  This mirrors the QEMU engine's fwinit selinuxfs
+ * (SENSES patches 0084/0085): access allows everything, context
+ * echoes the query, create computes the new context, user answers
+ * empty (EOF).  The guest-visible fiction is "SELinux on, permissive
+ * to everyone", exactly like GUEST_SELINUX=1 in QEMU mode.
+ * Without it, 8.0 property_service's selinux_check_access read EOF
+ * where the kernel answer belongs and services lost their exec
+ * domains at the first security_compute_create. */
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0x4000
+#endif
+
+enum { RB_TXN_NONE = 0, RB_TXN_ACCESS = 1, RB_TXN_CONTEXT = 2, RB_TXN_CREATE = 3, RB_TXN_USER = 4 };
+
+static int rb_selinux_txn_kind(const char *ag)
+{
+    if (!ag) return RB_TXN_NONE;
+    if (!strcmp(ag, "/sys/fs/selinux/access")) return RB_TXN_ACCESS;
+    if (!strcmp(ag, "/sys/fs/selinux/context")) return RB_TXN_CONTEXT;
+    if (!strcmp(ag, "/sys/fs/selinux/create") ||
+        !strcmp(ag, "/sys/fs/selinux/relabel") ||
+        !strcmp(ag, "/sys/fs/selinux/member")) return RB_TXN_CREATE;
+    if (!strcmp(ag, "/sys/fs/selinux/user")) return RB_TXN_USER;
+    return RB_TXN_NONE;
+}
+
+struct rb_txn_arg { int fd; int kind; };
+
+static void rb_ctx_parts(const char *ctx, char *u, size_t usz, char *r, size_t rsz,
+                         char *t, size_t tsz, char *l, size_t lsz)
+{
+    const char *c1 = strchr(ctx, ':');
+    const char *c2, *c3;
+    if (!c1) {
+        snprintf(u, usz, "%s", ctx);
+        r[0] = t[0] = l[0] = 0;
+        return;
+    }
+    c2 = strchr(c1 + 1, ':');
+    if (!c2) {
+        snprintf(u, usz, "%.*s", (int)(c1 - ctx), ctx);
+        snprintf(r, rsz, "%s", c1 + 1);
+        t[0] = l[0] = 0;
+        return;
+    }
+    c3 = strchr(c2 + 1, ':');
+    snprintf(u, usz, "%.*s", (int)(c1 - ctx), ctx);
+    snprintf(r, rsz, "%.*s", (int)(c2 - (c1 + 1)), c1 + 1);
+    if (c3) {
+        snprintf(t, tsz, "%.*s", (int)(c3 - (c2 + 1)), c2 + 1);
+        snprintf(l, lsz, "%s", c3 + 1);
+    } else {
+        snprintf(t, tsz, "%s", c2 + 1);
+        l[0] = 0;
+    }
+}
+
+/* Returns bytes to send back, 0 = close without answering. */
+static int rb_txn_respond(int kind, const char *q, size_t n, char *resp, size_t cap)
+{
+    if (kind == RB_TXN_ACCESS) {
+        static const char ans[] = "ffffffff ffffffff 0 ffffffff 1 0";
+        size_t len = strlen(ans);
+        if (len > cap) len = cap;
+        memcpy(resp, ans, len);
+        return (int)len;
+    }
+    if (kind == RB_TXN_USER) return 0;
+    if (kind == RB_TXN_CONTEXT) {
+        if (!n) return 0;
+        if (n > cap) n = cap;
+        memcpy(resp, q, n);
+        return (int)n;
+    }
+    /* create / relabel / member: "<src> <tgt> <class>" */
+    {
+        char src[256], tgt[256], cls[32];
+        char su[64], sr[64], st[64], sl[64], tu[64], tr[64], tt[96], tl[64];
+        int classnum, len;
+        bool is_process;
+        src[0] = tgt[0] = cls[0] = 0;
+        if (sscanf(q, "%255s %255s %31s", src, tgt, cls) < 1) return 0;
+        rb_ctx_parts(src, su, sizeof(su), sr, sizeof(sr), st, sizeof(st), sl, sizeof(sl));
+        rb_ctx_parts(tgt[0] ? tgt : src, tu, sizeof(tu), tr, sizeof(tr), tt, sizeof(tt), tl, sizeof(tl));
+        classnum = atoi(cls);
+        is_process = (classnum == 2) || !strcmp(cls, "process");
+        if (is_process) {
+            char type[96];
+            size_t tl2 = strlen(tt);
+            if (tl2 > 5 && !strcmp(tt + tl2 - 5, "_exec")) {
+                memcpy(type, tt, tl2 - 5);
+                type[tl2 - 5] = 0;
+            } else if (tgt[0]) {
+                snprintf(type, sizeof(type), "%s", st);
+            } else {
+                snprintf(type, sizeof(type), "%s", st);
+            }
+            len = snprintf(resp, cap, "%s:%s:%s%s%s", su, sr, type, sl[0] ? ":" : "", sl);
+        } else {
+            len = snprintf(resp, cap, "%s:object_r:%s%s%s", su, tt, tl[0] ? ":" : "", tl);
+        }
+        if (len < 0) return 0;
+        if ((size_t)len >= cap) len = (int)cap - 1;
+        return len + 1;    /* kernel answers with a trailing NUL */
+    }
+}
+
+static void *rb_txn_thread(void *p)
+{
+    struct rb_txn_arg *a = (struct rb_txn_arg *)p;
+    char q[2048];
+    char resp[2048];
+    for (;;) {
+        ssize_t n = recv(a->fd, q, sizeof(q), 0);
+        int rn, off;
+        bool bad = false;
+        if (n <= 0) break;
+        rn = rb_txn_respond(a->kind, q, (size_t)n, resp, sizeof(resp));
+        if (rn <= 0) break;
+        for (off = 0; off < rn;) {
+            ssize_t w = send(a->fd, resp + off, (size_t)(rn - off), MSG_NOSIGNAL);
+            if (w <= 0) { bad = true; break; }
+            off += (int)w;
+        }
+        if (bad) break;
+    }
+    close(a->fd);
+    free(a);
+    return NULL;
+}
+
+static long rb_open_selinux_txn(int kind)
+{
+    int sv[2];
+    long r = HOST_CALL(__NR_socketpair, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0,
+                       (long)sv, 0, 0);
+    if (r == 0) {
+        struct rb_txn_arg *a = malloc(sizeof(*a));
+        pthread_t th;
+        if (a) {
+            a->fd = sv[1];
+            a->kind = kind;
+            if (pthread_create(&th, NULL, rb_txn_thread, a) == 0) {
+                pthread_detach(th);
+                if (sv[0] >= 0 && sv[0] < 4096) rb_fd_kind[sv[0]] = FD_SOCKET;
+                return sv[0];
+            }
+            free(a);
+        }
+        HOST_CALL(__NR_close, sv[0], 0, 0, 0, 0, 0);
+        HOST_CALL(__NR_close, sv[1], 0, 0, 0, 0, 0);
+    }
+    /* Fallback when no helper thread can be spawned: a prefilled
+     * memfd still answers access (the offset-after-write lands
+     * inside a repeating all-allow answer); the rest read empty. */
+    if (kind == RB_TXN_ACCESS) {
+        char buf[4096];
+        static const char pat[] = "ffffffff ffffffff 0 ffffffff 1 0 ";
+        size_t pl = strlen(pat), i;
+        for (i = 0; i < sizeof(buf); i++) buf[i] = pat[i % pl];
+        return rb_fake_fd(buf, sizeof(buf));
+    }
+    return rb_fake_fd("", 0);
+}
+
+/* Open-time special paths shared by openat and openat2: proc attr
+ * files, the persistent mmap_rnd_bits backing files, selinuxfs
+ * transactions and /proc/<pid>/{cmdline,status}.  Sets *handled
+ * when the path was answered here. */
+static long rb_try_open_special(const char *ag, long flags, bool *handled)
+{
+    bool is_self;
+    int akind;
+    long pid;
+    int what;
+    const char *rnd = NULL;
+    int tk;
+    *handled = false;
+    if (!ag) return 0;
+    if (rb_parse_proc_attr(ag, &is_self, &akind)) {
+        long acc = flags & O_ACCMODE;
+        long fd;
+        *handled = true;
+        if (is_self && acc == O_RDONLY) {
+            const char *v = rb_attr_value(akind);
+            fd = v[0] ? rb_fake_fd(v, strlen(v) + 1) : rb_fake_fd("", 0);
+        } else if (is_self) {
+            fd = rb_fake_fd("", 0);
+            if (fd >= 0 && fd < 4096) rb_fd_attr[fd] = (unsigned char)akind;
+        } else if (acc == O_RDONLY && (akind == RB_ATTR_CURRENT || akind == RB_ATTR_PREV)) {
+            fd = rb_fake_fd(rb_ctx, strlen(rb_ctx) + 1);
+        } else {
+            fd = rb_fake_fd("", 0);
+            if (fd >= 0 && fd < 4096) rb_fd_attr[fd] = 7;    /* discard sink */
+        }
+        if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
+        return fd;
+    }
+    if (!strcmp(ag, "/proc/sys/vm/mmap_rnd_bits")) rnd = rb_rndbits_host;
+    else if (!strcmp(ag, "/proc/sys/vm/mmap_rnd_compat_bits")) rnd = rb_rndcompat_host;
+    if (rnd && rnd[0]) {
+        long fd;
+        *handled = true;
+        fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)rnd, flags, 0644, 0, 0);
+        if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
+        return fd;
+    }
+    tk = rb_selinux_txn_kind(ag);
+    if (tk) {
+        *handled = true;
+        return rb_open_selinux_txn(tk);
+    }
+    if (rb_parse_pid_file(ag, &pid, &what) && what != RB_PID_EXE) {
+        long fd;
+        *handled = true;
+        if (what == RB_PID_CMDLINE) {
+            fd = rb_read_cmdline_memfd(pid);
+            if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
+            return fd;
+        }
+        fd = rb_read_cmdline_memfd(pid);
+        if (fd < 0) return -ENOENT;
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+        {
+            char buf[512];
+            int len = rb_status_for_pid(pid, buf, sizeof(buf));
+            fd = rb_fake_fd(buf, len > 0 ? (size_t)len : 0);
+            if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
+            return fd;
+        }
+    }
+    return 0;
 }
 
 /* ---------- syscall handler ---------- */
@@ -922,20 +1480,30 @@ static void rb_own_set_fd(int fd, uid_t u, gid_t g)
 static void rb_apply_exec_ctx(void)
 {
     char buf[128];
-    int fd = (int)HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host, O_RDONLY, 0, 0, 0);
+    int fd;
     long n;
-    if (fd < 0)
-        return;
-    n = HOST_CALL(__NR_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
-    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
-    if (n > 0) {
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\0' || buf[n - 1] == ' '))
-            n--;
+    /* In-memory exec context first (written via /proc/self/attr/exec
+     * and committed on close, like the kernel).  The on-disk file is
+     * only a fallback for a write that bypassed the attr sink. */
+    if (rb_attr_exec[0]) {
+        snprintf(rb_ctx, sizeof(rb_ctx), "%s", rb_attr_exec);
+    } else if ((fd = (int)HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host, O_RDONLY, 0, 0, 0)) >= 0) {
+        n = HOST_CALL(__NR_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
         if (n > 0) {
-            buf[n] = 0;
-            snprintf(rb_ctx, sizeof(rb_ctx), "%s", buf);
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\0' || buf[n - 1] == ' '))
+                n--;
+            if (n > 0) {
+                buf[n] = 0;
+                snprintf(rb_ctx, sizeof(rb_ctx), "%s", buf);
+            }
         }
     }
+    /* exec/fscrate/keycreate/sockcreate do not survive execve. */
+    rb_attr_exec[0] = 0;
+    rb_attr_fscreate[0] = 0;
+    rb_attr_keycreate[0] = 0;
+    rb_attr_sockcreate[0] = 0;
     fd = (int)HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host, O_WRONLY | O_TRUNC, 0, 0, 0);
     if (fd >= 0)
         HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
@@ -1242,10 +1810,30 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
         int fd;
         long flags = r[2];
+        {
+            bool handled;
+            long sres = rb_try_open_special(ag, flags, &handled);
+            if (handled) {
+                res = sres;
+                break;
+            }
+        }
         if (ag && rb_is_fake_path(ag)) {
             char fbuf[1024];
-            int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
+            int flen;
+            if (!strcmp(ag, "/sys/fs/selinux/status")) {
+                /* libselinux mmaps this page (sequence/enforce/
+                 * policyload): an empty memfd would SIGBUS on read,
+                 * a zero page reads as "stable, permissive, no
+                 * policy reload pending" forever — the fiction. */
+                static const char zeros[4096];
+                res = rb_fake_fd(zeros, sizeof(zeros));
+                if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+                break;
+            }
+            flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
             res = rb_fake_fd(fbuf, flen > 0 ? (size_t)flen : 0);
+            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
             break;
         }
         if (ag && (!strcmp(ag, "/dev/binder") || !strcmp(ag, "/dev/hwbinder") ||
@@ -1291,15 +1879,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 break;
             }
         }
-        if (ag && !strcmp(ag, "/proc/self/attr/current")) {
-            res = rb_fake_fd(rb_ctx, strlen(rb_ctx));
-            break;
-        }
-        if (ag && !strcmp(ag, "/proc/self/attr/exec")) {
-            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host,
-                            O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
-            break;
-        }
+        /* /proc/self/attr/<name> is answered by rb_try_open_special above. */
         if (ag && !strcmp(ag, "/sys/fs/selinux/enforce")) {
             res = rb_fake_fd("0\n", 2);
             break;
@@ -1313,13 +1893,23 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * SELinux contexts; a single backing file keeps every guest
          * process coherent on 8.0 bionic. */
         if (rb_is_props_path(ag)) {
-            rb_props_ensure();
-            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+            char pbuf[PATH_MAX_RB];
+            const char *phost = rb_props_host_for(ag, pbuf, sizeof(pbuf));
+            rb_props_ensure_path(phost);
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)phost,
                             (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
             if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_PROPS;
             rb_log("props: open %s flags=%lx -> fd=%ld", ag,
                    (unsigned long)flags, res);
             if (res >= 0) rb_props_log_header("at open", res);
+            break;
+        }
+        /* /proc/self/fd[/N]: guest fd numbers ARE host fd numbers in
+         * native mode, so the host's own /proc/self/fd is the right
+         * answer (open-through-fd and fd directory listings). */
+        if (ag && (!strcmp(ag, "/proc/self/fd") || !strncmp(ag, "/proc/self/fd/", 14))) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, r[1], flags, r[3], 0, 0);
+            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
             break;
         }
         if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
@@ -1340,7 +1930,11 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
             int is_props = 0;
             const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
-            if (ag && rb_is_fake_path(ag)) {
+            bool handled;
+            long sres = rb_try_open_special(ag, (long)how->flags, &handled);
+            if (handled) {
+                res = sres;
+            } else if (ag && rb_is_fake_path(ag)) {
                 char fbuf[1024];
                 int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
                 res = rb_fake_fd(fbuf, flen > 0 ? (size_t)flen : 0);
@@ -1348,8 +1942,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 res = HOST_CALL(__NR_openat, AT_FDCWD, (long)ag,
                                 (long)how->flags, (long)how->mode, 0, 0);
             } else if (rb_is_props_path(ag)) {
-                rb_props_ensure();
-                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+                char pbuf[PATH_MAX_RB];
+                const char *phost = rb_props_host_for(ag, pbuf, sizeof(pbuf));
+                rb_props_ensure_path(phost);
+                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)phost,
                                 ((long)how->flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
                 is_props = 1;
                 if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_PROPS;
@@ -1385,10 +1981,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         } else if (rb_is_host_random(ag)) {
             res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)ag, r[2], r[3], 0, 0);
         } else if (rb_is_props_path(ag)) {
-            rb_props_ensure();
-            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)rb_props_host,
+            host = rb_props_host_for(ag, hpath, sizeof(hpath));
+            rb_props_ensure_path(host);
+            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)host,
                             r[2], r[3], 0, 0);
-            host = rb_props_host;
+        } else if (ag && rb_pid_file_hostpath(ag, hpath, sizeof(hpath))) {
+            /* /proc/<pid>/cmdline|status: stat the recorded argv file */
+            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+            host = hpath;
         } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
             host = hpath;
@@ -1426,10 +2026,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         } else if (rb_is_host_random(ag)) {
             res = HOST_CALL(__NR_statx, AT_FDCWD, (long)ag, r[2], r[3], r[4], 0);
         } else if (rb_is_props_path(ag)) {
-            rb_props_ensure();
-            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)rb_props_host,
+            host = rb_props_host_for(ag, hpath, sizeof(hpath));
+            rb_props_ensure_path(host);
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)host,
                             r[2], r[3], r[4], 0);
-            host = rb_props_host;
+        } else if (ag && rb_pid_file_hostpath(ag, hpath, sizeof(hpath))) {
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], 0);
+            host = hpath;
         } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], 0);
             host = hpath;
@@ -1458,18 +2061,25 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        /* Keep the guest's own syscall number and flags word: the
+         * previous version always called host faccessat with flags=0,
+         * silently dropping AT_EACCESS (and turning a faccessat2
+         * into a different syscall). */
         if (ag && rb_is_fake_path(ag))
             res = 0;
         else if (rb_is_host_random(ag))
-            res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)ag, r[2], 0, 0, 0);
+            res = HOST_CALL(nr, AT_FDCWD, (long)ag, r[2], r[3], 0, 0);
         else if (rb_is_props_path(ag)) {
-            rb_props_ensure();
-            res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)rb_props_host,
-                            r[2], 0, 0, 0);
-        } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
-            res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
+            const char *phost = rb_props_host_for(ag, hpath, sizeof(hpath));
+            rb_props_ensure_path(phost);
+            res = HOST_CALL(nr, AT_FDCWD, (long)phost,
+                            r[2], r[3], 0, 0);
+        } else if (ag && rb_pid_file_hostpath(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(nr, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+        else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(nr, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
         else
-            res = HOST_CALL(__NR_faccessat, r[0], r[1], r[2], 0, 0, 0);
+            res = HOST_CALL(nr, r[0], r[1], r[2], r[3], 0, 0);
         break;
     }
 #endif
@@ -1487,6 +2097,16 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             if (n > 0) {
                 hbuf[n] = '\0';
                 target = rb_to_guest(hbuf, gbuf, sizeof(gbuf)) ? gbuf : hbuf;
+            }
+        } else if (ag) {
+            long pid;
+            int what;
+            if (rb_parse_pid_file(ag, &pid, &what) && what == RB_PID_EXE) {
+                if (pid == (long)getpid()) {
+                    target = rb_guest_exe;
+                } else if (rb_pid_argv0_full(pid, gbuf, sizeof(gbuf))) {
+                    target = gbuf;    /* recorded argv[0]: guest exe path */
+                }
             }
         }
         if (target) {
@@ -1614,6 +2234,22 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         int fd = (int)r[0];
         if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER)
             rb_binder_close(fd);
+        if (fd >= 0 && fd < 4096 && rb_fd_attr[fd]) {
+            /* proc attr write sink: commit what the guest wrote
+             * (the kernel applies a setcon/setexeccon at write
+             * time; close is our first chance to see the bytes,
+             * and libselinux always closes before exec/return). */
+            char buf[128];
+            long n;
+            unsigned char ak = rb_fd_attr[fd];
+            rb_fd_attr[fd] = 0;
+            HOST_CALL(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+            n = HOST_CALL(__NR_read, fd, (long)buf, (long)sizeof(buf), 0, 0, 0);
+            if (n > 0)
+                rb_attr_apply(ak, buf, (size_t)n);
+            else if (n == 0)
+                rb_attr_apply(ak, "", 0);
+        }
         res = HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
         if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
         break;
@@ -1726,6 +2362,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */
             memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
+            memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
             HOST_CALL(__NR_munmap, (long)GUEST_BASE, (long)(GUEST_END - GUEST_BASE), 0, 0, 0, 0);
             HOST_CALL(__NR_munmap, (long)RB_EXEC_LO, (long)(RB_EXEC_HI - RB_EXEC_LO), 0, 0, 0, 0);
             rb_arena_next = ARENA_START;
@@ -1765,6 +2402,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_cap_exec();
             rb_ids_put();
         memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
+        memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
         stack_top = rb_new_stack();
         sp = rb_setup_stack(stack_top, &img, argc, hargv, henvp, envc, ag);
         /* rewrite the trapped context into a fresh program entry */
@@ -1998,7 +2636,22 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     }
 #endif
 #ifdef __NR_setgroups
-    case __NR_setgroups: res = 0; break;
+    case __NR_setgroups: {
+        /* Record the guest's supplementary groups instead of
+         * dropping them: init sets them per service before exec,
+         * and getgroups callers (zygote privilege drop checks,
+         * native libraries) expect to read them back.  The host
+         * app's own group list must never leak into the guest. */
+        int sz = (int)r[0];
+        const gid_t *list = (const gid_t *)(uintptr_t)r[1];
+        int i;
+        if (sz < 0) { res = -EINVAL; break; }
+        if (sz > 0 && !list) { res = -EFAULT; break; }
+        rb_groups_count = sz > 64 ? 64 : sz;
+        for (i = 0; i < rb_groups_count; i++) rb_groups[i] = list[i];
+        res = 0;
+        break;
+    }
 #endif
     /* mount family: fake success (virtual mounts are stage 2) */
 #ifdef __NR_mount
@@ -2026,7 +2679,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_connect: {
         struct sockaddr_un out;
         socklen_t outlen = 0;
-        long hr = rb_unix_addr(nr, r[0], (const void *)(uintptr_t)r[1], r[2], &out, &outlen);
+        long hr;
+        /* Silent selinux/uevent netlink fakes (see __NR_socket):
+         * their "bind" to a netlink group is a no-op success. */
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_SELINUX_NL) {
+            res = 0;
+            break;
+        }
+        hr = rb_unix_addr(nr, r[0], (const void *)(uintptr_t)r[1], r[2], &out, &outlen);
         res = (hr == RB_PASS) ? HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0) : hr;
         break;
     }
@@ -2086,14 +2746,21 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_getresgid:
         if (r[0]) *(gid_t *)(uintptr_t)r[0] = v_gid;
         if (r[1]) *(gid_t *)(uintptr_t)r[1] = v_egid;
-        if (r[2]) *(gid_t *)(uintptr_t)r[2] = v_gid;
+        if (r[2]) *(gid_t *)(uintptr_t)r[2] = v_sgid;
         res = 0;
         break;
 #endif
 #ifdef __NR_getgroups
-    case __NR_getgroups:
-        res = 0;
+    case __NR_getgroups: {
+        int sz = (int)r[0];
+        gid_t *list = (gid_t *)(uintptr_t)r[1];
+        int i;
+        if (!list || sz == 0) { res = rb_groups_count; break; }
+        if (sz < rb_groups_count) { res = -EINVAL; break; }
+        for (i = 0; i < rb_groups_count; i++) list[i] = rb_groups[i];
+        res = rb_groups_count;
         break;
+    }
 #endif
 #ifdef __NR_setfsuid
     case __NR_setfsuid: {
@@ -2219,6 +2886,69 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                   : HOST_CALL(__NR_seccomp, r[0], r[1], r[2], 0, 0, 0);
         break;
 #endif
+    /* rlimit forgiveness (mirrors the QEMU engine, SENSES 0101):
+     * the guest zygote/system_server raise hard limits (NPROC,
+     * MEMLOCK, ...) past what the host app process is allowed;
+     * the host answers EPERM and the guest treats that as fatal.
+     * Retry clamped to the host hard limit and report success.
+     * AS/DATA/STACK are not applied at all (the guest window is
+     * not the host heap/stack), just reported as success.
+     * Only for the guest's own process. */
+#ifdef __NR_prlimit64
+    case __NR_prlimit64: {
+        int resource = (int)r[1];
+        unsigned long *nl = (unsigned long *)(uintptr_t)r[2];
+        unsigned long *ol = (unsigned long *)(uintptr_t)r[3];
+        struct { unsigned long cur, max; } oldv, clamped;
+        bool self = (r[0] == 0);
+        if (!self && r[0] > 0)
+            self = (r[0] == HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
+        if (!self || !nl) {
+            res = HOST_CALL(nr, r[0], r[1], r[2], r[3], 0, 0);
+            break;
+        }
+        memset(&oldv, 0, sizeof(oldv));
+        HOST_CALL(__NR_prlimit64, 0, resource, 0, (long)&oldv, 0, 0);
+        if (resource == 2 || resource == 3 || resource == 9) {   /* DATA/STACK/AS */
+            if (ol) { ol[0] = oldv.cur; ol[1] = oldv.max; }
+            res = 0;
+            break;
+        }
+        res = HOST_CALL(__NR_prlimit64, r[0], r[1], r[2], r[3], 0, 0);
+        if (res == -EPERM && nl[1] > oldv.max) {
+            clamped.cur = nl[0] < oldv.max ? nl[0] : oldv.max;
+            clamped.max = oldv.max;
+            if (HOST_CALL(__NR_prlimit64, r[0], resource, (long)&clamped, r[3], 0, 0) == 0)
+                res = 0;
+        }
+        break;
+    }
+#endif
+#ifdef __NR_setrlimit
+    case __NR_setrlimit: {
+        int resource = (int)r[0];
+        unsigned long *nl = (unsigned long *)(uintptr_t)r[1];
+        struct { unsigned long cur, max; } oldv, clamped;
+        if (resource == 2 || resource == 3 || resource == 9) {   /* DATA/STACK/AS */
+            res = 0;
+            break;
+        }
+        memset(&oldv, 0, sizeof(oldv));
+#if defined(__NR_prlimit64)
+        HOST_CALL(__NR_prlimit64, 0, resource, 0, (long)&oldv, 0, 0);
+#elif defined(__NR_getrlimit)
+        HOST_CALL(__NR_getrlimit, resource, (long)&oldv, 0, 0, 0, 0);
+#endif
+        res = HOST_CALL(__NR_setrlimit, r[0], r[1], 0, 0, 0, 0);
+        if (res == -EPERM && nl && nl[1] > oldv.max) {
+            clamped.cur = nl[0] < oldv.max ? nl[0] : oldv.max;
+            clamped.max = oldv.max;
+            if (HOST_CALL(__NR_setrlimit, resource, (long)&clamped, 0, 0, 0, 0) == 0)
+                res = 0;
+        }
+        break;
+    }
+#endif
     /* misc path translations */
 #ifdef __NR_inotify_add_watch
     case __NR_inotify_add_watch: {
@@ -2297,8 +3027,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_dup
     case __NR_dup:
         res = HOST_CALL(__NR_dup, r[0], 0, 0, 0, 0, 0);
-        if (res >= 0 && res < 4096 && r[0] >= 0 && r[0] < 4096)
+        if (res >= 0 && res < 4096 && r[0] >= 0 && r[0] < 4096) {
             rb_fd_kind[res] = rb_fd_kind[r[0]];
+            rb_fd_attr[res] = rb_fd_attr[r[0]];
+        }
         break;
 #endif
 #ifdef __NR_dup2
@@ -2308,8 +3040,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (res >= 0) {
             if (oldkind == FD_BINDER && r[0] != r[1])
                 rb_binder_close((int)r[1]);
-            if (res < 4096 && r[0] >= 0 && r[0] < 4096)
+            if (res < 4096 && r[0] >= 0 && r[0] < 4096) {
                 rb_fd_kind[res] = rb_fd_kind[r[0]];
+                rb_fd_attr[res] = rb_fd_attr[r[0]];
+            }
         }
         break;
     }
@@ -2321,8 +3055,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (res >= 0) {
             if (oldkind == FD_BINDER && r[0] != r[1])
                 rb_binder_close((int)r[1]);
-            if (res < 4096 && r[0] >= 0 && r[0] < 4096)
+            if (res < 4096 && r[0] >= 0 && r[0] < 4096) {
                 rb_fd_kind[res] = rb_fd_kind[r[0]];
+                rb_fd_attr[res] = rb_fd_attr[r[0]];
+            }
         }
         break;
     }
@@ -2349,6 +3085,86 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_mlock2:
         res = 0;
         break;
+#endif
+
+    /* fd xattr family: the fd already points at the tree file (or a
+     * fake memfd), so only the security.selinux fiction and the
+     * listing need help; everything else passes through unchanged.
+     * Without this, fgetxattr(fd, "security.selinux") went to the
+     * host and failed ENODATA/EPERM where the kernel would have
+     * answered the guest's file context. */
+#if defined(__NR_fgetxattr) || defined(__NR_fsetxattr) || \
+    defined(__NR_flistxattr) || defined(__NR_fremovexattr)
+#ifdef __NR_fgetxattr
+    case __NR_fgetxattr:
+#endif
+#ifdef __NR_fsetxattr
+    case __NR_fsetxattr:
+#endif
+#ifdef __NR_flistxattr
+    case __NR_flistxattr:
+#endif
+#ifdef __NR_fremovexattr
+    case __NR_fremovexattr:
+#endif
+    {
+        int is_list = 0, is_get = 0;
+        const char *name;
+#ifdef __NR_flistxattr
+        is_list = (nr == __NR_flistxattr);
+#endif
+#ifdef __NR_fgetxattr
+        is_get = (nr == __NR_fgetxattr);
+#endif
+        name = is_list ? NULL : (const char *)(uintptr_t)r[1];
+        if (!is_list && name && !strcmp(name, "security.selinux")) {
+            if (is_get) {
+                static const char ctx[] = "u:object_r:system_file:s0";
+                if (!r[2] && r[3]) res = -EFAULT;
+                else if (!r[3]) res = (long)strlen(ctx);
+                else if ((size_t)r[3] < strlen(ctx)) res = -ERANGE;
+                else {
+                    memcpy((void *)(uintptr_t)r[2], ctx, strlen(ctx));
+                    res = (long)strlen(ctx);
+                }
+            } else {
+                res = 0;   /* set/remove: label accepted, nothing stored */
+            }
+            break;
+        }
+        if (is_list && r[1] && r[2]) {
+            char *lst = (char *)(uintptr_t)r[1];
+            size_t cap = (size_t)r[2];
+            size_t total, rd = 0, wr = 0;
+            res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+            if (res <= 0) break;
+            total = (size_t)res;
+            if (total > cap) total = cap;
+            while (rd < total) {
+                char *nul = memchr(lst + rd, 0, total - rd);
+                size_t nl;
+                if (!nul) break;
+                nl = (size_t)(nul - (lst + rd)) + 1;
+                if (strcmp(lst + rd, "user.rbown"))
+                    memmove(lst + wr, lst + rd, nl), wr += nl;
+                rd += nl;
+            }
+            if (wr + 17 <= cap) {
+                memcpy(lst + wr, "security.selinux", 17);
+                res = (long)(wr + 17);
+            } else {
+                res = -ERANGE;
+            }
+            break;
+        }
+        if (is_list) {
+            long hr = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+            res = hr > 0 ? hr + 17 : hr;
+            break;
+        }
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+        break;
+    }
 #endif
 
     /* xattr family: re-root the path; security.selinux is answered from
@@ -2399,7 +3215,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                     memmove(lst + wr, lst + rd, nl), wr += nl;
                 rd += nl;
             }
-            res = (long)wr;
+            /* the kernel would also list security.selinux */
+            if (wr + 17 <= cap) {
+                memcpy(lst + wr, "security.selinux", 17);
+                res = (long)(wr + 17);
+            } else {
+                res = -ERANGE;
+            }
         }
         break;
     }
@@ -2436,12 +3258,40 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_socket
     case __NR_socket:
+        /* NETLINK_SELINUX (7) and NETLINK_KOBJECT_UEVENT (15): the
+         * host app cannot have these (SELinux denies
+         * netlink_selinux_socket; uevent binds need CAP_NET_ADMIN).
+         * libselinux's avc_init treats a failed socket/bind as
+         * fatal — on 6.0+ every later avc_has_perm hits
+         * assert(avc_running) and the process aborts, which took
+         * down init and servicemanager at 8.0 native startup.
+         * Answer with one end of a silent AF_UNIX socketpair
+         * (peer kept open and never written: reads block, poll
+         * times out, nonblocking reads EAGAIN — exactly the kernel
+         * behaviour when no policy change / uevent ever arrives;
+         * mirrors SENSES patch 0089 for QEMU mode).  The peer fd
+         * is deliberately leaked (one per avc_init/ueventd). */
+        if ((int)r[0] == 16 /* AF_NETLINK */ && ((int)r[2] == 7 || (int)r[2] == 15)) {
+            int sv[2];
+            long sr = HOST_CALL(__NR_socketpair, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0,
+                                (long)sv, 0, 0);
+            if (sr == 0) {
+                if (sv[0] >= 0 && sv[0] < 4096) rb_fd_kind[sv[0]] = FD_SELINUX_NL;
+                res = sv[0];
+                break;
+            }
+            /* fall through to the real socket on failure */
+        }
         res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
         if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_SOCKET;
         break;
 #endif
 #ifdef __NR_setsockopt
     case __NR_setsockopt:
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_SELINUX_NL) {
+            res = 0;
+            break;
+        }
         res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], 0);
         if (res < 0 && r[1] == 1) {
             if (r[2] == 32) { if (HOST_CALL(nr, r[0], r[1], 7, r[3], r[4], 0) == 0) res = 0; }
@@ -2800,6 +3650,24 @@ static const int rb_trapped[] = {
 #ifdef __NR_sendmsg
     __NR_sendmsg,
 #endif
+#ifdef __NR_prlimit64
+    __NR_prlimit64,
+#endif
+#ifdef __NR_setrlimit
+    __NR_setrlimit,
+#endif
+#ifdef __NR_fgetxattr
+    __NR_fgetxattr,
+#endif
+#ifdef __NR_fsetxattr
+    __NR_fsetxattr,
+#endif
+#ifdef __NR_flistxattr
+    __NR_flistxattr,
+#endif
+#ifdef __NR_fremovexattr
+    __NR_fremovexattr,
+#endif
 };
 
 static int rb_install_filter(void)
@@ -3067,8 +3935,10 @@ int main(int argc, char **argv, char **envp)
         if (ap)
             snprintf(rb_abstract_prefix, sizeof(rb_abstract_prefix), "%s", ap);
     }
-    snprintf(rb_props_host, sizeof(rb_props_host), "%s/dev/.rb-props", rb_tree);
+    snprintf(rb_props_host, sizeof(rb_props_host), "%s/dev/__properties__", rb_tree);
     snprintf(rb_execctx_host, sizeof(rb_execctx_host), "%s/dev/.rb-execctx", rb_tree);
+    snprintf(rb_rndbits_host, sizeof(rb_rndbits_host), "%s/dev/.rb-mmap-rnd-bits", rb_tree);
+    snprintf(rb_rndcompat_host, sizeof(rb_rndcompat_host), "%s/dev/.rb-mmap-rnd-compat-bits", rb_tree);
     {
         char *slash;
         snprintf(rb_socks_dir, sizeof(rb_socks_dir), "%s", rb_tree);
@@ -3084,7 +3954,28 @@ int main(int argc, char **argv, char **envp)
      * every boot.  Reset+seed it here (once per rbself launch, i.e.
      * once per guest boot) instead of letting a previous boot's
      * contents leak into this one. */
-    rb_props_seed(1);
+    {
+        char devdir[PATH_MAX_RB];
+        snprintf(devdir, sizeof(devdir), "%s/dev", rb_tree);
+        mkdir(devdir, 0755);
+        /* Old single-file backing: remove so mkdir can take its place. */
+        unlink(rb_props_host);
+        mkdir(rb_props_host, 0755);
+    }
+    /* mmap_rnd_bits backing files: 7.0+ init writes its arch minimum
+     * and reads it back to verify; start both at 28 (arm64 minimum)
+     * so the write-verify sequence sees the guest's own value. */
+    {
+        const char *paths[2] = { rb_rndbits_host, rb_rndcompat_host };
+        int i;
+        for (i = 0; i < 2; i++) {
+            int pfd = open(paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (pfd >= 0) {
+                if (write(pfd, "28\n", 3) < 0) { /* ignore */ }
+                close(pfd);
+            }
+        }
+    }
     guest_argv = argv + 3;
     guest_argc = argc - 3;
     while (envp[envc]) envc++;

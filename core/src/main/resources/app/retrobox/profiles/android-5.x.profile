@@ -1,7 +1,12 @@
 # Android 5.0–5.1（Lollipop，API 21–22）
+# 4.2 起 Wi-Fi 介面是 wlan0、藍牙是 Bluedroid（HCI socket），
+# 見 wifi-wpa-wlan0 與 bluetooth-bluedroid 片段；先前 5.x 只套了
+# eth0 的 wifi 片段，socket 名稱與框架對不上，Wi-Fi 連不上。
 include common
 include wifi-wpa-eth0
+include wifi-wpa-wlan0
 include telephony
+include bluetooth-bluedroid
 include dalvik-heap
 include external-storage
 include external-storage-vold

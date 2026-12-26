@@ -39,6 +39,7 @@ object Gpu {
      */
     fun install(system: File, libs: File?, abi64: Boolean = false, sdk: Int = 0) {
         val libDir = if (abi64) "lib64" else "lib"
+        purgeVendorEgl(system, keepEmulation = libs != null)
         for ((name, dir) in GUEST_FILES) {
             val target = File(File(system, dir.replaceFirst("lib", libDir)), name)
             if (libs == null) {
@@ -51,16 +52,64 @@ object Gpu {
             File(libs, name).copyTo(target, overwrite = true)
             target.setReadable(true, false)
         }
-        val cfg = File(system, "$libDir/egl/egl.cfg")
-        if (libs != null) {
-            if (sdk in 1..15) {
-                // 2.x 的 Loader 把 "0 0 tag" 當成它堅持的軟體實作，
-                // 兩行共存會讓程式可能拿到 libagl(PixelFlinger) 的
-                // config；到 4.0.4 為止只放一行（同原廠 dhd 寫法）。
-                cfg.writeText("0 0 emulation\n")
-            } else {
-                // 4.1 取非 android 的那一個。
-                cfg.writeText("0 0 android\n0 1 emulation\n")
+        // egl.cfg 每次開機重寫所有 loader 可能讀的位置：4.4 的 loader
+        // 先看 /vendor/lib/egl/egl.cfg，舊樹那裡留著原廠 adreno 條目時
+        // SF 就載原廠驅動開 kgsl 失敗 abort，system 那份寫對也沒用。
+        // 不用重新匯入：開機期把每份 cfg 都對齊目前模式。
+        val text = when {
+            libs == null -> "0 0 android\n"
+            sdk in 1..15 -> "0 0 emulation\n"
+            else -> "0 0 android\n0 1 emulation\n"
+        }
+        val tree = system.parentFile
+        for (rel in listOf(
+            "$libDir/egl/egl.cfg",
+            "vendor/$libDir/egl/egl.cfg",
+        )) {
+            val cfg = File(system, rel)
+            if (cfg.parentFile?.isDirectory == true) cfg.writeText(text)
+        }
+        if (tree != null) {
+            for (rel in listOf("vendor/$libDir/egl/egl.cfg", "vendor/lib/egl/egl.cfg", "vendor/lib64/egl/egl.cfg")) {
+                val cfg = File(tree, rel)
+                if (cfg.parentFile?.isDirectory == true && !java.nio.file.Files.isSymbolicLink(cfg.parentFile.toPath())) {
+                    cfg.writeText(text)
+                }
+            }
+        }
+    }
+
+
+    /**
+     * 4.4 的 EGL Loader 不讀 egl.cfg，改掃 /vendor/lib/egl 與
+     * /system/lib/egl 目錄取第一個 lib{EGL,GLES*}_*.so（只跳過
+     * libGLES_android）。舊樹留著原廠 adreno 時 SF 就載它開 kgsl
+     * 失敗 abort。每次開機清掉非 android／emulation 的 EGL 驅動，
+     * 舊樹不用重新匯入；GPU 關時 emulation 也清，走軟體路。
+     */
+    private fun purgeVendorEgl(system: File, keepEmulation: Boolean) {
+        val tree = system.parentFile ?: return
+        val pattern = Regex("^lib(EGL|GLES|GLESv1_CM|GLESv2)(_.*)?\\.so$")
+        val dirs = listOf(
+            File(system, "lib/egl"), File(system, "lib64/egl"),
+            File(system, "vendor/lib/egl"), File(system, "vendor/lib64/egl"),
+            File(tree, "vendor/lib/egl"), File(tree, "vendor/lib64/egl"),
+        )
+        for (dir in dirs) {
+            // 中間層是符號連結就跳過，避免穿到宿主同名路徑；
+            // 目錄本身是連結時其目標會以另一條路徑被掃到。
+            var cur = tree
+            var linked = false
+            for (part in dir.path.removePrefix(tree.path).trim('/').split('/')) {
+                cur = File(cur, part)
+                if (java.nio.file.Files.isSymbolicLink(cur.toPath())) { linked = true; break }
+            }
+            if (linked || !dir.isDirectory) continue
+            for (f in dir.listFiles() ?: continue) {
+                if (!pattern.matches(f.name)) continue
+                if (f.name == "libGLES_android.so") continue
+                if (keepEmulation && f.name.endsWith("_emulation.so")) continue
+                f.delete()
             }
         }
     }

@@ -116,7 +116,7 @@ const GLubyte *my_glGetString (void *self, GLenum name)
     if (s_egl) {
         return (const GLubyte*)s_egl->getGLString(name);
     }
-    return NULL;
+    return (const GLubyte*)"";
 }
 
 void init()
