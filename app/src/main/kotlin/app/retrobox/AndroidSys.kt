@@ -31,7 +31,7 @@ object AndroidSys : Sys {
         val s = Os.lstat(file.path)
         app.retrobox.core.Stat(
             s.st_mode, s.st_size, s.st_uid, s.st_gid, s.st_mtime,
-            s.st_dev, s.st_ino, s.st_nlink, s.st_rdev,
+            s.st_dev, s.st_ino, s.st_nlink.toInt(), s.st_rdev,
         )
     } catch (e: ErrnoException) {
         null
