@@ -92,10 +92,12 @@ GUEST_SELINUX, GUEST_START_LOG не перебивают стенд; обычн�
  
          /*
           * ★★★ Режим «init прошивки» (патч 0079): личность переживает execve.
-@@ -9931,24 +9935,52 @@
+@@ -9931,26 +9935,54 @@
           * Без GUEST_FWINIT=1 всё как прежде.
           */
-         int nid = guest_fwinit() ? guest_ids_child_env(idenv, GUEST_IDS_ENV_N) : 0;
+         char *gpath = lock_user_string(pathname);
+         int nid = guest_fwinit() ? guest_ids_child_env(gpath, idenv, GUEST_IDS_ENV_N) : 0;
+         unlock_user(gpath, pathname, 0);
 +        /*
 +         * ★ SELinux «всё разрешено» (патч 0086): ребёнок начинает с контекстом
 +         * exec (если записан в /proc/self/attr/exec), иначе с прежним current;

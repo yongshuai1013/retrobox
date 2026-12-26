@@ -177,6 +177,7 @@ struct egl_surface_t {
 
     virtual     void        setSwapInterval(int interval) = 0;
     virtual     EGLBoolean  swapBuffers() = 0;
+    virtual     void        refreshSize() {}
 
     EGLint      getSwapBehavior() const;
     uint32_t    getRcSurface()   { return rcSurface; }
@@ -235,6 +236,7 @@ struct egl_window_surface_t : public egl_surface_t {
 
     virtual void       setSwapInterval(int interval);
     virtual EGLBoolean swapBuffers();
+    virtual void       refreshSize();
 
 private:
     egl_window_surface_t(
@@ -255,13 +257,41 @@ egl_window_surface_t::egl_window_surface_t (
 {
     // keep a reference on the window
     nativeWindow->common.incRef(&nativeWindow->common);
-    EGLint w,h;
-    nativeWindow->query(nativeWindow, NATIVE_WINDOW_WIDTH, &w);
-    setWidth(w);
-    nativeWindow->query(nativeWindow, NATIVE_WINDOW_HEIGHT, &h);
-    setHeight(h);
+    refreshSize();
     ALOGE("rbgl win ctor: ver=%d %dx%d pid=%d", nativeWindow->common.version,
-            (int)w, (int)h, (int)getpid());
+            (int)getWidth(), (int)getHeight(), (int)getpid());
+}
+
+/* The window query can report 1x1 before layout (preview surfaces) while
+ * the dequeued buffer already carries the real size (e.g. 480x800).
+ * eglQuerySurface must report the real size: RenderScript aborts on
+ * EGL/Surface size mismatch. Prefer buffer dimensions, then the
+ * window query, then the default size. */
+void egl_window_surface_t::refreshSize()
+{
+    EGLint w = 0, h = 0;
+    if (buffer && buffer->width > 1 && buffer->height > 1) {
+        setWidth(buffer->width);
+        setHeight(buffer->height);
+        return;
+    }
+    if (nativeWindow->query(nativeWindow, NATIVE_WINDOW_WIDTH, &w) != NO_ERROR)
+        w = 0;
+    if (nativeWindow->query(nativeWindow, NATIVE_WINDOW_HEIGHT, &h) != NO_ERROR)
+        h = 0;
+    if (w <= 1 || h <= 1) {
+        EGLint dw = 0, dh = 0;
+        if (nativeWindow->query(nativeWindow, NATIVE_WINDOW_DEFAULT_WIDTH, &dw) == NO_ERROR &&
+            nativeWindow->query(nativeWindow, NATIVE_WINDOW_DEFAULT_HEIGHT, &dh) == NO_ERROR &&
+            dw > w && dh > h) {
+            w = dw;
+            h = dh;
+        }
+    }
+    if (w > 0 && h > 0) {
+        setWidth(w);
+        setHeight(h);
+    }
 }
 
 EGLBoolean egl_window_surface_t::init()
@@ -290,6 +320,8 @@ EGLBoolean egl_window_surface_t::init()
     if (dq != NO_ERROR) {
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
     }
+    refreshSize();
+    ALOGE("rbgl win init: surface %dx%d", (int)getWidth(), (int)getHeight());
     nativeWindow->lockBuffer(nativeWindow, buffer);
 
     DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
@@ -355,6 +387,7 @@ EGLBoolean egl_window_surface_t::swapBuffers()
         buffer = NULL;
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
     }
+    refreshSize();
     nativeWindow->lockBuffer(nativeWindow, buffer);
 
     rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface,
@@ -761,9 +794,11 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface, EGLint attribu
             ret = s_display.getConfigAttrib(surface->config, EGL_CONFIG_ID, value);
             break;
         case EGL_WIDTH:
+            surface->refreshSize();
             *value = surface->getWidth();
             break;
         case EGL_HEIGHT:
+            surface->refreshSize();
             *value = surface->getHeight();
             break;
         case EGL_TEXTURE_FORMAT:
