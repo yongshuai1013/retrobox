@@ -22,7 +22,15 @@ service iprenew_wlan0 /system/bin/sh /system/etc/rb-dhcp.sh wlan0
     disabled
     oneshot
 
-service p2p_supplicant /system/bin/sleep 2000000000
+service p2p_supplicant /system/bin/sh /system/etc/rb-supplicant.sh
     disabled
     oneshot
+
+# 4.2 起框架 p2pSupported 時只啟 p2p_supplicant、從不啟
+# wpa_supplicant，閘門觸發要跟著這個服務名走。
+on property:init.svc.p2p_supplicant=running
+    write /dev/rb/wpa 1
+
+on property:init.svc.p2p_supplicant=stopped
+    write /dev/rb/wpa 0
 END

@@ -417,7 +417,9 @@ bool rb_hci_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
 /*
  * 4.2 起的 Bluedroid 不走核心 HCI socket：stack 經原廠 libbt-vendor
  * 開傳輸節點直接講 HCI。Qualcomm SMD 世代（Nexus 4）是 MCT 雙通道：
- * /dev/smd2 講 command/event、/dev/smd3 講 ACL，封包不帶 H4 型別
+ * /dev/smd3 講 command/event（APPS_RIVA_BT_CMD）、/dev/smd2 講 ACL
+ * （APPS_RIVA_BT_ACL；msm_smd_tty 的 smd_configs 與後代 DTS alias
+ * 皆然，Build 29 寫反、指令全被 ACL 排水執行緒丟掉），封包不帶 H4 型別
  * 位元組；UART 世代（/dev/ttyHS0）是 H4，型別位元組 0x01/0x02/0x03
  * 在前、event 以 0x04 回。客體沒有這顆晶片，節點不存在時
  * USERIAL_OPEN 直接失敗，preload 等滿 3 秒逾時，adapter 回 OFF。
@@ -472,6 +474,7 @@ static bool hci_send_evt(RbHciConn *c, uint8_t code,
     }
     buf[n++] = code;
     buf[n++] = len;
+    fprintf(stderr, "[rb-hci] evt code=0x%02x len=%d\n", code, len);
     memcpy(buf + n, params, len);
     return hci_write_all(c->fd, buf, n + len);
 }
@@ -646,7 +649,15 @@ static void *hci_thread(void *arg)
     if (c->mode == RB_HCI_MCT_ACL) {
         /* ACL 通道只排水：沒有對端，stack 寫什麼都丟棄，
          * 不排水會在緩衝滿時把 stack 的寫入堵住。 */
-        while (read(c->fd, buf, sizeof(buf)) > 0) {
+        {
+            ssize_t n;
+            bool first = true;
+            while ((n = read(c->fd, buf, sizeof(buf))) > 0) {
+                if (first) {
+                    fprintf(stderr, "[rb-hci] acl drain first %zd bytes\n", n);
+                    first = false;
+                }
+            }
         }
         goto out;
     }
@@ -680,7 +691,12 @@ static void *hci_thread(void *arg)
             }
         }
         if (total > 0 && have >= total) {
-            bool ok = hdr == 0 ||
+            bool ok;
+            if (hdr != 0) {
+                fprintf(stderr, "[rb-hci] cmd opcode=0x%04x req_len=%d\n",
+                        opcode, req_len);
+            }
+            ok = hdr == 0 ||
                       hci_handle_cmd(c, opcode, req, req_len);
 
             memmove(buf, buf + total, have - total);
@@ -706,6 +722,7 @@ static void *hci_thread(void *arg)
         }
     }
 out:
+    fprintf(stderr, "[rb-hci] thread exit mode=%d\n", (int)c->mode);
     close(c->fd);
     free(c);
     return NULL;
@@ -722,10 +739,10 @@ bool rb_bt_open(const char *path, int flags, int *ret)
     if (!path || !on || *on != '1') {
         return false;
     }
-    if (!strcmp(path, "/dev/smd2")) {
-        mode = RB_HCI_MCT_CMD;
-    } else if (!strcmp(path, "/dev/smd3")) {
-        mode = RB_HCI_MCT_ACL;
+    if (!strcmp(path, "/dev/smd3")) {
+        mode = RB_HCI_MCT_CMD;      /* APPS_RIVA_BT_CMD */
+    } else if (!strcmp(path, "/dev/smd2")) {
+        mode = RB_HCI_MCT_ACL;      /* APPS_RIVA_BT_ACL */
     } else if (!strcmp(path, "/dev/ttyHS0")) {
         mode = RB_HCI_H4;
     } else {
@@ -756,6 +773,8 @@ bool rb_bt_open(const char *path, int flags, int *ret)
         return true;
     }
     pthread_detach(th);
+    fprintf(stderr, "[rb-hci] open %s mode=%d guest_fd=%d flags=0x%x\n",
+            path, (int)mode, sv[0], flags);
     if (flags & O_NONBLOCK) {
         fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
     }

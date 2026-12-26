@@ -14,7 +14,7 @@ on boot
     mkdir /data/misc/wifi/sockets 0770 wifi wifi
     mkdir /data/misc/dhcp 0770 dhcp dhcp
 
-service wpa_supplicant /system/bin/sleep 2000000000
+service wpa_supplicant /system/bin/sh /system/etc/rb-supplicant.sh
     disabled
     oneshot
 
@@ -34,6 +34,21 @@ on property:init.svc.wpa_supplicant=stopped
 END
 
 [files]
+system/etc/rb-supplicant.sh <<END
+#!/system/bin/sh
+# RetroBox：假 supplicant 本體是 radiod 的 wpa socket，這支服務只是
+# 讓 init.svc.<name> 形狀成立的佔位。必須忽略 SIGTERM：4.4 框架
+# startSupplicant 先 ctl.stop、10ms 後 ctl.start，再輪詢 init.svc；
+# 若佔位 sleep 被 stop 殺掉，輪詢會在 stopped 中間態看到 serial
+# 變化就判「supplicant 啟動失敗」（Build 29 開機即啟用 Wi-Fi 時
+# 中招，上一場手動開啟時序不同才通）。忽略 TERM 後服務恆 running，
+# stopSupplicant 等不到 stopped 會逾時記錄，但下次 start 直接見
+# running 成功，radiod socket 本來就常駐，形狀一致。
+trap '' TERM
+while true; do
+    sleep 3600
+done
+END
 system/etc/rb-dhcp.sh <<END
 #!/system/bin/sh
 # RetroBox：虛擬網卡的位址固定，不需要真的跑 DHCP。

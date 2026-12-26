@@ -172,14 +172,23 @@ static void rb_cmdline_put(void);
 static int rb_ids_get(int pid, uid_t *u, gid_t *g);
 
 
+/* Guest init (Oreo second stage) dup2s /dev/null over 0/1/2 early
+ * in main; rb_log on fd 2 would go silent exactly when it matters
+ * (Build 29 exit(1) left no trace).  main() dups stderr to a high
+ * fd before entering the guest and every rbself log write goes
+ * there; guest close/dup2 onto that fd is refused in the trap
+ * handler.  Forked guest services inherit it, so their traps log
+ * to the same init.out. */
+static int rb_log_fd = 2;
+
 static void rb_log(const char *fmt, ...)
 {
     if (!rb_debug_on) return;
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    vdprintf(rb_log_fd, fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
+    dprintf(rb_log_fd, "\n");
 }
 
 /* Raw host syscall (executes for real: PCs making this call are never
@@ -2359,6 +2368,11 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = HOST_CALL(__NR_openat, r[0], r[1], r[2], r[3], 0, 0);
         }
         if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+        if (res < 0)
+            rb_log("openat %s flags=%lx -> %ld pc=%lx lr=%lx",
+                   ag ? ag : (const char *)r[1], (unsigned long)flags, res,
+                   (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
         break;
     }
 #endif
@@ -2521,6 +2535,11 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = HOST_CALL(nr, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
         else
             res = HOST_CALL(nr, r[0], r[1], r[2], r[3], 0, 0);
+        if (res < 0)
+            rb_log("faccessat %s mode=%lx -> %ld pc=%lx lr=%lx",
+                   ag ? ag : (const char *)r[1], (unsigned long)r[2], res,
+                   (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
         break;
     }
 #endif
@@ -2673,6 +2692,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_close
     case __NR_close: {
         int fd = (int)r[0];
+        if (fd == rb_log_fd && rb_log_fd != 2) {
+            rb_log("guest close(rb_log_fd=%d) refused pc=%lx lr=%lx",
+                   fd, (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
+            res = 0;
+            break;
+        }
         if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER)
             rb_binder_close(fd);
         if (fd >= 0 && fd < 4096 && rb_fd_attr[fd]) {
@@ -3143,7 +3169,15 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
     /* mount family: fake success (virtual mounts are stage 2) */
 #ifdef __NR_mount
-    case __NR_mount: res = 0; break;
+    case __NR_mount:
+        rb_log("mount %s -> %s type=%s flags=%lx (fake ok) pc=%lx lr=%lx",
+               r[0] ? (const char *)r[0] : "(null)",
+               r[1] ? (const char *)r[1] : "(null)",
+               r[2] ? (const char *)r[2] : "(null)",
+               (unsigned long)r[3],
+               (unsigned long)uc->uc_mcontext.pc,
+               (unsigned long)r[30]);
+        res = 0; break;
 #endif
 #ifdef __NR_umount2
     case __NR_umount2: res = 0; break;
@@ -3523,6 +3557,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_dup2
     case __NR_dup2: {
+        if ((int)r[1] == rb_log_fd && rb_log_fd != 2 && r[0] != r[1]) {
+            rb_log("guest dup2 onto rb_log_fd=%d refused pc=%lx lr=%lx",
+                   rb_log_fd, (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
+            res = r[1];
+            break;
+        }
         unsigned char oldkind = (r[1] >= 0 && r[1] < 4096) ? rb_fd_kind[r[1]] : FD_NONE;
         res = HOST_CALL(__NR_dup2, r[0], r[1], 0, 0, 0, 0);
         if (res >= 0) {
@@ -3538,6 +3579,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_dup3
     case __NR_dup3: {
+        if ((int)r[1] == rb_log_fd && rb_log_fd != 2 && r[0] != r[1]) {
+            rb_log("guest dup3 onto rb_log_fd=%d refused pc=%lx lr=%lx",
+                   rb_log_fd, (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
+            res = r[1];
+            break;
+        }
         unsigned char oldkind = (r[1] >= 0 && r[1] < 4096) ? rb_fd_kind[r[1]] : FD_NONE;
         res = HOST_CALL(__NR_dup3, r[0], r[1], r[2], 0, 0, 0);
         if (res >= 0) {
@@ -4058,6 +4106,28 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
         break;
 #endif
+#if defined(__NR_exit) || defined(__NR_exit_group)
+#ifdef __NR_exit
+    case __NR_exit:
+#endif
+#ifdef __NR_exit_group
+    case __NR_exit_group:
+#endif
+        /* Build 29: 8.0 second-stage init exit(1) silently -- no
+         * FAULT, no logcat, services never started.  Trap the exit
+         * family only to name the caller (pc/lr/code/pid), then do
+         * exactly what the guest asked: exit stays thread exit,
+         * exit_group stays process exit.  lr is the return address
+         * into the caller of the bionic exit stub, which is what
+         * identifies the failing early-init check. */
+        rb_log("guest %s code=%ld pid=%d tid=%d pc=%lx lr=%lx",
+               nr == __NR_exit_group ? "exit_group" : "exit",
+               (long)r[0], (int)getpid(), (int)syscall(__NR_gettid),
+               (unsigned long)uc->uc_mcontext.pc,
+               (unsigned long)r[30]);
+        HOST_CALL(nr, r[0], 0, 0, 0, 0, 0);
+        _exit(70);      /* unreachable unless host refused */
+#endif
     default:
         rb_log("unhandled trapped syscall %ld pc=%lx", nr, (unsigned long)uc->uc_mcontext.pc);
         res = -ENOSYS;
@@ -4074,7 +4144,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                           (unsigned long)rb_trace[trace_slot].a3, res,
                           (unsigned long)rb_trace[trace_slot].pc,
                           (unsigned long)rb_trace[trace_slot].lr);
-        if (tn > 0) HOST_CALL(__NR_write, 2, (long)tb, (long)tn, 0, 0, 0);
+        if (tn > 0) HOST_CALL(__NR_write, rb_log_fd, (long)tb, (long)tn, 0, 0, 0);
     }
 #ifdef __NR_munmap
     if (nr == __NR_munmap)
@@ -4296,6 +4366,12 @@ static const int rb_trapped[] = {
 #endif
 #ifdef __NR_setgroups
     __NR_setgroups,
+#endif
+#ifdef __NR_exit
+    __NR_exit,
+#endif
+#ifdef __NR_exit_group
+    __NR_exit_group,
 #endif
 #ifdef __NR_mount
     __NR_mount,
@@ -4548,7 +4624,7 @@ static void rb_puts2(const char *s)
 {
     size_t n = 0;
     while (s[n]) n++;
-    HOST_CALL(__NR_write, 2, (long)s, (long)n, 0, 0, 0);
+    HOST_CALL(__NR_write, rb_log_fd, (long)s, (long)n, 0, 0, 0);
 }
 static void rb_puthex(uintptr_t v)
 {
@@ -4562,7 +4638,7 @@ static void rb_puthex(uintptr_t v)
     }
     while (i > 0) {
         char c = buf[--i];
-        HOST_CALL(__NR_write, 2, (long)&c, 1, 0, 0, 0);
+        HOST_CALL(__NR_write, rb_log_fd, (long)&c, 1, 0, 0, 0);
     }
 }
 /* Safe peek at guest memory from the fault handler: pread on
@@ -4761,6 +4837,10 @@ int main(int argc, char **argv, char **envp)
      * init.out — the diagnostics zip is how native-mode problems get
      * reported.  RBSELF_QUIET=1 silences it. */
     rb_debug_on = getenv("RBSELF_QUIET") == NULL;
+    {
+        int lfd = fcntl(2, F_DUPFD, 1000);
+        if (lfd >= 0) rb_log_fd = lfd;
+    }
     if (argc < 4 || strcmp(argv[2], "--")) {
         fprintf(stderr, "usage: %s <tree> -- <guest argv...>\n", argv[0]);
         return 2;
