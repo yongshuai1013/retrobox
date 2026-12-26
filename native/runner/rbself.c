@@ -54,6 +54,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/auxv.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -104,7 +105,11 @@ static unsigned int rb_cap_eff[2], rb_cap_perm[2], rb_cap_inh[2];
 static unsigned int rb_cap_bset[2], rb_cap_amb[2];
 static int rb_keepcaps;
 static int rb_trace_on;
-struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, res; uintptr_t pc, lr; char path[96]; };
+struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, a3, res; uintptr_t pc, lr; char path[96]; };
+/* Main image extent as loaded (for the fake /proc/self/maps: parsers
+ * that locate the stack or the exe mapping must see ranges that
+ * actually contain sp / the entry point). */
+static uintptr_t rb_img_lo, rb_img_hi;
 static struct rb_trace_ent rb_trace[1024];
 static volatile int rb_trace_pos;
 static volatile int rb_hstk_owner;   /* handler-stack lock (defined early: execve child clears it) */
@@ -370,6 +375,9 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
     int i;
     bool ok = false;
 
+    *entry_out = 0;
+    *phdr_out = 0;
+    *phnum_out = 0;
     if (fd < 0) return false;
     if (read(fd, &eh, sizeof(eh)) != (ssize_t)sizeof(eh) ||
         memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64) {
@@ -492,6 +500,14 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
         }
     }
     *entry_out = load_bias + eh.e_entry;
+    if (interp_out) {   /* main image, not the interp */
+        rb_img_lo = covered_lo;
+        rb_img_hi = covered_hi;
+    }
+    rb_log("load %s type=%u entry=%lx phdr=%lx phnum=%u span=%lx-%lx",
+           host_path, eh.e_type, (unsigned long)*entry_out,
+           (unsigned long)*phdr_out, *phnum_out,
+           (unsigned long)covered_lo, (unsigned long)covered_hi);
     ok = true;
 out:
     free(ph);
@@ -615,21 +631,39 @@ static uintptr_t rb_setup_stack(uintptr_t top, const struct rb_loaded *img,
                     (unsigned char)(i * 31 + (int)getpid() + (int)(cur >> 4));
         }
     }
+    /* rbself is itself kernel-exec'd, so its own auxv carries the
+     * genuine AT_SYSINFO_EHDR (vdso), AT_PAGESZ, AT_HWCAP{,2},
+     * AT_MINSIGSTKSZ and AT_CLKTCK.  Forward those verbatim and patch
+     * only what describes the guest image / virtual ids — the shape
+     * a native supervisor that re-execs itself per guest program
+     * gets for free.  The old hand-built auxv omitted the vdso:
+     * bionic then leaves __libc_globals.vdso null and every
+     * clock_gettime/gettimeofday/getcpu falls back to a raw svc,
+     * a state no real exec presents. */
+#ifndef AT_SYSINFO_EHDR
+#define AT_SYSINFO_EHDR 33
+#endif
+#ifndef AT_MINSIGSTKSZ
+#define AT_MINSIGSTKSZ 51
+#endif
     rb_log("auxv: sp-block phdr=%lx phnum=%u entry=%lx base=%lx "
-           "hwcap=%lx hwcap2=%lx AT_RANDOM=%lx seed=%016lx %016lx",
+           "hwcap=%lx hwcap2=%lx pagesz=%lx vdso=%lx minsigstksz=%lx "
+           "clktck=%lx AT_RANDOM=%lx",
            (unsigned long)img->phdr, img->phnum,
            (unsigned long)img->entry,
            (unsigned long)(img->has_interp ? img->interp_base : 0),
            (unsigned long)getauxval(AT_HWCAP),
            (unsigned long)getauxval(26 /* AT_HWCAP2 */),
-           (unsigned long)random_addr,
-           (unsigned long)*(uintptr_t *)random_addr,
-           (unsigned long)*(uintptr_t *)(random_addr + 8));
+           (unsigned long)getauxval(AT_PAGESZ),
+           (unsigned long)getauxval(AT_SYSINFO_EHDR),
+           (unsigned long)getauxval(AT_MINSIGSTKSZ),
+           (unsigned long)getauxval(AT_CLKTCK),
+           (unsigned long)random_addr);
 
     /* contiguous block: [argc][argv..][NULL][envp..][NULL][auxv..] */
     {
         size_t nptrs = 1 + (size_t)(argc + 1) + (size_t)(envc + 1);
-        size_t naux = 40;
+        size_t naux = 48;   /* 24 pairs; AUX list below uses <= 21 */
         block = (uintptr_t *)((cur - (nptrs + naux) * sizeof(uintptr_t)) & ~15ULL);
     }
     a = block;
@@ -642,7 +676,7 @@ static uintptr_t rb_setup_stack(uintptr_t top, const struct rb_loaded *img,
     AUX(AT_PHDR, img->phdr ? img->phdr : GUEST_BASE);
     AUX(AT_PHENT, sizeof(Elf64_Phdr));
     AUX(AT_PHNUM, img->phnum);
-    AUX(AT_PAGESZ, 4096);
+    AUX(AT_PAGESZ, getauxval(AT_PAGESZ) ? getauxval(AT_PAGESZ) : 4096);
     AUX(AT_BASE, img->has_interp ? img->interp_base : 0);
     AUX(AT_FLAGS, 0);
     AUX(AT_ENTRY, img->entry);
@@ -651,13 +685,22 @@ static uintptr_t rb_setup_stack(uintptr_t top, const struct rb_loaded *img,
     AUX(AT_GID, v_gid);
     AUX(AT_EGID, v_egid);
     AUX(AT_HWCAP, getauxval(AT_HWCAP));
-    AUX(26 /* AT_HWCAP2 */, getauxval(26));
-    AUX(AT_CLKTCK, 100);
+    if (getauxval(26 /* AT_HWCAP2 */))
+        AUX(26, getauxval(26));
+    AUX(AT_CLKTCK, getauxval(AT_CLKTCK) ? getauxval(AT_CLKTCK) : 100);
     AUX(AT_SECURE, 0);
     AUX(AT_RANDOM, random_addr);
     AUX(AT_EXECFN, execfn_addr);
+    if (getauxval(AT_SYSINFO_EHDR))
+        AUX(AT_SYSINFO_EHDR, getauxval(AT_SYSINFO_EHDR));
+    if (getauxval(AT_MINSIGSTKSZ))
+        AUX(AT_MINSIGSTKSZ, getauxval(AT_MINSIGSTKSZ));
     AUX(AT_NULL, 0);
 #undef AUX
+    rb_log("auxv: sp=%lx argc=%d envc=%d sp_align=%lu aux_pairs=%ld",
+           (unsigned long)block, argc, envc,
+           (unsigned long)((uintptr_t)block & 15),
+           (long)((a - block) - (1 + (argc + 1) + (envc + 1))) / 2);
     free(tmp_argv);
     free(tmp_env);
     return (uintptr_t)block;
@@ -704,15 +747,26 @@ static int rb_fake_fd(const char *content, size_t len)
 
 static int rb_maps_content(char *buf, size_t cap)
 {
+    /* Ranges must contain what parsers look for: the exe mapping
+     * contains the entry point (low exec range for static init, not
+     * the window), and [stack] is the first guest stack exactly as
+     * rb_new_stack mapped it — usable [STACK_START+0x1000, +STACK_SIZE)
+     * above its guard page.  The old [stack] line ended one page
+     * below the real top, so the initial sp fell outside it; a
+     * main-thread stack-bounds parser (bionic pthread_getattr_np /
+     * stack-guard setup) then finds no stack mapping at all. */
+    uintptr_t lo = rb_img_lo ? rb_img_lo : GUEST_BASE;
+    uintptr_t hi = rb_img_hi > lo ? rb_img_hi : lo + GUEST_SPAN;
     return snprintf(buf, cap,
         "%012lx-%012lx r-xp 00000000 00:00 0\n"
-        "%012lx-%012lx r--p 00000000 00:00 0\n"
         "%012lx-%012lx rw-p 00000000 00:00 0\n"
+        "%012lx-%012lx rw-p 00000000 00:00 0                            [heap]\n"
         "%012lx-%012lx rw-p 00000000 00:00 0                            [stack]\n",
-        (unsigned long)GUEST_BASE, (unsigned long)(GUEST_BASE + GUEST_SPAN),
-        (unsigned long)GUEST_BASE, (unsigned long)(GUEST_BASE + GUEST_SPAN),
+        (unsigned long)lo, (unsigned long)hi,
         (unsigned long)ARENA_START, (unsigned long)ARENA_END,
-        (unsigned long)STACK_START, (unsigned long)(STACK_START + STACK_SIZE));
+        (unsigned long)RB_HEAP_START, (unsigned long)RB_HEAP_END,
+        (unsigned long)(STACK_START + 0x1000),
+        (unsigned long)(STACK_START + 0x1000 + STACK_SIZE));
 }
 
 static int rb_status_content(char *buf, size_t cap)
@@ -1769,6 +1823,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     rb_trace[trace_slot].a0 = r[0];
     rb_trace[trace_slot].a1 = r[1];
     rb_trace[trace_slot].a2 = r[2];
+    rb_trace[trace_slot].a3 = r[3];
     rb_trace[trace_slot].res = 0;
     rb_trace[trace_slot].pc = (uintptr_t)uc->uc_mcontext.pc;
     rb_trace[trace_slot].lr = (uintptr_t)r[30];
@@ -3363,6 +3418,58 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         break;
     }
 #endif
+    /* Early-init passthroughs: trapped only so the trace ring shows
+     * how far bionic static init got (main-thread late installs the
+     * alternate signal stack and tid address; malloc/ifunc/RELRO do
+     * mprotect+munmap; arc4random does getrandom; clock_gettime only
+     * reaches a svc when the vdso path is broken).  Semantics are
+     * the host kernel's, unchanged.  futex is deliberately absent:
+     * a waiting futex in here would hold the handler stack lock. */
+#if defined(__NR_sigaltstack) || defined(__NR_set_tid_address) || \
+    defined(__NR_mprotect) || defined(__NR_munmap) || \
+    defined(__NR_getrandom) || defined(__NR_uname) || \
+    defined(__NR_clock_gettime) || defined(__NR_gettimeofday) || \
+    defined(__NR_sched_getaffinity) || defined(__NR_sysinfo) || \
+    defined(__NR_getrlimit) || defined(__NR_madvise)
+#ifdef __NR_sigaltstack
+    case __NR_sigaltstack:
+#endif
+#ifdef __NR_set_tid_address
+    case __NR_set_tid_address:
+#endif
+#ifdef __NR_mprotect
+    case __NR_mprotect:
+#endif
+#ifdef __NR_munmap
+    case __NR_munmap:
+#endif
+#ifdef __NR_getrandom
+    case __NR_getrandom:
+#endif
+#ifdef __NR_uname
+    case __NR_uname:
+#endif
+#ifdef __NR_clock_gettime
+    case __NR_clock_gettime:
+#endif
+#ifdef __NR_gettimeofday
+    case __NR_gettimeofday:
+#endif
+#ifdef __NR_sched_getaffinity
+    case __NR_sched_getaffinity:
+#endif
+#ifdef __NR_sysinfo
+    case __NR_sysinfo:
+#endif
+#ifdef __NR_getrlimit
+    case __NR_getrlimit:
+#endif
+#ifdef __NR_madvise
+    case __NR_madvise:
+#endif
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+        break;
+#endif
     default:
         rb_log("unhandled trapped syscall %ld pc=%lx", nr, (unsigned long)uc->uc_mcontext.pc);
         res = -ENOSYS;
@@ -3372,9 +3479,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     if (rb_trace_on) {
         char tb[192];
         int tn = snprintf(tb, sizeof(tb),
-                          "rbself: trap nr=%ld a0=%lx a1=%lx a2=%lx -> %ld\n",
-                          nr, (unsigned long)r[0], (unsigned long)r[1],
-                          (unsigned long)r[2], res);
+                          "rbself: trap nr=%ld a0=%lx a1=%lx a2=%lx a3=%lx -> %ld pc=%lx lr=%lx\n",
+                          nr, (unsigned long)rb_trace[trace_slot].a0,
+                          (unsigned long)rb_trace[trace_slot].a1,
+                          (unsigned long)rb_trace[trace_slot].a2,
+                          (unsigned long)rb_trace[trace_slot].a3, res,
+                          (unsigned long)rb_trace[trace_slot].pc,
+                          (unsigned long)rb_trace[trace_slot].lr);
         if (tn > 0) HOST_CALL(__NR_write, 2, (long)tb, (long)tn, 0, 0, 0);
     }
     r[0] = res;
@@ -3668,6 +3779,43 @@ static const int rb_trapped[] = {
 #ifdef __NR_fremovexattr
     __NR_fremovexattr,
 #endif
+    /* early-init passthrough trace set (see handler) */
+#ifdef __NR_sigaltstack
+    __NR_sigaltstack,
+#endif
+#ifdef __NR_set_tid_address
+    __NR_set_tid_address,
+#endif
+#ifdef __NR_mprotect
+    __NR_mprotect,
+#endif
+#ifdef __NR_munmap
+    __NR_munmap,
+#endif
+#ifdef __NR_getrandom
+    __NR_getrandom,
+#endif
+#ifdef __NR_uname
+    __NR_uname,
+#endif
+#ifdef __NR_clock_gettime
+    __NR_clock_gettime,
+#endif
+#ifdef __NR_gettimeofday
+    __NR_gettimeofday,
+#endif
+#ifdef __NR_sched_getaffinity
+    __NR_sched_getaffinity,
+#endif
+#ifdef __NR_sysinfo
+    __NR_sysinfo,
+#endif
+#ifdef __NR_getrlimit
+    __NR_getrlimit,
+#endif
+#ifdef __NR_madvise
+    __NR_madvise,
+#endif
 };
 
 static int rb_install_filter(void)
@@ -3736,6 +3884,15 @@ __asm__(".text\n"
         "  mov x0, x2\n"
         "  mov x1, x3\n"
         "  mov x2, x4\n"
+        /* kernel exec zeroes the rest; host leftovers in x3-x30
+         * (incl. fp/lr) must not leak into guest early init */
+        "  mov x3, xzr\n  mov x4, xzr\n  mov x5, xzr\n  mov x6, xzr\n"
+        "  mov x7, xzr\n  mov x8, xzr\n  mov x9, xzr\n  mov x10, xzr\n"
+        "  mov x11, xzr\n  mov x12, xzr\n  mov x13, xzr\n  mov x14, xzr\n"
+        "  mov x15, xzr\n  mov x17, xzr\n  mov x18, xzr\n  mov x19, xzr\n"
+        "  mov x20, xzr\n  mov x21, xzr\n  mov x22, xzr\n  mov x23, xzr\n"
+        "  mov x24, xzr\n  mov x25, xzr\n  mov x26, xzr\n  mov x27, xzr\n"
+        "  mov x28, xzr\n  mov x29, xzr\n  mov x30, xzr\n"
         "  msr tpidr_el0, xzr\n"
         "  br x16\n"
         ".size rb_jump, .-rb_jump\n");
@@ -3787,6 +3944,18 @@ static long rb_peek(uintptr_t addr, void *buf, size_t len)
     return n;
 }
 
+/* Instruction word at addr (call sites: lr-4 holds the bl, whose
+ * imm26 names the callee entry — enough to identify the abort
+ * caller chain offline against the guest binary). */
+static void rb_putinsn(uintptr_t addr)
+{
+    unsigned int w = 0;
+    if (addr >= 4 && rb_peek(addr, &w, sizeof(w)) == (long)sizeof(w)) {
+        rb_puts2(" insn@0x"); rb_puthex(addr);
+        rb_puts2("=0x"); rb_puthex(w);
+    }
+}
+
 static void rb_fault(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -3803,11 +3972,32 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
     rb_puthex((uintptr_t)r[30]);
     rb_puts2(" sp=0x");
     rb_puthex((uintptr_t)uc->uc_mcontext.sp);
-    rb_puts2(" x0="); rb_puthex((uintptr_t)r[0]);
-    rb_puts2(" x1="); rb_puthex((uintptr_t)r[1]);
-    rb_puts2(" x2="); rb_puthex((uintptr_t)r[2]);
-    rb_puts2(" x8="); rb_puthex((uintptr_t)r[8]);
-    rb_puts2(" x29="); rb_puthex((uintptr_t)r[29]);
+    rb_puts2(" si_code="); rb_puthex((uintptr_t)(info ? info->si_code : 0));
+    {
+        int i;
+        rb_puts2("\nrbself: regs:");
+        for (i = 0; i < 31; i++) {
+            rb_puts2(" x"); rb_puthex((uintptr_t)i);
+            rb_puts2("=0x"); rb_puthex((uintptr_t)r[i]);
+        }
+        rb_puts2("\nrbself: insns:");
+        rb_putinsn(pc >= 4 ? pc - 4 : pc);
+        rb_putinsn(pc);
+        rb_putinsn((uintptr_t)r[30] >= 4 ? (uintptr_t)r[30] - 4 : 0);
+        rb_puts2("\n");
+    }
+    {
+        uintptr_t words[16];
+        long n = rb_peek((uintptr_t)uc->uc_mcontext.sp, words, sizeof(words));
+        int i;
+        rb_puts2("rbself: stack[sp..sp+128) read="); rb_puthex((uintptr_t)n);
+        if (n == (long)sizeof(words))
+            for (i = 0; i < 16; i++) {
+                rb_puts2(" ["); rb_puthex((uintptr_t)i);
+                rb_puts2("]=0x"); rb_puthex(words[i]);
+            }
+        rb_puts2("\n");
+    }
     {
         /* TLS state at fault time: whose TCB is installed, and what
          * its first slots hold (slot0=self, 1=thread id, 2=errno,
@@ -3843,6 +4033,7 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
                 break;
             }
             rb_puts2(" lr=0x"); rb_puthex(pair[1]);
+            rb_putinsn(pair[1] >= 4 ? pair[1] - 4 : 0);
             if (pair[0] <= fp) break;   /* chain must ascend the stack */
             fp = pair[0];
         }
@@ -3881,6 +4072,7 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
             rb_puts2(" a0="); rb_puthex((uintptr_t)e->a0);
             rb_puts2(" a1="); rb_puthex((uintptr_t)e->a1);
             rb_puts2(" a2="); rb_puthex((uintptr_t)e->a2);
+            rb_puts2(" a3="); rb_puthex((uintptr_t)e->a3);
             rb_puts2(" -> "); rb_puthex((uintptr_t)e->res);
             rb_puts2(" pc="); rb_puthex(e->pc);
             rb_puts2(" lr="); rb_puthex(e->lr);
@@ -4043,6 +4235,44 @@ int main(int argc, char **argv, char **envp)
     rb_trace_on = getenv("RBSELF_TRACE") != NULL;
     rb_ids_put();
     rb_binder_init();
+    {
+        /* Inherited host state a kernel exec would not present:
+         * blocked trap/fault signals (mask survives exec) and an
+         * RLIMIT_STACK unrelated to the 8 MiB guest stack (bionic
+         * derives the main-thread stack base/guard from it; an
+         * infinite or oversized limit puts the guard mmap at a
+         * wrapped or unrelated address).  Align both, log the rest. */
+        sigset_t unblock;
+        struct rlimit rl;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGSYS);
+        sigaddset(&unblock, SIGABRT);
+        sigaddset(&unblock, SIGSEGV);
+        sigaddset(&unblock, SIGBUS);
+        sigaddset(&unblock, SIGILL);
+        pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+        if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+            rb_log("rlimit: stack cur=%lu max=%lu guest_stack=%lu",
+                   (unsigned long)rl.rlim_cur, (unsigned long)rl.rlim_max,
+                   (unsigned long)STACK_SIZE);
+            if (rl.rlim_cur != STACK_SIZE) {
+                struct rlimit want = rl;
+                want.rlim_cur = STACK_SIZE;
+                if (want.rlim_max != RLIM_INFINITY &&
+                    want.rlim_max < STACK_SIZE)
+                    want.rlim_cur = want.rlim_max;
+                if (setrlimit(RLIMIT_STACK, &want) != 0)
+                    rb_log("rlimit: set stack cur=%lu failed errno=%d",
+                           (unsigned long)want.rlim_cur, errno);
+            }
+        }
+        if (getrlimit(RLIMIT_AS, &rl) == 0)
+            rb_log("rlimit: as cur=%lu max=%lu",
+                   (unsigned long)rl.rlim_cur, (unsigned long)rl.rlim_max);
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0)
+            rb_log("rlimit: nofile cur=%lu max=%lu",
+                   (unsigned long)rl.rlim_cur, (unsigned long)rl.rlim_max);
+    }
     rb_log("rbself: entering guest entry=%lx interp=%d sp=%lx argc=%d "
            "host_tpidr=%lx guest_tpidr=0",
            (unsigned long)img.entry, img.has_interp, (unsigned long)sp, guest_argc,

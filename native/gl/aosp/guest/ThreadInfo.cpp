@@ -18,10 +18,22 @@
 
 thread_store_t s_tls = THREAD_STORE_INITIALIZER;
 
+static EGLThreadExitFn s_threadExitFn = NULL;
+
+void setEGLThreadExitFn(EGLThreadExitFn fn)
+{
+    s_threadExitFn = fn;
+}
+
 static void tlsDestruct(void *ptr)
 {
     if (ptr) {
         EGLThreadInfo *ti = (EGLThreadInfo *)ptr;
+        // Unbind a still-current context before the connection closes;
+        // otherwise IS_CURRENT stays set forever and the next thread to
+        // make the context current gets EGL_BAD_ACCESS.
+        if (s_threadExitFn)
+            s_threadExitFn(ti);
         delete ti->hostConn;
         delete ti;
     }

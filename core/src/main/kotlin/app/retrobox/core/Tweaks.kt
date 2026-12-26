@@ -18,7 +18,12 @@ object Tweaks {
             // safeChild 擋下,所以兩個路徑都試:哪個是真實目錄就寫哪個。
             for (p in listOf("system/lib/egl/egl.cfg", "system/lib64/egl/egl.cfg")) {
                 val cfg = safeChild(tree, p, sys)
-                if (cfg?.parentFile?.isDirectory == true) cfg.writeText("0 0 android\n")
+                // cfg 本身是連結時不穿過去寫（可能指到宿主 /vendor，
+                // 唯讀回 EROFS）；寫失敗只記錄、不擋開機。
+                if (cfg != null && !sys.isSymlink(cfg) && cfg.parentFile?.isDirectory == true) {
+                    runCatching { cfg.writeText("0 0 android\n") }
+                        .onFailure { System.err.println("RetroBox Tweaks: 寫入 $p 失敗，略過：${it.message}") }
+                }
             }
         }
         // keep-hal 先跑、delete 後跑：保留清單是 delete 的例外，不是

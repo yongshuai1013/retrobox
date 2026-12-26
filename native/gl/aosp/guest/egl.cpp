@@ -34,6 +34,7 @@
 #include <hardware/gralloc.h>
 #include <cutils/properties.h>
 #include <errno.h>
+#include <pthread.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -150,6 +151,8 @@ EGLContext_t::EGLContext_t(EGLDisplay dpy, EGLConfig config, EGLContext_t* share
 {
     flags = 0;
     version = 1;
+    currentCount = 0;
+    doomed = false;
     clientState = new GLClientState();
     if (shareCtx)
         sharedGroup = shareCtx->getSharedGroup();
@@ -183,6 +186,14 @@ struct egl_surface_t {
     virtual     void        setSwapInterval(int interval) = 0;
     virtual     EGLBoolean  swapBuffers() = 0;
     virtual     void        refreshSize() {}
+    // Window surfaces dequeue lazily on first use (makeCurrent/swap),
+    // not at create time; pbuffers are ready immediately.
+    virtual     EGLBoolean  ensureReady() { return EGL_TRUE; }
+
+    // Binding lifecycle, guarded by the bind lock below: destroyed
+    // while current => doomed, freed when the last binding releases.
+    int         currentCount;
+    bool        doomed;
 
     EGLint      getSwapBehavior() const;
     uint32_t    getRcSurface()   { return rcSurface; }
@@ -213,7 +224,8 @@ protected:
 };
 
 egl_surface_t::egl_surface_t(EGLDisplay dpy, EGLConfig config, EGLint surfaceType)
-    : dpy(dpy), config(config), surfaceType(surfaceType), rcSurface(0)
+    : dpy(dpy), config(config), currentCount(0), doomed(false),
+      surfaceType(surfaceType), rcSurface(0)
 {
     width = 0;
     height = 0;
@@ -341,16 +353,18 @@ struct egl_window_surface_t : public egl_surface_t {
     virtual void       setSwapInterval(int interval);
     virtual EGLBoolean swapBuffers();
     virtual void       refreshSize();
+    virtual EGLBoolean ensureReady();
 
 private:
     egl_window_surface_t(
             EGLDisplay dpy, EGLConfig config, EGLint surfType,
             ANativeWindow* window);
-    EGLBoolean init();
 
     ANativeWindow*              nativeWindow;
     android_native_buffer_t*    buffer;
     int                         mSwapLog;
+    bool                        ready;
+    pthread_mutex_t             initLock;
 };
 
 egl_window_surface_t::egl_window_surface_t (
@@ -359,8 +373,10 @@ egl_window_surface_t::egl_window_surface_t (
 :   egl_surface_t(dpy, config, surfType),
     nativeWindow(window),
     buffer(NULL),
-    mSwapLog(0)
+    mSwapLog(0),
+    ready(false)
 {
+    pthread_mutex_init(&initLock, NULL);
     // keep a reference on the window
     nativeWindow->common.incRef(&nativeWindow->common);
     refreshSize();
@@ -400,8 +416,20 @@ void egl_window_surface_t::refreshSize()
     }
 }
 
-EGLBoolean egl_window_surface_t::init()
+EGLBoolean egl_window_surface_t::ensureReady()
 {
+    // Dequeue on first use, not in eglCreateWindowSurface: a surface
+    // that is created but never drawn to (preview surfaces, HWUI
+    // recreating its surface before destroying the old one) must not
+    // hold a dequeued buffer and starve the BufferQueue, which is
+    // what surfaced as EGL_BAD_ALLOC from createWindowSurface.
+    // Failure is retryable: nothing is held, the next makeCurrent or
+    // swap tries again once a buffer frees up.
+    pthread_mutex_lock(&initLock);
+    if (ready) {
+        pthread_mutex_unlock(&initLock);
+        return EGL_TRUE;
+    }
     /* 32-bit app windows: GB libagl sets the window usage explicitly
      * before dequeue (its connect()); the firmware default usage can
      * mix SW+H/W bits our gralloc rejects with -EINVAL, which fails
@@ -426,19 +454,30 @@ EGLBoolean egl_window_surface_t::init()
     if (dq != NO_ERROR || !buffer) {
         ALOGE("rbgl win init: dequeue failed dq=%d pid=%d", dq, (int)getpid());
         buffer = NULL;
+        pthread_mutex_unlock(&initLock);
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
-        return EGL_FALSE;
     }
     refreshSize();
     ALOGE("rbgl win init: surface %dx%d", (int)getWidth(), (int)getHeight());
     nativeWindow->lockBuffer(nativeWindow, buffer);
 
-    DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
+    HostConnection *hostCon = HostConnection::get();
+    renderControl_encoder_context_t *rcEnc = hostCon ? hostCon->rcEncoder() : NULL;
+    if (!rcEnc) {
+        ALOGE("rbgl win init: no host connection");
+        cancelWindowBuffer(nativeWindow, buffer);
+        buffer = NULL;
+        pthread_mutex_unlock(&initLock);
+        setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
+    }
     rcSurface = rcEnc->rcCreateWindowSurface(rcEnc, (uint32_t)config,
             getWidth(), getHeight());
     if (!rcSurface) {
         ALOGE("rcCreateWindowSurface returned 0");
-        return EGL_FALSE;
+        cancelWindowBuffer(nativeWindow, buffer);
+        buffer = NULL;
+        pthread_mutex_unlock(&initLock);
+        setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
     }
     {
         uint32_t hostHandle = buffer->handle
@@ -446,7 +485,8 @@ EGLBoolean egl_window_surface_t::init()
         ALOGE("rbgl win init: rcSurface=%u hostHandle=%u", rcSurface, hostHandle);
         rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface, hostHandle);
     }
-
+    ready = true;
+    pthread_mutex_unlock(&initLock);
     return EGL_TRUE;
 }
 
@@ -454,13 +494,8 @@ egl_window_surface_t* egl_window_surface_t::create(
         EGLDisplay dpy, EGLConfig config, EGLint surfType,
         ANativeWindow* window)
 {
-    egl_window_surface_t* wnd = new egl_window_surface_t(
-            dpy, config, surfType, window);
-    if (wnd && !wnd->init()) {
-        delete wnd;
-        wnd = NULL;
-    }
-    return wnd;
+    // No dequeue here; see ensureReady().
+    return new egl_window_surface_t(dpy, config, surfType, window);
 }
 
 egl_window_surface_t::~egl_window_surface_t() {
@@ -471,6 +506,7 @@ egl_window_surface_t::~egl_window_surface_t() {
     if (buffer) {
         cancelWindowBuffer(nativeWindow, buffer);
     }
+    pthread_mutex_destroy(&initLock);
     nativeWindow->common.decRef(&nativeWindow->common);
 }
 
@@ -481,6 +517,8 @@ void egl_window_surface_t::setSwapInterval(int interval)
 
 EGLBoolean egl_window_surface_t::swapBuffers()
 {
+    if (!ensureReady())
+        return EGL_FALSE;
     if (mSwapLog < 3) {
         mSwapLog++;
         ALOGE("rbgl win swap #%d rcSurface=%u buf=%p pid=%d", mSwapLog,
@@ -591,6 +629,89 @@ egl_pbuffer_surface_t* egl_pbuffer_surface_t::create(EGLDisplay dpy,
         pb = NULL;
     }
     return pb;
+}
+
+// ----------------------------------------------------------------------------
+// Binding lifecycle: currentCount/doomed/IS_CURRENT for contexts and
+// surfaces. Destroying an object that is still current only marks it
+// doomed; the real teardown (rcDestroy + free) happens when the last
+// binding is released. The old code freed immediately, leaving the
+// rendering thread's context->draw/read dangling (and a recycled
+// allocation could make eglMakeCurrent's "no binding change" check
+// skip the host rebind entirely).
+static pthread_mutex_t s_bindLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void freeContextNow(EGLContext_t *context)
+{
+    if (context->rcContext) {
+        DEFINE_HOST_CONNECTION;
+        if (rcEnc)
+            rcEnc->rcDestroyContext(rcEnc, context->rcContext);
+        context->rcContext = 0;
+    }
+    delete context;
+}
+
+static void freeSurfaceNow(egl_surface_t *surface)
+{
+    delete surface;
+}
+
+// Called with s_bindLock held; returns objects to free after unlocking
+// (teardown does RPCs and buffer cancels, which must not block other
+// threads' binding changes).
+struct DoomedObjects {
+    EGLContext_t *context;
+    egl_surface_t *draw;
+    egl_surface_t *read;
+    DoomedObjects() : context(NULL), draw(NULL), read(NULL) {}
+    void freeAll() {
+        if (draw) freeSurfaceNow(draw);
+        if (read && read != draw) freeSurfaceNow(read);
+        if (context) freeContextNow(context);
+    }
+};
+
+// Release one binding: the surfaces it held, and the context itself
+// when ctx is non-NULL (pass NULL when the same context stays bound
+// and only its surfaces change).
+static void unrefBindingLocked(EGLContext_t *ctx, EGLSurface draw,
+        EGLSurface read, DoomedObjects *doomed)
+{
+    if (draw) {
+        egl_surface_t *surf = static_cast<egl_surface_t*>(draw);
+        if (--surf->currentCount <= 0 && surf->doomed)
+            doomed->draw = surf;
+    }
+    if (read && read != draw) {
+        egl_surface_t *surf = static_cast<egl_surface_t*>(read);
+        if (--surf->currentCount <= 0 && surf->doomed)
+            doomed->read = surf;
+    }
+    if (ctx && --ctx->currentCount <= 0) {
+        ctx->flags &= ~EGLContext_t::IS_CURRENT;
+        if (ctx->doomed)
+            doomed->context = ctx;
+    }
+}
+
+// A thread exiting with a context current: unbind on the host and
+// release the binding, or IS_CURRENT stays set forever and every
+// later eglMakeCurrent of that context fails EGL_BAD_ACCESS.
+static void eglThreadExit(EGLThreadInfo *ti)
+{
+    if (!ti || !ti->currentContext)
+        return;
+    if (ti->hostConn && ti->hostConn->rcEncoder())
+        ti->hostConn->rcEncoder()->rcMakeCurrent(
+                ti->hostConn->rcEncoder(), 0, 0, 0);
+    DoomedObjects doomed;
+    pthread_mutex_lock(&s_bindLock);
+    unrefBindingLocked(ti->currentContext, ti->currentContext->draw,
+            ti->currentContext->read, &doomed);
+    ti->currentContext = NULL;
+    pthread_mutex_unlock(&s_bindLock);
+    doomed.freeAll();
 }
 
 static const char *getGLString(int glEnum)
@@ -898,8 +1019,16 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface eglSurface)
     VALIDATE_SURFACE_RETURN(eglSurface, EGL_FALSE);
 
     egl_surface_t* surface(static_cast<egl_surface_t*>(eglSurface));
-    delete surface;
-
+    pthread_mutex_lock(&s_bindLock);
+    if (surface->currentCount > 0) {
+        // Still current (possibly on another thread): mark and let the
+        // last unbind free it, instead of freeing under the renderer.
+        surface->doomed = true;
+        pthread_mutex_unlock(&s_bindLock);
+        return EGL_TRUE;
+    }
+    pthread_mutex_unlock(&s_bindLock);
+    freeSurfaceNow(surface);
     return EGL_TRUE;
 }
 
@@ -1055,10 +1184,16 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_c
         attrib_list+=2;
     }
 
+    setEGLThreadExitFn(&eglThreadExit);
     uint32_t rcShareCtx = 0;
     EGLContext_t * shareCtx = NULL;
     if (share_context) {
         shareCtx = static_cast<EGLContext_t*>(share_context);
+        pthread_mutex_lock(&s_bindLock);
+        bool shareDoomed = shareCtx->doomed;
+        pthread_mutex_unlock(&s_bindLock);
+        if (shareDoomed)
+            setErrorReturn(EGL_BAD_CONTEXT, EGL_NO_CONTEXT);
         rcShareCtx = shareCtx->rcContext;
         if (shareCtx->dpy != dpy)
             setErrorReturn(EGL_BAD_MATCH, EGL_NO_CONTEXT);
@@ -1088,19 +1223,18 @@ EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
     VALIDATE_CONTEXT_RETURN(ctx, EGL_FALSE);
 
     EGLContext_t * context = static_cast<EGLContext_t*>(ctx);
-
-    if (getEGLThreadInfo()->currentContext == context)
-    {
-        eglMakeCurrent(dpy, EGL_NO_CONTEXT, EGL_NO_SURFACE, EGL_NO_SURFACE);
+    pthread_mutex_lock(&s_bindLock);
+    if (context->currentCount > 0) {
+        // Current on this or another thread: stays usable until the
+        // last unbind, then freed there. (Previously this unbound only
+        // if current on the calling thread and freed regardless,
+        // leaving the rendering thread with a dangling context.)
+        context->doomed = true;
+        pthread_mutex_unlock(&s_bindLock);
+        return EGL_TRUE;
     }
-
-    if (context->rcContext) {
-        DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
-        rcEnc->rcDestroyContext(rcEnc, context->rcContext);
-        context->rcContext = 0;
-    }
-
-    delete context;
+    pthread_mutex_unlock(&s_bindLock);
+    freeContextNow(context);
     return EGL_TRUE;
 }
 
@@ -1115,40 +1249,111 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
     if ((read != EGL_NO_SURFACE || draw != EGL_NO_SURFACE) && (ctx == EGL_NO_CONTEXT))
         setErrorReturn(EGL_BAD_MATCH, EGL_FALSE);
 
+    setEGLThreadExitFn(&eglThreadExit);
     EGLContext_t * context = static_cast<EGLContext_t*>(ctx);
-    uint32_t ctxHandle = (context) ? context->rcContext : 0;
     egl_surface_t * drawSurf = static_cast<egl_surface_t *>(draw);
-    uint32_t drawHandle = (drawSurf) ? drawSurf->getRcSurface() : 0;
     egl_surface_t * readSurf = static_cast<egl_surface_t *>(read);
-    uint32_t readHandle = (readSurf) ? readSurf->getRcSurface() : 0;
-
-    //
-    // Nothing to do if no binding change has made
-    //
     EGLThreadInfo *tInfo = getEGLThreadInfo();
-    if (tInfo->currentContext == context &&
-        (context == NULL ||
-        (context && context->draw == draw && context->read == read))) {
-        return EGL_TRUE;
+
+    // Window surfaces dequeue lazily here (outside the bind lock:
+    // dequeue can block on the BufferQueue, and another thread may
+    // need the lock to destroy a surface and free a buffer).
+    if ((drawSurf && !drawSurf->ensureReady()) ||
+            (readSurf && readSurf != drawSurf && !readSurf->ensureReady())) {
+        // If the surface being replaced was destroyed while current,
+        // it still holds its dequeued buffer until unbind, which can
+        // starve this dequeue. Release that doomed binding and retry
+        // once; the old surface was already destroyed, so unbinding
+        // it early loses nothing.
+        bool oldDoomed = false;
+        pthread_mutex_lock(&s_bindLock);
+        if (tInfo->currentContext) {
+            egl_surface_t *od = static_cast<egl_surface_t*>(
+                    tInfo->currentContext->draw);
+            egl_surface_t *orr = static_cast<egl_surface_t*>(
+                    tInfo->currentContext->read);
+            oldDoomed = (od && od->doomed && od != drawSurf && od != readSurf) ||
+                    (orr && orr->doomed && orr != drawSurf && orr != readSurf);
+        }
+        pthread_mutex_unlock(&s_bindLock);
+        if (!oldDoomed)
+            return EGL_FALSE;  // error already set (EGL_BAD_ALLOC)
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if ((drawSurf && !drawSurf->ensureReady()) ||
+                (readSurf && readSurf != drawSurf && !readSurf->ensureReady()))
+            return EGL_FALSE;
     }
 
-    if (context && (context->flags & EGLContext_t::IS_CURRENT) && (context != tInfo->currentContext)) {
-        //context is current to another thread
+    pthread_mutex_lock(&s_bindLock);
+    if (context && context->doomed) {
+        pthread_mutex_unlock(&s_bindLock);
+        setErrorReturn(EGL_BAD_CONTEXT, EGL_FALSE);
+    }
+    if ((drawSurf && drawSurf->doomed) || (readSurf && readSurf->doomed)) {
+        pthread_mutex_unlock(&s_bindLock);
+        setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
+    }
+    if (context && context->currentCount > 0 &&
+            tInfo->currentContext != context) {
+        // Current on another thread.
+        pthread_mutex_unlock(&s_bindLock);
+        setErrorReturn(EGL_BAD_ACCESS, EGL_FALSE);
+    }
+    if ((drawSurf && drawSurf->currentCount > 0 &&
+                (!tInfo->currentContext ||
+                 (tInfo->currentContext->draw != draw &&
+                  tInfo->currentContext->read != draw))) ||
+            (readSurf && readSurf->currentCount > 0 &&
+                (!tInfo->currentContext ||
+                 (tInfo->currentContext->draw != read &&
+                  tInfo->currentContext->read != read)))) {
+        pthread_mutex_unlock(&s_bindLock);
         setErrorReturn(EGL_BAD_ACCESS, EGL_FALSE);
     }
 
-    DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
-    if (rcEnc->rcMakeCurrent(rcEnc, ctxHandle, drawHandle, readHandle) == EGL_FALSE) {
-        ALOGE("rcMakeCurrent returned EGL_FALSE");
+    // No "binding unchanged" early return: the host binding can have
+    // changed under us (surface resized on another thread, flush
+    // restore failure), and only re-issuing rcMakeCurrent resyncs it.
+    // Skipping it left GL rendering into a destroyed host pbuffer
+    // while the guest believed the surface was current.
+    HostConnection *hostCon = NULL;
+    renderControl_encoder_context_t *rcEnc = NULL;
+    if (context || tInfo->currentContext || tInfo->hostConn) {
+        hostCon = HostConnection::get();
+        rcEnc = hostCon ? hostCon->rcEncoder() : NULL;
+        if (!rcEnc) {
+            pthread_mutex_unlock(&s_bindLock);
+            ALOGE("egl: Failed to get host connection\n");
+            return EGL_FALSE;
+        }
+    }
+    uint32_t ctxHandle = (context) ? context->rcContext : 0;
+    uint32_t drawHandle = (drawSurf) ? drawSurf->getRcSurface() : 0;
+    uint32_t readHandle = (readSurf) ? readSurf->getRcSurface() : 0;
+    if (rcEnc && rcEnc->rcMakeCurrent(rcEnc, ctxHandle, drawHandle, readHandle) == EGL_FALSE) {
+        pthread_mutex_unlock(&s_bindLock);
+        ALOGE("rcMakeCurrent ctx=%u draw=%u read=%u returned EGL_FALSE",
+                ctxHandle, drawHandle, readHandle);
         setErrorReturn(EGL_BAD_CONTEXT, EGL_FALSE);
     }
 
-    //Now make the local bind
+    EGLContext_t *old = tInfo->currentContext;
+    EGLSurface oldDraw = old ? old->draw : EGL_NO_SURFACE;
+    EGLSurface oldRead = old ? old->read : EGL_NO_SURFACE;
+
+    // Ref the new binding before unref'ing the old one, so rebinding
+    // the same surface/context never transiently hits zero.
+    if (context && context != old) {
+        context->currentCount++;
+        context->flags |= EGLContext_t::IS_CURRENT;
+    }
+    if (drawSurf)
+        drawSurf->currentCount++;
+    if (readSurf && readSurf != drawSurf)
+        readSurf->currentCount++;
     if (context) {
         context->draw = draw;
         context->read = read;
-        context->flags |= EGLContext_t::IS_CURRENT;
-        //set the client state
         if (context->version == 2) {
             hostCon->gl2Encoder()->setClientState(context->getClientState());
             hostCon->gl2Encoder()->setSharedGroup(context->getSharedGroup());
@@ -1157,10 +1362,10 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
             hostCon->glEncoder()->setClientState(context->getClientState());
             hostCon->glEncoder()->setSharedGroup(context->getSharedGroup());
         }
-    } 
-    else {
+    }
+    else if (old) {
         //release ClientState & SharedGroup
-        if (tInfo->currentContext->version == 2) {
+        if (old->version == 2) {
             hostCon->gl2Encoder()->setClientState(NULL);
             hostCon->gl2Encoder()->setSharedGroup(GLSharedGroupPtr(NULL));
         }
@@ -1168,18 +1373,17 @@ EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLC
             hostCon->glEncoder()->setClientState(NULL);
             hostCon->glEncoder()->setSharedGroup(GLSharedGroupPtr(NULL));
         }
-
     }
-
-    if (tInfo->currentContext && tInfo->currentContext != context)
-        tInfo->currentContext->flags &= ~EGLContext_t::IS_CURRENT;
-
-    //Now make current
     tInfo->currentContext = context;
 
+    DoomedObjects doomed;
+    unrefBindingLocked(old != context ? old : NULL, oldDraw, oldRead, &doomed);
+    pthread_mutex_unlock(&s_bindLock);
+    doomed.freeAll();
+
     //Check maybe we need to init the encoder, if it's first eglMakeCurrent
-    if (tInfo->currentContext) {
-        if (tInfo->currentContext->version == 2) {
+    if (context) {
+        if (context->version == 2) {
             if (!hostCon->gl2Encoder()->isInitialized()) {
                 s_display.gles2_iface()->init();
                 hostCon->gl2Encoder()->setInitialized();

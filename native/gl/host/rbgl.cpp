@@ -193,7 +193,17 @@ struct BindFb {
         ok = egl.eglMakeCurrent(g_dpy, g_fb.surf, g_fb.surf, g_fb.ctx);
         if (!ok) logf("eglMakeCurrent(fb) 失敗 0x%x", egl.eglGetError());
     }
-    ~BindFb() { egl.eglMakeCurrent(g_dpy, prevDraw, prevRead, prevCtx); }
+    ~BindFb() {
+        if (!egl.eglMakeCurrent(g_dpy, prevDraw, prevRead, prevCtx)) {
+            // Do not strand the fb context as current on this thread: the
+            // next BindFb on another thread would fail EGL_BAD_ACCESS and
+            // colorbuffer creation (hence guest dequeue) would start
+            // failing. Unbind outright; the guest resyncs its binding on
+            // its next eglMakeCurrent (it no longer early-returns).
+            logf("eglMakeCurrent(restore after fb) 失敗 0x%x，改為解除綁定", egl.eglGetError());
+            egl.eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+    }
 };
 
 struct ColorBuffer {
@@ -230,10 +240,18 @@ struct ColorBuffer {
     }
 };
 
+struct Thread;
+
 struct RenderContext {
     EGLContext ctx = EGL_NO_CONTEXT;
     int config = 0;
     bool es2 = false;
+    uint32_t handle = 0;
+    // Host thread this context is current on, or nullptr. A context is
+    // current on at most one thread; nobody else may bind it (that is
+    // what produced rcMakeCurrent EGL_BAD_ACCESS 0x3002 for HWUI: the
+    // flush path bound the draw context on the swapping thread).
+    Thread* owner = nullptr;
     GLDecoderContextData data;
     ~RenderContext() {
         if (ctx != EGL_NO_CONTEXT) egl.eglDestroyContext(g_dpy, ctx);
@@ -245,6 +263,13 @@ struct WindowSurface {
     EGLSurface surf = EGL_NO_SURFACE;
     int config = 0;
     int width = 0, height = 0;
+    Thread* owner = nullptr;  // host thread it is current on, or nullptr
+    // Resize requested by a non-owner thread (rcSetWindowColorBuffer
+    // from create/swap on another guest thread). Destroying the old
+    // pbuffer under the owner thread desyncs its binding, so the
+    // realloc is deferred to the owner's next rcMakeCurrent, the same
+    // shape as AE-Plus allocating surface storage on the owning thread.
+    int pendingW = 0, pendingH = 0;
     std::shared_ptr<ColorBuffer> color;
     std::shared_ptr<RenderContext> drawCtx;
     ~WindowSurface() {
@@ -594,6 +619,7 @@ uint32_t rcCreateContext(uint32_t cfgIndex, uint32_t share, uint32_t glVersion) 
         return 0;
     }
     uint32_t h = newHandle();
+    c->handle = h;
     g_contexts[h] = c;
     g_clients[t_thread->pid].contexts.insert(h);
     VLOG("pid %d context %u ES%d", t_thread->pid, h, c->es2 ? 2 : 1);
@@ -602,6 +628,9 @@ uint32_t rcCreateContext(uint32_t cfgIndex, uint32_t share, uint32_t glVersion) 
 
 void rcDestroyContext(uint32_t h) {
     std::lock_guard<std::mutex> l(g_lock);
+    auto c = find(g_contexts, h);
+    if (c && c->owner && c->owner != t_thread)
+        logf("rcDestroyContext %u 仍 current 於另一執行緒，延後回收", h);
     g_contexts.erase(h);
     g_clients[t_thread->pid].contexts.erase(h);
 }
@@ -619,10 +648,15 @@ bool resizeSurface(WindowSurface& w, int width, int height) {
     w.surf = s;
     w.width = width;
     w.height = height;
+    w.pendingW = w.pendingH = 0;
     if (old != EGL_NO_SURFACE) {
         EGLSurface draw = egl.eglGetCurrentSurface(EGL_DRAW), read = egl.eglGetCurrentSurface(EGL_READ);
         if (draw == old || read == old) {
-            egl.eglMakeCurrent(g_dpy, draw == old ? s : draw, read == old ? s : read, egl.eglGetCurrentContext());
+            if (!egl.eglMakeCurrent(g_dpy, draw == old ? s : draw, read == old ? s : read,
+                                    egl.eglGetCurrentContext())) {
+                logf("resizeSurface win=%u 重綁失敗 0x%x，改為解除綁定", w.handle, egl.eglGetError());
+                egl.eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            }
         }
         egl.eglDestroySurface(g_dpy, old);
     }
@@ -643,6 +677,12 @@ uint32_t rcCreateWindowSurface(uint32_t cfgIndex, uint32_t width, uint32_t heigh
 
 void rcDestroyWindowSurface(uint32_t h) {
     std::lock_guard<std::mutex> l(g_lock);
+    auto w = find(g_windows, h);
+    if (w) {
+        if (w->owner && w->owner != t_thread)
+            logf("rcDestroyWindowSurface %u 仍 current 於另一執行緒，延後回收", h);
+        w->pendingW = w->pendingH = 0;
+    }
     g_windows.erase(h);
     g_clients[t_thread->pid].windows.erase(h);
 }
@@ -729,9 +769,26 @@ void flushWindow(WindowSurface& w) {
                  cb ? cb->width : -1, cb ? cb->height : -1);
         return;
     }
+    if (w.drawCtx->owner && w.drawCtx->owner != t_thread) {
+        // The draw context is current on another guest thread (e.g. HWUI
+        // draws on one thread, swap arrives on another). Binding it here
+        // either fails EGL_BAD_ACCESS or steals it and strands it on this
+        // thread if the restore below fails, after which the owner's
+        // next eglMakeCurrent fails BAD_ACCESS -> guest BAD_CONTEXT.
+        // Drop this frame instead of corrupting the binding.
+        static unsigned s_steal;
+        if (s_steal++ < 8)
+            logf("flush skip win=%u drawCtx=%u current 於另一執行緒 (swap pid=%d)",
+                 w.handle, w.drawCtx->handle, t_thread ? t_thread->pid : -1);
+        return;
+    }
     EGLContext prevCtx = egl.eglGetCurrentContext();
     EGLSurface prevDraw = egl.eglGetCurrentSurface(EGL_DRAW), prevRead = egl.eglGetCurrentSurface(EGL_READ);
-    if (!egl.eglMakeCurrent(g_dpy, w.surf, w.surf, w.drawCtx->ctx)) return;
+    if (!egl.eglMakeCurrent(g_dpy, w.surf, w.surf, w.drawCtx->ctx)) {
+        logf("flush win=%u eglMakeCurrent(drawCtx=%u) 失敗 0x%x",
+             w.handle, w.drawCtx->handle, egl.eglGetError());
+        return;
+    }
     // 第一步：在客體的 context 裡把畫面複製到 blit 紋理（透過 EGLImage 共享儲存）。
     bool es2 = w.drawCtx->es2;
     Gl& g = es2 ? gl2 : gl1;
@@ -769,7 +826,8 @@ void flushWindow(WindowSurface& w) {
                 gl1.glBindTexture(GL_TEXTURE_2D, 0);
                 gl1.glFlush();
             }
-            egl.eglMakeCurrent(g_dpy, fd, fr, fc);
+            if (!egl.eglMakeCurrent(g_dpy, fd, fr, fc))
+                logf("flush win=%u readback 後重綁失敗 0x%x", w.handle, egl.eglGetError());
         }
     }
     g.glBindTexture(GL_TEXTURE_2D, tex);
@@ -817,7 +875,23 @@ void flushWindow(WindowSurface& w) {
         }
         gl1.glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
     }
-    egl.eglMakeCurrent(g_dpy, prevDraw, prevRead, prevCtx);
+    if (!egl.eglMakeCurrent(g_dpy, prevDraw, prevRead, prevCtx)) {
+        // Stranding drawCtx/fb as current here is what made the owner's
+        // next makeCurrent fail BAD_ACCESS. Unbind and drop this
+        // thread's recorded binding; the guest resyncs on its next
+        // eglMakeCurrent.
+        logf("flush win=%u 還原綁定失敗 0x%x，改為解除綁定", w.handle, egl.eglGetError());
+        egl.eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (t_thread) {
+            if (t_thread->ctx && t_thread->ctx->owner == t_thread) t_thread->ctx->owner = nullptr;
+            if (t_thread->draw && t_thread->draw->owner == t_thread) t_thread->draw->owner = nullptr;
+            if (t_thread->read && t_thread->read->owner == t_thread) t_thread->read->owner = nullptr;
+            if (w.drawCtx->owner == t_thread) w.drawCtx->owner = nullptr;
+            t_thread->ctx.reset();
+            t_thread->draw.reset();
+            t_thread->read.reset();
+        }
+    }
 }
 
 int rcFlushWindowColorBuffer(uint32_t h) {
@@ -839,7 +913,20 @@ void rcSetWindowColorBuffer(uint32_t h, uint32_t colorHandle) {
     auto cb = find(g_colors, colorHandle);
     if (!w || !cb) return;
     w->color = cb;
-    if (cb->width != w->width || cb->height != w->height) resizeSurface(*w, cb->width, cb->height);
+    if (cb->width != w->width || cb->height != w->height) {
+        if (w->owner && w->owner != t_thread) {
+            // Current on another thread: destroying its pbuffer here
+            // desyncs that thread's binding (guest thinks the same
+            // surface is still current, host surface is gone). Defer
+            // the realloc to the owner's next rcMakeCurrent.
+            w->pendingW = cb->width;
+            w->pendingH = cb->height;
+            logf("rcSetWindowColorBuffer win=%u %dx%d 延後 resize（current 於另一執行緒）",
+                 h, cb->width, cb->height);
+        } else {
+            resizeSurface(*w, cb->width, cb->height);
+        }
+    }
 }
 
 EGLint rcMakeCurrent(uint32_t context, uint32_t drawHandle, uint32_t readHandle) {
@@ -851,13 +938,43 @@ EGLint rcMakeCurrent(uint32_t context, uint32_t drawHandle, uint32_t readHandle)
         ctx = find(g_contexts, context);
         draw = find(g_windows, drawHandle);
         read = find(g_windows, readHandle);
-        if (!ctx || !draw || !read) return EGL_FALSE;
+        if (!ctx || !draw || !read) {
+            // A destroyed handle reaching here means guest/host lifecycle
+            // desync; say which handle is gone instead of a bare failure
+            // the guest can only report as EGL_BAD_CONTEXT.
+            logf("rcMakeCurrent pid=%d handle 不存在 ctx=%u(%p) draw=%u(%p) read=%u(%p)",
+                 t->pid, context, (void*)ctx.get(), drawHandle, (void*)draw.get(),
+                 readHandle, (void*)read.get());
+            return EGL_FALSE;
+        }
+        if (ctx->owner && ctx->owner != t) {
+            logf("rcMakeCurrent pid=%d ctx=%u 已 current 於另一執行緒 (pid=%d)",
+                 t->pid, context, ctx->owner->pid);
+            return EGL_FALSE;
+        }
+        if ((draw->owner && draw->owner != t) || (read->owner && read->owner != t)) {
+            logf("rcMakeCurrent pid=%d surface draw=%u read=%u 已 current 於另一執行緒",
+                 t->pid, drawHandle, readHandle);
+            return EGL_FALSE;
+        }
+        // Deferred resizes run here, on the owning thread, before bind.
+        if (draw->pendingW && !resizeSurface(*draw, draw->pendingW, draw->pendingH))
+            return EGL_FALSE;
+        if (read != draw && read->pendingW && !resizeSurface(*read, read->pendingW, read->pendingH))
+            return EGL_FALSE;
     }
     if (!egl.eglMakeCurrent(g_dpy, draw ? draw->surf : EGL_NO_SURFACE, read ? read->surf : EGL_NO_SURFACE,
                             ctx ? ctx->ctx : EGL_NO_CONTEXT)) {
-        logf("rcMakeCurrent 失敗 0x%x", egl.eglGetError());
+        logf("rcMakeCurrent pid=%d ctx=%u draw=%u read=%u 失敗 0x%x",
+             t->pid, context, drawHandle, readHandle, egl.eglGetError());
         return EGL_FALSE;
     }
+    if (t->ctx && t->ctx->owner == t) t->ctx->owner = nullptr;
+    if (t->draw && t->draw->owner == t) t->draw->owner = nullptr;
+    if (t->read && t->read->owner == t) t->read->owner = nullptr;
+    if (ctx) ctx->owner = t;
+    if (draw) draw->owner = t;
+    if (read) read->owner = t;
     if (draw) draw->drawCtx = ctx;
     t->ctx = ctx;
     t->draw = draw;
@@ -1056,6 +1173,9 @@ void serve(int fd) {
     egl.eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     {
         std::lock_guard<std::mutex> l(g_lock);
+        if (t->ctx && t->ctx->owner == t.get()) t->ctx->owner = nullptr;
+        if (t->draw && t->draw->owner == t.get()) t->draw->owner = nullptr;
+        if (t->read && t->read->owner == t.get()) t->read->owner = nullptr;
         t->ctx.reset();
         t->draw.reset();
         t->read.reset();

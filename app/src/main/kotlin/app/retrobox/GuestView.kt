@@ -84,8 +84,8 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
         @Volatile
         var dirty = true
 
-        private val bitmap = Bitmap.createBitmap(guestW, guestH, Bitmap.Config.RGB_565)
-        private val pixels = ByteBuffer.allocateDirect(guestW * guestH * 2).order(ByteOrder.nativeOrder())
+        private var bitmap = Bitmap.createBitmap(guestW, guestH, Bitmap.Config.RGB_565)
+        private var pixels = ByteBuffer.allocateDirect(guestW * guestH * 2).order(ByteOrder.nativeOrder())
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.LTGRAY
@@ -111,7 +111,12 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
                     if (state == Guest.State.RUNNING && guest.generation != generation) {
                         source?.close()
                         val paths = guest.paths
-                        source = FrameSource(paths.framebuffer, paths.flip, guestW, guestH)
+                        // TWRP minui 只在 32bpp 真機證明能活（AE 形狀）；系統路維持 565。
+                        val bpp = if (guest.recoveryMode) 4 else 2
+                        bitmap = Bitmap.createBitmap(guestW, guestH,
+                            if (bpp == 4) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565)
+                        pixels = ByteBuffer.allocateDirect(guestW * guestH * bpp).order(ByteOrder.nativeOrder())
+                        source = FrameSource(paths.framebuffer, paths.flip, guestW, guestH, bpp)
                         generation = guest.generation
                         haveFrame = false
                     }

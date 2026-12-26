@@ -285,6 +285,7 @@ class GuestRunner(
             "GUEST_FB_H" to info.height.toString(),
             "GUEST_FB_HZ" to config.fps.toString(),
             "GUEST_FB_FLIP" to paths.flip.path,
+            "GUEST_FB_BPP" to if (config.recoveryMode) "32" else "16",
             "GUEST_CREDS" to paths.creds.path,
             "GUEST_OWNERS" to paths.owners.path,
             "GUEST_SDCARD" to paths.sdcard.path,
@@ -355,7 +356,7 @@ class GuestRunner(
         File(tree, "proc").mkdirs()
         File(tree, "proc/modules").writeText("")
         File(paths.run, "netgate").writeText("0")
-        RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(info.width * info.height * 4L) }
+        RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(info.width * info.height * if (config.recoveryMode) 8L else 4L) }
         if (config.recoveryMode) {
             // 畫面端固定對映 tree 的 fb0；recovery 樹的 fb0 連過去同一份，
             // TWRP 的 minui 畫進來、宿主畫面讀同一份。

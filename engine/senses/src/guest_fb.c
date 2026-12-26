@@ -152,7 +152,7 @@ QEMU_BUILD_BUG_ON(sizeof(struct target_fb_fix_screeninfo) != 80);
  * Разбор один раз: FBIOPAN_DISPLAY приходит на каждый кадр, и getenv на
  * каждый вызов был бы расточительством.
  */
-#define FB_BPP    16
+static int fb_bpp = 16;
 static int fb_geom_done;
 static int fb_w = 480, fb_h = 800, fb_mm_w = 56, fb_mm_h = 94;
 
@@ -189,6 +189,7 @@ static void fb_geom_init(void)
      * дюйм — плотность тех лет. Если задан
      * только размер в точках, пересчитываем миллиметры по той же плотности,
      * иначе гость посчитал бы себе неверные dpi. */
+    fb_bpp = env_int("GUEST_FB_BPP", 16); if (fb_bpp != 32) fb_bpp = 16;
     fb_mm_w = env_int("GUEST_FB_MM_W", fb_w * 254 / 2170);
     fb_mm_h = env_int("GUEST_FB_MM_H", fb_h * 254 / 2170);
     const char *flip = getenv("GUEST_FB_FLIP");
@@ -337,12 +338,19 @@ static void fill_var(struct fb_var_screeninfo *v)
     /* Одна страница — без двойной буферизации; две — только по GUEST_FB_FLIP (Р-144, см. шапку). */
     v->yres_virtual = FB_H * fb_pages;
     v->yoffset = (uint32_t)(fb_page * FB_H);
-    v->bits_per_pixel = FB_BPP;
+    v->bits_per_pixel = fb_bpp;
     /* RGB565: синий в младших битах, красный в старших — как на живом экране. */
-    v->red.offset = 11; v->red.length = 5;
-    v->green.offset = 5; v->green.length = 6;
-    v->blue.offset = 0; v->blue.length = 5;
-    v->transp.offset = 0; v->transp.length = 0;
+    if (fb_bpp == 32) {
+        v->red.offset = 0; v->red.length = 8;
+        v->green.offset = 8; v->green.length = 8;
+        v->blue.offset = 16; v->blue.length = 8;
+        v->transp.offset = 24; v->transp.length = 8;
+    } else {
+        v->red.offset = 11; v->red.length = 5;
+        v->green.offset = 5; v->green.length = 6;
+        v->blue.offset = 0; v->blue.length = 5;
+        v->transp.offset = 0; v->transp.length = 0;
+    }
     v->activate = FB_ACTIVATE_NOW;
     v->width = FB_MM_W;
     v->height = FB_MM_H;
@@ -429,11 +437,11 @@ static void fill_fix(struct target_fb_fix_screeninfo *f)
     memset(f, 0, sizeof *f);
     snprintf(f->id, sizeof f->id, "guestfb");
     f->smem_start = 0;                 /* физического адреса у нас нет */
-    f->smem_len = FB_W * FB_H * (FB_BPP / 8) * fb_pages;
+    f->smem_len = FB_W * FB_H * (fb_bpp / 8) * fb_pages;
     f->ypanstep = fb_pages > 1 ? 1 : 0;   /* Р-144: листать можно только при двух страницах */
     f->type = FB_TYPE_PACKED_PIXELS;
     f->visual = FB_VISUAL_TRUECOLOR;
-    f->line_length = FB_W * (FB_BPP / 8);
+    f->line_length = FB_W * (fb_bpp / 8);
     f->accel = FB_ACCEL_NONE;
 }
 

@@ -36,6 +36,12 @@ struct EGLContext_t {
     EGLContext_t    *   shareCtx;
     EGLint                version;
     uint32_t             rcContext;
+    // Binding lifecycle (guarded by the bind lock in egl.cpp): a context
+    // destroyed while current is only marked doomed and is really freed
+    // when the last binding is released, instead of being freed under
+    // the thread still rendering with it.
+    int                  currentCount;
+    bool                 doomed;
     const char*         versionString;
     const char*         vendorString;
     const char*         rendererString;

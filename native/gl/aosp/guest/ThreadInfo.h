@@ -36,6 +36,12 @@ struct EGLThreadInfo
 
 EGLThreadInfo *slow_getEGLThreadInfo();
 
+// Registered by libEGL (egl.cpp) so a thread exiting with a context
+// still current unbinds it first. A callback, not a direct call:
+// ThreadInfo lives in librbglcommon, which must not depend on libEGL.
+typedef void (*EGLThreadExitFn)(EGLThreadInfo *ti);
+void setEGLThreadExitFn(EGLThreadExitFn fn);
+
 #ifdef HAVE_ANDROID_OS
     // We have a dedicated TLS slot in bionic
     inline EGLThreadInfo* getEGLThreadInfo() {
