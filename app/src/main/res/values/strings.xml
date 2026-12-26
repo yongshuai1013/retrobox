@@ -26,7 +26,13 @@
     <string name="native_mode">原生模式</string>
     <string name="native_mode_note">在 arm64 手機上直接以原生速度執行 arm64 客體，不經 QEMU 翻譯，開機與 dexopt 都快得多。實驗功能：binder 轉譯仍在開發中，可能無法開機到桌面；有問題請關閉它。下次開機生效。</string>
     <string name="recovery_section">恢復模式</string>
-    <string name="recovery_note">以 recovery 開機（匯入韌體保留的 recovery.img；arm64 客體沒有時用內建 TWRP）。客體必須關機。段 0 先判畫面與觸控，掛載分區尚未接通。</string>
+    <string name="recovery_note">以 recovery 開機。App 不內建 recovery／TWRP 映像：請自己下載與客體位元數一致的 recovery.img 上載（或匯入含 recovery.img 的韌體）。客體必須關機。段 0 先判畫面與觸控，掛載分區尚未接通。</string>
+    <string name="recovery_present">目前 recovery 映像：已上載／保留（%1$d KB）</string>
+    <string name="recovery_absent">目前 recovery 映像：無，請先上載。</string>
+    <string name="upload_recovery">上載 recovery.img…</string>
+    <string name="recovery_uploading">上載 recovery 映像中…</string>
+    <string name="recovery_uploaded">recovery 映像已上載，可恢復模式開機。</string>
+    <string name="recovery_upload_failed">上載 recovery 失敗：%1$s</string>
     <string name="boot_recovery">恢復模式開機</string>
     <string name="backup_section">備份與還原</string>
     <string name="backup_note">把客體分區輸出成映像檔（boot.img、system.img 等）存到你選的資料夾，可還原回這套客體。客體必須關機。</string>

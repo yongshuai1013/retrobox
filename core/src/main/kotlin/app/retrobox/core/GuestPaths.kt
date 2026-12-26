@@ -10,6 +10,9 @@ class GuestPaths(val root: File) {
     /** recovery ramdisk 解出的樹（恢復模式的客體根目錄，qemu -L）。 */
     val recovery = File(root, "recovery")
 
+    /** 用戶上載／匯入保留的 recovery 映像本體（恢復模式來源，存客體目錄）。 */
+    val recoveryImage = File(root, "recovery.img")
+
     /** 每次開機重建的執行期檔案（socket、紀錄）。 */
     val run = File(root, "run")
 

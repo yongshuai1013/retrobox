@@ -92,15 +92,8 @@ class Guest internal constructor(private val app: Context, val id: String) {
     private fun boot(recovery: Boolean = false) {
         try {
             val info = info ?: throw IllegalStateException(app.getString(R.string.no_firmware))
-            if (recovery) {
-                // 匯入保留的 recovery 優先；沒有時 arm64 用內建 TWRP（angler）。
-                val bundled = if (info.is64Bit) {
-                    runCatching {
-                        app.assets.open("recovery/twrp-angler.img").use { it.readBytes() }
-                    }.getOrNull()
-                } else null
-                Recovery.ensure(paths, AndroidSys, bundled)
-            }
+            // App 不內建 recovery 映像：用匯入保留或用戶在客體設定上載的那份。
+            if (recovery) Recovery.ensure(paths)
             val lib = File(app.applicationInfo.nativeLibraryDir)
             val locale = if (Build.VERSION.SDK_INT >= 24) app.resources.configuration.locales.get(0)
             else Locale.getDefault()

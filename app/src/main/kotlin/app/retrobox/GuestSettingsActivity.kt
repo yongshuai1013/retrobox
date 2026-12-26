@@ -16,6 +16,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import app.retrobox.core.GuestBackup
+import app.retrobox.core.Recovery
 import app.retrobox.core.deleteTree
 import java.io.File
 import kotlin.concurrent.thread
@@ -27,6 +28,8 @@ class GuestSettingsActivity : Activity() {
     private lateinit var backupButton: Button
     private lateinit var restoreButton: Button
     private lateinit var recoveryButton: Button
+    private lateinit var uploadRecoveryButton: Button
+    private lateinit var recoveryStatus: TextView
     private lateinit var status: TextView
     private var busy = false
 
@@ -54,6 +57,20 @@ class GuestSettingsActivity : Activity() {
             textSize = 16f
         }, row(24))
         column.addView(note(R.string.recovery_note), row(4))
+        recoveryStatus = TextView(this).apply { textSize = 13f }
+        column.addView(recoveryStatus, row(8))
+        uploadRecoveryButton = Button(this).apply {
+            setText(R.string.upload_recovery)
+            setOnClickListener {
+                if (guest.state != Guest.State.STOPPED || busy) { refreshEnabled(); return@setOnClickListener }
+                startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }, REQUEST_RECOVERY)
+            }
+        }
+        column.addView(uploadRecoveryButton, row(12))
         recoveryButton = Button(this).apply {
             setText(R.string.boot_recovery)
             setOnClickListener {
@@ -64,7 +81,7 @@ class GuestSettingsActivity : Activity() {
                     .putExtra(ScreenActivity.EXTRA_ID, guest.id))
             }
         }
-        column.addView(recoveryButton, row(12))
+        column.addView(recoveryButton, row(8))
         column.addView(TextView(this).apply {
             setText(R.string.backup_section)
             textSize = 16f
@@ -103,6 +120,15 @@ class GuestSettingsActivity : Activity() {
         backupButton.isEnabled = enabled
         restoreButton.isEnabled = enabled
         recoveryButton.isEnabled = enabled
+        uploadRecoveryButton.isEnabled = enabled
+        val image = guest.paths.recoveryImage
+        recoveryStatus.text = if (Recovery.present(guest.paths) && image.isFile) {
+            getString(R.string.recovery_present, (image.length() / 1024).toInt())
+        } else if (Recovery.present(guest.paths)) {
+            getString(R.string.recovery_present, 0)
+        } else {
+            getString(R.string.recovery_absent)
+        }
         includeData.isEnabled = enabled
         if (!stopped && !busy) status.setText(R.string.backup_running_note)
         else if (!busy && status.text == getString(R.string.backup_running_note)) status.text = ""
@@ -117,12 +143,41 @@ class GuestSettingsActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
+            REQUEST_RECOVERY -> runUploadRecovery(uri)
             REQUEST_BACKUP -> runBackup(uri)
             REQUEST_RESTORE -> AlertDialog.Builder(this)
                 .setMessage(R.string.restore_warning)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.restore_guest) { _, _ -> runRestore(uri) }
                 .show()
+        }
+    }
+
+    private fun runUploadRecovery(uri: Uri) {
+        setBusy(true)
+        setStatus(getString(R.string.recovery_uploading))
+        thread(name = "guest-recovery-upload") {
+            val message = try {
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        if (out.size() > (64 shl 20)) {
+                            throw IllegalStateException("recovery.img 過大（上限 64 MB）")
+                        }
+                    }
+                    out.toByteArray()
+                } ?: throw IllegalStateException("cannot open recovery image")
+                val info = guest.info ?: throw IllegalStateException(getString(R.string.no_firmware))
+                Recovery.install(guest.paths, AndroidSys, bytes, info.is64Bit)
+                getString(R.string.recovery_uploaded)
+            } catch (e: Exception) {
+                getString(R.string.recovery_upload_failed, e.message ?: e.javaClass.simpleName)
+            }
+            finishJob(message)
         }
     }
 
@@ -263,5 +318,6 @@ class GuestSettingsActivity : Activity() {
         const val EXTRA_GUEST = "guest"
         private const val REQUEST_BACKUP = 1
         private const val REQUEST_RESTORE = 2
+        private const val REQUEST_RECOVERY = 3
     }
 }

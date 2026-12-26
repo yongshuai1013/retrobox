@@ -96,12 +96,22 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
 
             if (paths.tree.exists()) sys.deleteTree(paths.tree)
             if (!tree.renameTo(paths.tree)) throw IOException("無法啟用新系統")
-            // recovery 跟著韌體走：新韌體有就換上，沒有就清掉舊的，
-            // 免得拿上一套的 recovery 開這一套（arm64 客體還能用內建 TWRP）。
+            // recovery：新韌體有就換上（驗位元數）；沒有就保留用戶上載的那份，
+            // 但位元數跟新客體不符時清掉，免得拿錯位元數的 recovery 開機。
             val recoveryImage = recovery
             if (recoveryImage != null) {
-                runCatching { Recovery.install(paths, sys, recoveryImage) }
-                    .onFailure { if (paths.recovery.exists()) sys.deleteTree(paths.recovery) }
+                runCatching { Recovery.install(paths, sys, recoveryImage, info.is64Bit) }
+                    .onFailure {
+                        if (paths.recovery.exists()) sys.deleteTree(paths.recovery)
+                        paths.recoveryImage.delete()
+                    }
+            } else if (paths.recoveryImage.isFile) {
+                runCatching {
+                    Recovery.install(paths, sys, paths.recoveryImage.readBytes(), info.is64Bit)
+                }.onFailure {
+                    if (paths.recovery.exists()) sys.deleteTree(paths.recovery)
+                    paths.recoveryImage.delete()
+                }
             } else if (paths.recovery.exists()) {
                 sys.deleteTree(paths.recovery)
             }
