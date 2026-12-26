@@ -79,7 +79,7 @@ HostConnection *HostConnection::get()
                 (unsigned int *)con->m_stream->allocBuffer(sizeof(unsigned int));
         if (!pClientFlags) {
             ALOGE("Failed to alloc clientFlags buffer (host stream dead?)");
-            delete stream;
+            delete con->m_stream;
             delete con;
             return NULL;
         }
