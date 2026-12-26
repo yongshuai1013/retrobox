@@ -835,20 +835,23 @@ void flushWindow(WindowSurface& w) {
     if (fbo && bindFramebuffer) bindFramebuffer(0x8D40, fbo);
     g.glFlush();
     {
+        // Probe readbacks are synchronous and stall the flush; run
+        // them only on the sampled frame or when step 1 errored.
         static unsigned s_p1;
         GLenum e = g.glGetError();
-        uint8_t pc_[4] = {0, 0, 0, 0}, pq[4] = {0, 0, 0, 0}, po[4] = {0, 0, 0, 0};
-        if (bindFramebuffer) bindFramebuffer(0x8D40, 0);
-        g.glReadPixels(cb->width / 2, cb->height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pc_);
-        g.glReadPixels(cb->width / 4, cb->height / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pq);
-        if (fbo && bindFramebuffer) {
-            bindFramebuffer(0x8D40, fbo);
-            g.glReadPixels(cb->width / 2, cb->height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, po);
-        }
-        if ((s_p1++ & 0xff) == 0 || e != GL_NO_ERROR)
+        if ((s_p1++ & 0xff) == 0 || e != GL_NO_ERROR) {
+            uint8_t pc_[4] = {0, 0, 0, 0}, pq[4] = {0, 0, 0, 0}, po[4] = {0, 0, 0, 0};
+            if (bindFramebuffer) bindFramebuffer(0x8D40, 0);
+            g.glReadPixels(cb->width / 2, cb->height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pc_);
+            g.glReadPixels(cb->width / 4, cb->height / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pq);
+            if (fbo && bindFramebuffer) {
+                bindFramebuffer(0x8D40, fbo);
+                g.glReadPixels(cb->width / 2, cb->height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, po);
+            }
             logf("flush win=%u dfltC=%02x%02x%02x dfltQ=%02x%02x%02x fboC=%02x%02x%02x err=0x%x",
                  w.handle, pc_[0], pc_[1], pc_[2], pq[0], pq[1], pq[2], po[0], po[1], po[2], e);
-        if (fbo && bindFramebuffer) bindFramebuffer(0x8D40, fbo);
+            if (fbo && bindFramebuffer) bindFramebuffer(0x8D40, fbo);
+        }
     }
     // 第二步：在 FrameBuffer context 裡翻轉畫進 ColorBuffer。
     if (egl.eglMakeCurrent(g_dpy, g_fb.surf, g_fb.surf, g_fb.ctx) && cb->bindFbo()) {
@@ -868,10 +871,11 @@ void flushWindow(WindowSurface& w) {
         {
             static unsigned s_p2;
             GLenum e = gl1.glGetError();
-            uint8_t px[4] = {0, 0, 0, 0};
-            gl1.glReadPixels(cb->width / 2, cb->height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-            if ((s_p2++ & 0xff) == 0 || e != GL_NO_ERROR)
+            if ((s_p2++ & 0xff) == 0 || e != GL_NO_ERROR) {
+                uint8_t px[4] = {0, 0, 0, 0};
+                gl1.glReadPixels(cb->width / 2, cb->height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
                 logf("flush win=%u tex texel=%02x%02x%02x err=0x%x", w.handle, px[0], px[1], px[2], e);
+            }
         }
         gl1.glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
     }

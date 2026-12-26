@@ -129,7 +129,10 @@ private:
     static void s_glPixelStorei(void *self, GLenum param, GLint value);
 
     static void s_glFinish(void *self);
-    void sendVertexData(unsigned first, unsigned count);
+    // vertexRangeKnown=false when first/count are not a vertex range
+    // (index-VBO drawElements: count is the index count).
+    void sendVertexData(GLint first, GLsizei count,
+                        bool vertexRangeKnown = true);
 
     static void s_glActiveTexture(void* self, GLenum texture);
     static void s_glBindTexture(void* self, GLenum target, GLuint texture);

@@ -220,9 +220,12 @@ void GL2Encoder::s_glBindBuffer(void *self, GLenum target, GLuint id)
     GL2Encoder *ctx = (GL2Encoder *) self;
     RBGL_REQUIRE_STATE_VOID(ctx);
     rbglGl2Trace("glBindBuffer target=0x%x id=%u", target, id);
-    assert(ctx->m_state != NULL);
+    // An invalid target used to be forwarded to the host while the
+    // guest state silently kept the old binding: guest and host
+    // ARRAY/ELEMENT bindings then diverged for every later draw.
+    SET_ERROR_IF(target != GL_ARRAY_BUFFER &&
+                 target != GL_ELEMENT_ARRAY_BUFFER, GL_INVALID_ENUM);
     ctx->m_state->bindBuffer(target, id);
-    // TODO set error state if needed;
     ctx->m_glBindBuffer_enc(self, target, id);
 }
 
@@ -232,6 +235,8 @@ void GL2Encoder::s_glBufferData(void * self, GLenum target, GLsizeiptr size, con
     RBGL_REQUIRE_STATE_VOID(ctx);
     rbglGl2Trace("glBufferData target=0x%x size=%d data=%p usage=0x%x",
             target, (int)size, data, usage);
+    SET_ERROR_IF(target != GL_ARRAY_BUFFER &&
+                 target != GL_ELEMENT_ARRAY_BUFFER, GL_INVALID_ENUM);
     GLuint bufferId = ctx->m_state->getBuffer(target);
     SET_ERROR_IF(bufferId==0, GL_INVALID_OPERATION);
     SET_ERROR_IF(size<0, GL_INVALID_VALUE);
@@ -244,8 +249,13 @@ void GL2Encoder::s_glBufferSubData(void * self, GLenum target, GLintptr offset, 
 {
     GL2Encoder *ctx = (GL2Encoder *) self;
     RBGL_REQUIRE_STATE_VOID(ctx);
+    SET_ERROR_IF(target != GL_ARRAY_BUFFER &&
+                 target != GL_ELEMENT_ARRAY_BUFFER, GL_INVALID_ENUM);
     GLuint bufferId = ctx->m_state->getBuffer(target);
     SET_ERROR_IF(bufferId==0, GL_INVALID_OPERATION);
+    // subUpdateBufferData memcpy's from data: NULL with size>0 is a
+    // guest SIGSEGV here, not a GL error the app can see.
+    SET_ERROR_IF(size > 0 && data == NULL, GL_INVALID_VALUE);
 
     GLenum res = ctx->m_shared->subUpdateBufferData(bufferId, offset, size, (void*)data);
     SET_ERROR_IF(res, res);
@@ -258,8 +268,20 @@ void GL2Encoder::s_glDeleteBuffers(void * self, GLsizei n, const GLuint * buffer
     GL2Encoder *ctx = (GL2Encoder *) self;
     RBGL_REQUIRE_STATE_VOID(ctx);
     SET_ERROR_IF(n<0, GL_INVALID_VALUE);
+    SET_ERROR_IF(n>0 && buffers==NULL, GL_INVALID_VALUE);
     for (int i=0; i<n; i++) {
         ctx->m_shared->deleteBufferData(buffers[i]);
+        // Real GL unbinds a deleted buffer.  Guest state kept the
+        // name bound, so sendVertexAttributes' restore-bind (and the
+        // offset rescue) resurrected the freed name on the host as a
+        // new empty buffer.  Attrib bufferObject refs are kept, as
+        // in real GL; the draw path checks BufferData presence.
+        if (buffers[i] != 0 &&
+                buffers[i] == ctx->m_state->currentArrayVbo())
+            ctx->m_state->bindBuffer(GL_ARRAY_BUFFER, 0);
+        if (buffers[i] != 0 &&
+                buffers[i] == ctx->m_state->currentIndexVbo())
+            ctx->m_state->bindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         ctx->m_glDeleteBuffers_enc(self,1,&buffers[i]);
     }
 }
@@ -271,7 +293,27 @@ void GL2Encoder::s_glVertexAtrribPointer(void *self, GLuint indx, GLint size, GL
     rbglGl2Trace("glVertexAttribPointer indx=%u size=%d type=0x%x stride=%d ptr=%p arrayVbo=%u",
             indx, size, type, stride, ptr,
             ctx->m_state ? ctx->m_state->currentArrayVbo() : 0);
-    assert(ctx->m_state != NULL);
+    // Recording an invalid attrib (size outside 1..4, negative
+    // stride, unknown type) made elementSize garbage and the draw
+    // packer memcpy with it.  Real GL errors and keeps old state.
+    if (indx >= (GLuint)ctx->m_state->nLocations() ||
+            size < 1 || size > 4 || stride < 0) {
+        ALOGE("rbgl gl2 glVertexAttribPointer invalid indx=%u size=%d "
+              "stride=%d, ignoring", indx, size, stride);
+        ctx->setError(GL_INVALID_VALUE);
+        return;
+    }
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE:
+    case GL_SHORT: case GL_UNSIGNED_SHORT:
+    case GL_FLOAT: case GL_FIXED: case GL_HALF_FLOAT_OES:
+        break;
+    default:
+        ALOGE("rbgl gl2 glVertexAttribPointer invalid type=0x%x, "
+              "ignoring", type);
+        ctx->setError(GL_INVALID_ENUM);
+        return;
+    }
     ctx->m_state->setState(indx, size, type, normalized, stride, ptr);
 }
 
@@ -419,7 +461,13 @@ void GL2Encoder::s_glEnableVertexAttribArray(void *self, GLuint index)
 {
     GL2Encoder *ctx = (GL2Encoder *)self;
     RBGL_REQUIRE_STATE_VOID(ctx);
-    assert(ctx->m_state);
+    rbglGl2Trace("glEnableVertexAttribArray index=%u", index);
+    if (index >= (GLuint)ctx->m_state->nLocations()) {
+        ALOGE("rbgl gl2 glEnableVertexAttribArray index=%u out of "
+              "range, ignoring", index);
+        ctx->setError(GL_INVALID_VALUE);
+        return;
+    }
     ctx->m_state->enable(index, 1);
 }
 
@@ -427,7 +475,13 @@ void GL2Encoder::s_glDisableVertexAttribArray(void *self, GLuint index)
 {
     GL2Encoder *ctx = (GL2Encoder *)self;
     RBGL_REQUIRE_STATE_VOID(ctx);
-    assert(ctx->m_state);
+    rbglGl2Trace("glDisableVertexAttribArray index=%u", index);
+    if (index >= (GLuint)ctx->m_state->nLocations()) {
+        ALOGE("rbgl gl2 glDisableVertexAttribArray index=%u out of "
+              "range, ignoring", index);
+        ctx->setError(GL_INVALID_VALUE);
+        return;
+    }
     ctx->m_state->enable(index, 0);
 }
 
@@ -481,12 +535,20 @@ void GL2Encoder::s_glGetVertexAttribPointerv(void *self, GLuint index, GLenum pn
 // pointer.  Resolve the effective buffer instead: a small-integer
 // pointer with an array buffer bound at draw time is an offset into
 // that buffer; with nothing bound it is invalid and the attrib is
-// disabled on the host rather than dereferenced.
+// disabled on the host rather than dereferenced.  Hardening below
+// also rescues offsets >= 4096 that fit the bound buffer for the
+// drawn range, and refuses buffers with no BufferData copy (never
+// filled / deleted) or a range that overruns the buffer.
 static bool rbglIsOffsetPointer(const void *data)
 {
     return (uintptr_t)data < 4096;
 }
 
+// Classification only (drawElements immediate/indirect split): the
+// <4096 rescue.  The >=4096 offset rescue below needs the touched
+// vertex range, which drawElements classification does not have yet;
+// such attribs classify as immediate there, which routes them through
+// the adjustIndices path where the range is known.
 static GLuint rbglEffectiveBufferObject(GLClientState *clientState,
         const GLClientState::VertexAttribState *state)
 {
@@ -497,9 +559,37 @@ static GLuint rbglEffectiveBufferObject(GLClientState *clientState,
     return 0;
 }
 
-void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
+// Size of the guest-side BufferData copy, or -1 when there is none
+// (buffer never filled via glBufferData, or deleted: deleteBufferData
+// drops the copy).  Binding such a name on the host would resurrect
+// a deleted name as a new empty buffer / offset into nothing.
+static GLsizeiptr rbglBufferSize(GLSharedGroup *shared, GLuint id)
 {
-    assert(m_state);
+    if (!shared || id == 0)
+        return -1;
+    BufferData *buf = shared->getBufferData(id);
+    return buf ? buf->m_size : -1;
+}
+
+static bool rbglAttribRangeFits(
+        const GLClientState::VertexAttribState *state,
+        GLint first, GLsizei count, GLsizeiptr bufSize)
+{
+    if (count <= 0)
+        return true;
+    uint64_t stride = state->stride == 0
+        ? state->elementSize : (uint64_t)state->stride;
+    uint64_t lastVertex = (uint64_t)(uint32_t)first + (uint64_t)count - 1;
+    uint64_t end = (uint64_t)(uintptr_t)state->data
+        + stride * lastVertex + state->elementSize;
+    return end <= (uint64_t)bufSize;
+}
+
+void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count,
+        bool vertexRangeKnown)
+{
+    if (!m_state || first < 0 || count < 0)
+        return;
 
     for (int i = 0; i < m_state->nLocations(); i++) {
         bool enableDirty;
@@ -508,52 +598,87 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
         if (!state) {
             continue;
         }
-
         if (!enableDirty && !state->enabled) {
             continue;
         }
 
-
         if (state->enabled) {
+            GLuint recorded = state->bufferObject;
             GLuint bufferObject = rbglEffectiveBufferObject(m_state, state);
+            bool rescued = (recorded == 0 && bufferObject != 0);
+            if (bufferObject == 0 && vertexRangeKnown &&
+                    !rbglIsOffsetPointer(state->data)) {
+                // Offset >= 4096 with the capture lost (non-interleaved
+                // attribs: e.g. colours at offset 144000): the <4096
+                // rule alone packs from address 144000.  Rescue when
+                // the value fits inside the currently bound buffer
+                // for exactly this vertex range; a real client array
+                // pointer (heap/stack/lib .rodata) is far above the
+                // buffer size and stays client.
+                GLuint cur = m_state->currentArrayVbo();
+                GLsizeiptr curSize = rbglBufferSize(m_shared.Ptr(), cur);
+                if (cur != 0 && curSize > 0 &&
+                        (uint64_t)(uintptr_t)state->data < (uint64_t)curSize &&
+                        rbglAttribRangeFits(state, first, count, curSize)) {
+                    bufferObject = cur;
+                    rescued = true;
+                }
+            }
             if (bufferObject == 0 && rbglIsOffsetPointer(state->data)) {
-                // Enabled array with an offset-like pointer and no
-                // buffer to offset into: packing it as client data
-                // would memcpy from a near-NULL address.  Disable it
-                // on the host so a stale enabled attrib cannot make
-                // the host draw through an old pointer either.
                 ALOGE("rbgl gl2 sendVertexAttributes: attrib %d enabled "
                       "with offset-like data %p and no array buffer, "
                       "disabling", i, state->data);
                 m_glDisableVertexAttribArray_enc(this, i);
                 continue;
             }
+            if (bufferObject != 0) {
+                GLsizeiptr bufSize = rbglBufferSize(m_shared.Ptr(),
+                        bufferObject);
+                if (bufSize <= 0 || (vertexRangeKnown &&
+                        !rbglAttribRangeFits(state, first, count, bufSize))) {
+                    ALOGE("rbgl gl2 sendVertexAttributes: attrib %d buf=%u "
+                          "recorded=%u data=%p bufSize=%d first=%d "
+                          "count=%d does not fit, disabling",
+                          i, bufferObject, recorded, state->data,
+                          (int)bufSize, first, count);
+                    m_glDisableVertexAttribArray_enc(this, i);
+                    continue;
+                }
+            }
+            uint64_t datalen = (uint64_t)state->elementSize * (uint64_t)count;
+            if (bufferObject == 0 && datalen > 0xffffffffULL) {
+                ALOGE("rbgl gl2 sendVertexAttributes: attrib %d client "
+                      "datalen overflow elem=%u count=%d, disabling",
+                      i, state->elementSize, count);
+                m_glDisableVertexAttribArray_enc(this, i);
+                continue;
+            }
+            // Enabled attribs are re-enabled on the host every draw:
+            // a previous draw may have guard-disabled this attrib
+            // while the guest enable state never toggled.
             m_glEnableVertexAttribArray_enc(this, i);
 
-            unsigned int datalen = state->elementSize * count;
             int stride = state->stride == 0 ? state->elementSize : state->stride;
-            int firstIndex = stride * first;
+            int64_t firstIndex = (int64_t)stride * (int64_t)first;
 
-            rbglGl2Trace("sendVertexAttributes attrib=%d buf=%u data=%p "
-                    "stride=%d elem=%u first=%d count=%d",
-                    i, bufferObject, state->data, state->stride,
-                    state->elementSize, first, count);
+            rbglGl2Trace("sendVertexAttributes attrib=%d buf=%u recorded=%u "
+                    "rescued=%d data=%p stride=%d elem=%u first=%d count=%d",
+                    i, bufferObject, recorded, rescued ? 1 : 0, state->data,
+                    state->stride, state->elementSize, first, count);
 
             if (bufferObject == 0) {
-                // Client array: the host decoder calls
-                // glVertexAttribPointer with the stored copy, which
-                // captures whatever ARRAY_BUFFER is bound on the
-                // host.  Unbind first (and restore the guest's
-                // current binding after) or the host interprets the
-                // copy's address as an offset into the guest VBO.
+                // Client array: unbind ARRAY_BUFFER on the host first
+                // (restore guest binding after) or the decoder's
+                // glVertexAttribPointer captures the guest VBO and
+                // reads the stored copy's address as an offset.
                 this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, 0);
                 this->glVertexAttribPointerData(this, i, state->size, state->type, state->normalized, state->stride,
-                                                (unsigned char *)state->data + firstIndex, datalen);
+                                                (unsigned char *)state->data + firstIndex, (GLuint)datalen);
                 this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
             } else {
                 this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, bufferObject);
                 this->glVertexAttribPointerOffset(this, i, state->size, state->type, state->normalized, state->stride,
-                                                  (GLuint)(uintptr_t)state->data + firstIndex);
+                                                  (GLuint)((uintptr_t)state->data + (uintptr_t)firstIndex));
                 this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
             }
         } else {
@@ -566,32 +691,40 @@ void GL2Encoder::s_glDrawArrays(void *self, GLenum mode, GLint first, GLsizei co
 {
     GL2Encoder *ctx = (GL2Encoder *)self;
     rbglGl2Trace("glDrawArrays mode=0x%x first=%d count=%d", mode, first, count);
-    if (!ctx->m_state) {
-        ALOGE("rbgl gl2 glDrawArrays with no client state (no current context?)");
-        ctx->setError(GL_INVALID_OPERATION);
-        return;
-    }
+    RBGL_REQUIRE_STATE_VOID(ctx);
     SET_ERROR_IF(count < 0 || first < 0, GL_INVALID_VALUE);
     if (count == 0) return;
     ctx->sendVertexAttributes(first, count);
     ctx->m_glDrawArrays_enc(ctx, mode, 0, count);
+    // Completion line: distinguishes "died packing/drawing" from
+    // "died in the following swap" in the first-frame trace.
+    rbglGl2Trace("glDrawArrays done count=%d", count);
 }
 
 
 void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
-
     GL2Encoder *ctx = (GL2Encoder *)self;
     rbglGl2Trace("glDrawElements mode=0x%x count=%d type=0x%x indices=%p idxVbo=%u",
             mode, count, type, indices,
             ctx->m_state ? ctx->m_state->currentIndexVbo() : 0);
-    if (!ctx->m_state) {
-        ALOGE("rbgl gl2 glDrawElements with no client state (no current context?)");
-        ctx->setError(GL_INVALID_OPERATION);
-        return;
-    }
+    RBGL_REQUIRE_STATE_VOID(ctx);
     SET_ERROR_IF(count<0, GL_INVALID_VALUE);
     if (count == 0) return;
+    // Validate the index type before any host binding side effect:
+    // the old code unbound ELEMENT_ARRAY_BUFFER first and only hit
+    // "unsupported type" in the minmax switch, leaving guest/host
+    // index bindings diverged on the error exit.
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE:
+    case GL_SHORT: case GL_UNSIGNED_SHORT:
+        break;
+    default:
+        ALOGE("rbgl gl2 glDrawElements unsupported index type=0x%x, "
+              "ignoring draw", type);
+        ctx->setError(GL_INVALID_ENUM);
+        return;
+    }
 
     bool has_immediate_arrays = false;
     bool has_indirect_arrays = false;
@@ -599,59 +732,68 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
 
     for (int i = 0; i < nLocations; i++) {
         const GLClientState::VertexAttribState *state = ctx->m_state->getState(i);
-        if (state->enabled) {
-            // Same effective-buffer rule as sendVertexAttributes:
-            // an offset-like pointer with an array buffer bound is
-            // indirect, not a client array to pack from address 0/4.
+        if (state && state->enabled) {
             if (rbglEffectiveBufferObject(ctx->m_state, state) != 0) {
                 has_indirect_arrays = true;
             } else if (!rbglIsOffsetPointer(state->data)) {
+                // Includes >=4096 offsets with lost capture: they
+                // route through adjustIndices, where sendVertex-
+                // Attributes can rescue them with the true range.
                 has_immediate_arrays = true;
             }
         }
     }
 
     if (!has_immediate_arrays && !has_indirect_arrays) {
-        ALOGE("glDrawElements: no data bound to the command - ignoring\n");
+        // Only offset-like attribs with no buffer (or nothing
+        // enabled): sweep them disabled on the host so a stale
+        // enabled attrib cannot leak into the next draw, then skip.
+        ALOGE("rbgl gl2 glDrawElements: no usable arrays, ignoring draw");
+        ctx->sendVertexAttributes(0, 1, false);
+        ctx->setError(GL_INVALID_OPERATION);
         return;
     }
 
+    GLuint guestIndexVbo = ctx->m_state->currentIndexVbo();
     bool adjustIndices = true;
-    if (ctx->m_state->currentIndexVbo() != 0) {
+    if (guestIndexVbo != 0) {
+        BufferData *buf = ctx->m_shared->getBufferData(guestIndexVbo);
+        if (!buf || buf->m_size <= 0) {
+            ALOGE("rbgl gl2 glDrawElements: index VBO %u has no "
+                  "BufferData, ignoring draw", guestIndexVbo);
+            ctx->setError(GL_INVALID_OPERATION);
+            return;
+        }
+        if ((GLintptr)indices < 0 ||
+                (uint64_t)(uintptr_t)indices +
+                    (uint64_t)count * glSizeof(type) > (uint64_t)buf->m_size) {
+            ALOGE("rbgl gl2 glDrawElements: index VBO range off=%p "
+                  "count=%d type=0x%x exceeds BufferData size=%d, "
+                  "ignoring draw", indices, count, type, (int)buf->m_size);
+            ctx->setError(GL_INVALID_OPERATION);
+            return;
+        }
         if (!has_immediate_arrays) {
-            ctx->sendVertexAttributes(0, count);
-            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, ctx->m_state->currentIndexVbo());
-            ctx->glDrawElementsOffset(ctx, mode, count, type, (GLuint)indices);
+            // count is the index count, not the vertex span.
+            ctx->sendVertexAttributes(0, count, false);
+            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, guestIndexVbo);
+            ctx->glDrawElementsOffset(ctx, mode, count, type,
+                    (GLuint)(uintptr_t)indices);
+            rbglGl2Trace("glDrawElements done offset count=%d", count);
             adjustIndices = false;
         } else {
-            BufferData * buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
-            if (!buf || !buf->m_fixedBuffer.ptr()) {
-                // Index VBO bound but never filled (or deleted):
-                // getBufferData returns NULL and the old code
-                // dereferenced it here -- a guest SIGSEGV with no
-                // tombstone. Report a GL error instead.
-                ALOGE("rbgl gl2 glDrawElements: index VBO %u has no "
-                      "BufferData, ignoring draw",
-                        ctx->m_state->currentIndexVbo());
+            if (!buf->m_fixedBuffer.ptr()) {
+                ALOGE("rbgl gl2 glDrawElements: index VBO %u copy is "
+                      "empty, ignoring draw", guestIndexVbo);
                 ctx->setError(GL_INVALID_OPERATION);
                 return;
             }
-            if ((GLintptr)indices < 0 ||
-                    (GLintptr)indices + (GLintptr)count * glSizeof(type) > buf->m_size) {
-                ALOGE("rbgl gl2 glDrawElements: index VBO range off=%d count=%d "
-                      "type=0x%x exceeds BufferData size=%d, ignoring draw",
-                        (int)(GLintptr)indices, count, type, (int)buf->m_size);
-                ctx->setError(GL_INVALID_OPERATION);
-                return;
-            }
-            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, 0);
-            indices = (void*)((GLintptr)buf->m_fixedBuffer.ptr() + (GLintptr)indices);
+            indices = (void*)((GLintptr)buf->m_fixedBuffer.ptr() +
+                    (GLintptr)indices);
         }
     }
     if (adjustIndices) {
-        if (rbglIsOffsetPointer(indices) && count > 0) {
-            // Client index array is NULL/offset-like with no index
-            // buffer bound: minmax below would read through it.
+        if (rbglIsOffsetPointer(indices)) {
             ALOGE("rbgl gl2 glDrawElements: offset-like client indices "
                   "%p count=%d, ignoring draw", indices, count);
             ctx->setError(GL_INVALID_OPERATION);
@@ -682,23 +824,23 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
             }
             break;
         default:
-            ALOGE("unsupported index buffer type %d\n", type);
-            ctx->setError(GL_INVALID_ENUM);
-            return;
+            break;  // validated above
         }
-        if (has_indirect_arrays || 1) {
-            ctx->sendVertexAttributes(minIndex, maxIndex - minIndex + 1);
-            ctx->glDrawElementsData(ctx, mode, count, type, adjustedIndices,
-                                    count * glSizeof(type));
-            // XXX - OPTIMIZATION (see the other else branch) should be implemented
-            if(!has_indirect_arrays) {
-                //ALOGD("unoptimized drawelements !!!\n");
-            }
-        } else {
-            // we are all direct arrays and immidate mode index array -
-            // rebuild the arrays and the index array;
-            ALOGE("glDrawElements: direct index & direct buffer data - will be implemented in later versions;\n");
-        }
+        ctx->sendVertexAttributes(minIndex, maxIndex - minIndex + 1);
+        // glDrawElementsData's decoder passes a host pointer: with an
+        // ELEMENT buffer bound on the host it would be read as an
+        // offset.  Unbind for the draw, then restore the guest
+        // binding -- the old code left the host unbound while guest
+        // state still had the index VBO, so a later glBufferData on
+        // ELEMENT_ARRAY_BUFFER went to no buffer on the host.
+        ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, 0);
+        ctx->glDrawElementsData(ctx, mode, count, type, adjustedIndices,
+                                count * glSizeof(type));
+        if (guestIndexVbo != 0)
+            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER,
+                    guestIndexVbo);
+        rbglGl2Trace("glDrawElements done data count=%d min=%d max=%d",
+                count, minIndex, maxIndex);
     }
 }
 

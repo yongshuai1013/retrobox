@@ -3049,6 +3049,26 @@ int guest_binder_mmap(int fd, abi_ulong len, abi_ulong *addr)
 
 void guest_binder_close(int fd)
 {
+    /*
+     * RetroBox TWRP: close 進 twrp-open.log（只在 GUEST_TWRP_LOG
+     * 有設的 recovery 場；開關快取一次，系統客體的 close 熱路徑
+     * 只多讀一個 static）。判準：splashlogo.png 的 open 之後若
+     * 有對應 close、下一件 splashteamwin 卻沒開，死在解碼後
+     * 的縮放／free；連 close 都沒有，死在 libpng 解碼本體
+     * （res_create_surface 是 fclose 後才 return、縮放在它之後）。
+     * fd 號與 open 日誌對照：open 日誌在真正 open 之前印、沒帶
+     * fd，但資源是逐件載的，close 的先後順序本身就夠分。
+     */
+    {
+        static int twrp_log_on = -1;
+        if (twrp_log_on < 0) {
+            const char *log = getenv("GUEST_TWRP_LOG");
+            twrp_log_on = log && *log;
+        }
+        if (twrp_log_on) {
+            guest_twrp_log("close fd=%d", fd);
+        }
+    }
     guest_fb_forget(fd);
     guest_ashmem_close(fd);
     guest_input_close(fd);

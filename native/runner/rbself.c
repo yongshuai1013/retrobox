@@ -3717,14 +3717,26 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (res == 0) rb_log_maps_range((uintptr_t)r[0]);
         break;
 #endif
-#if defined(__NR_munmap) || \
-    defined(__NR_getrandom) || defined(__NR_uname) || \
+#ifdef __NR_munmap
+    case __NR_munmap:
+        /* Split out of the passthrough group for diagnosis only:
+         * Build 24 guest jemalloc logged "munmap Error Success"
+         * x4 -- the call failed but errno read 0, so which addr/len
+         * and what raw res came back is the missing evidence.
+         * Semantics unchanged: host kernel result returned as-is,
+         * never swallowed into a no-op success. */
+        res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
+        if (res != 0)
+            rb_log("munmap %lx+%lx -> %ld pc=%lx lr=%lx",
+                   (unsigned long)r[0], (unsigned long)r[1], res,
+                   (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)rb_trace[trace_slot].lr);
+        break;
+#endif
+#if defined(__NR_getrandom) || defined(__NR_uname) || \
     defined(__NR_clock_gettime) || defined(__NR_gettimeofday) || \
     defined(__NR_sched_getaffinity) || defined(__NR_sysinfo) || \
     defined(__NR_getrlimit) || defined(__NR_madvise)
-#ifdef __NR_munmap
-    case __NR_munmap:
-#endif
 #ifdef __NR_getrandom
     case __NR_getrandom:
 #endif

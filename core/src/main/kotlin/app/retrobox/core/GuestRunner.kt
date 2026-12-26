@@ -394,8 +394,27 @@ class GuestRunner(
         // 固定 RGB565。profile／extraEnv 若帶了 GUEST_FB_BPP 會把這格蓋掉、
         // 三邊對不上，所以最後強制寫回，不接受覆蓋。
         env["GUEST_FB_BPP"] = if (config.recoveryMode) "32" else "16"
+        // recovery 的 fb 尺寸同理強制：主題原生解析度（見
+        // Recovery.themeResolution，scale=1.0 不走圖片縮放路），
+        // guest_input 的觸控幾何讀同一組 GUEST_FB_W/H、自動跟上。
+        if (config.recoveryMode) {
+            val (w, h) = fbSize()
+            env["GUEST_FB_W"] = w.toString()
+            env["GUEST_FB_H"] = h.toString()
+        }
         return env
     }
+
+    /**
+     * 這一輪 fb 的尺寸：系統路是客體解析度；recovery 路是 TWRP
+     * 主題原生解析度（宣告缺件／不合理才退回客體解析度）。
+     * environment、prepareRuntime 的 fb0 檔案大小、GuestView
+     * 三邊必須一致，GuestView 用同一支 Recovery.themeResolution。
+     */
+    private fun fbSize(): Pair<Int, Int> =
+        if (config.recoveryMode) Recovery.themeResolution(paths)
+            ?: (info.width to info.height)
+        else info.width to info.height
 
     /** 清掉上一輪的裝置節點與 socket，保留 /data。 */
     fun prepareRuntime() {
@@ -415,7 +434,8 @@ class GuestRunner(
         File(tree, "proc").mkdirs()
         File(tree, "proc/modules").writeText("")
         File(paths.run, "netgate").writeText("0")
-        RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(info.width * info.height * if (config.recoveryMode) 8L else 4L) }
+        val (fbW, fbH) = fbSize()
+        RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(fbW.toLong() * fbH * if (config.recoveryMode) 8L else 4L) }
         if (config.recoveryMode) {
             // 畫面端固定對映 tree 的 fb0；recovery 樹的 fb0 連過去同一份，
             // TWRP 的 minui 畫進來、宿主畫面讀同一份。
@@ -629,6 +649,11 @@ class GuestRunner(
         paths.owners.createNewFile()
 
         if (!config.recoveryMode) {
+            // 原生 8.0（sdk>=26）：客體 init／libc 開根目錄
+            // /property_contexts，Treble 樹只有 plat/vendor 分拆檔、
+            // 根目錄那份缺件時 openat ENOENT 直接 abort（Build 24
+            // pc 0x4e9b4c）。QEMU 路不種：引擎那邊沒撞過，維持原樣。
+            if (config.nativeMode && info.sdk >= 26) seedNativePropertyContexts()
             Tweaks.apply(paths.tree, sys, info, profile)
             Tweaks.writeSysNodes(paths.tree, config.cpus)
             writeDefaultProps()
@@ -741,6 +766,82 @@ class GuestRunner(
             ?.removeSuffix(".ko") ?: "bcm4329"
 
     /**
+     * 原生模式 sdk>=26 補根目錄 /property_contexts：Treble 樹把內容拆在
+     * plat_property_contexts 與 vendor_property_contexts，根目錄那份
+     * 不存在時客體 openat ENOENT abort。樹自帶非空真檔（或指向非空檔
+     * 的連結）一律不動；缺件／空檔才從 plat 候選找第一份非空的種，
+     * vendor 候選有就接在後面（補換行分隔）。種出來的檔首行帶
+     * seeded by RetroBox 標記，之後每場只刷新帶標記的檔（plat/vendor
+     * 內容更新跟得上），真檔永遠不覆蓋。候選全缺就留缺、不捏造內容：
+     * 捏一份假 contexts 只會把 abort 換成更難查的 selabel 錯配。
+     */
+    private fun seedNativePropertyContexts() {
+        val tree = paths.tree
+        val dest = File(tree, "property_contexts")
+        if (sys.isSymlink(dest)) {
+            // 連結指向樹內非空檔：客體開得到，不動連結也不動目標。
+            // 斷鏈／指向空檔等於缺件：拆連結、下面種真檔（不穿連結
+            // 寫，絕對連結在宿主眼裡指主機路徑）。
+            val resolved = Recovery.resolveGuest(tree, "property_contexts", sys)
+            if (resolved.isFile && resolved.length() > 0) return
+            sys.deleteTree(dest)
+        } else if (dest.isDirectory) {
+            // 空目錄佔位拆掉種檔；裡面有東西的不碰（不是我們種的形狀）。
+            if (!dest.list().isNullOrEmpty()) return
+            sys.deleteTree(dest)
+        } else if (dest.isFile && dest.length() > 0) {
+            // 非空真檔不動；只有我們種的（首行標記）才往下刷新。
+            val first = runCatching {
+                dest.bufferedReader().use { it.readLine() }
+            }.getOrNull()
+            if (first == null || !first.startsWith(PROPERTY_CONTEXTS_MARKER)) return
+        }
+        val destCanon = dest.canonicalFile
+        val used = HashSet<File>()
+        fun candidate(rel: String): File? {
+            // 逐段以客體語意解析連結（/system/vendor -> /vendor 這類
+            // 絕對連結指回樹根），再以 canonical 確認沒逃出樹外：
+            // 解析完還掛著連結（連結環）或指到樹外的候選一律不用。
+            val f = Recovery.resolveGuest(tree, rel, sys)
+            if (sys.isSymlink(f) || !f.isFile || f.length() == 0L) return null
+            val canon = f.canonicalFile
+            val treeCanon = tree.canonicalFile
+            if (canon.path != treeCanon.path &&
+                !canon.path.startsWith(treeCanon.path + File.separator)) return null
+            // 候選解析回目的地本身（plat 連到 /property_contexts）或
+            // 與已用來源同一份（vendor 兩處佈局同檔）：跳過，免得
+            // 刷新時把種檔內容再疊一層、或 vendor 條目重複兩遍。
+            if (canon == destCanon || !used.add(canon)) return null
+            return f
+        }
+        val plat = listOf(
+            "plat_property_contexts",
+            "system/etc/selinux/plat_property_contexts",
+            "system/etc/selinux/property_contexts",
+        ).firstNotNullOfOrNull { candidate(it) } ?: return
+        val out = StringBuilder()
+        out.append(PROPERTY_CONTEXTS_MARKER)
+            .append(": /property_contexts from plat+vendor (native sdk>=26)\n")
+        out.append(plat.readText())
+        for (rel in listOf(
+            "vendor_property_contexts",
+            "vendor/etc/selinux/vendor_property_contexts",
+            "vendor/etc/selinux/property_contexts",
+            "system/vendor/etc/selinux/vendor_property_contexts",
+            "system/vendor/etc/selinux/property_contexts",
+        )) {
+            val vendor = candidate(rel) ?: continue
+            if (!out.endsWith("\n")) out.append('\n')
+            out.append(vendor.readText())
+        }
+        if (!out.endsWith("\n")) out.append('\n')
+        val text = out.toString()
+        // 內容沒變不重寫（免每場動 mtime）；刷新找不到 plat 時上面
+        // 已 return，舊種檔原樣留著，總比退回 ENOENT 好。
+        if (!dest.isFile || dest.readText() != text) dest.writeText(text)
+    }
+
+    /**
      * 螢幕密度、啟動設定的屬性，以及主機的時區與語言（客體第一次開機時採用，
      * 之後以客體自己的設定為準）。default.prop 最先載入，蓋過 build.prop。
      */
@@ -843,5 +944,6 @@ class GuestRunner(
 
     private companion object {
         const val MAX_LOG = 4L shl 20
+        const val PROPERTY_CONTEXTS_MARKER = "# seeded by RetroBox"
     }
 }

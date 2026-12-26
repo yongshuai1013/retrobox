@@ -56,7 +56,11 @@ private:
 
     FixedBuffer m_fixedBuffer;
 
-    void sendVertexAttributes(GLint first, GLsizei count);
+    // vertexRangeKnown=false when first/count are not a vertex range
+    // (index-VBO drawElements: count is the index count), so buffer
+    // range checks that need the touched vertex span are skipped.
+    void sendVertexAttributes(GLint first, GLsizei count,
+                              bool vertexRangeKnown = true);
     bool updateHostTexture2DBinding(GLenum texUnit, GLenum newTarget);
 
     glGetError_client_proc_t    m_glGetError_enc;

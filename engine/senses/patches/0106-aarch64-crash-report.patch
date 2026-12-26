@@ -1,0 +1,73 @@
+RetroBox TWRP: arm64 客體崩潰報告補 PC/LR 對映與 x29 幀鏈。
+
+症狀（2026-12-26，TWRP 3.7.0_9 arm64 直 exec /sbin/recovery）：
+splash 資源載入到 splashlogo.png 就 signal 6，recovery.log 只剩
+暫存器表，PC/LR 印 0x00000000「вне отображений」、棧追蹤空——
+0035/0037 的報告是 32 位元 ARM 形狀（regs[15]/[14]/[13]），
+TARGET_ARM 在 aarch64 目標也成立，arm64 客體一直印假的 0。
+
+治療：32 位元兩段加 !TARGET_AARCH64 守衛；arm64 另走 env->pc、
+xregs[30] 與 x29 幀鏈（[fp]=上一幀、[fp+8]=返回地址），逐幀
+對映函式庫與偏移。下一場 abort 就能直接讀出誰呼叫 abort()
+（libpng 解碼、minuitwrp 縮放、libc 檢查各有不同幀形狀）。
+
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -815,12 +815,12 @@
+     cpu_dump_state(cpu, stderr, 0);
+-#ifdef TARGET_ARM
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
+     /* ⚠️ У Thumb младший бит адреса — признак режима, а не часть адреса. */
+     guest_addr_bytes("LR", (unsigned long)env->regs[14] & ~1UL, 16, 6);
+     guest_addr_bytes("PC", (unsigned long)env->regs[15] & ~1UL, 0, 14);
+     guest_addr_where("PC", (unsigned long)env->regs[15]);
+     guest_addr_where("LR", (unsigned long)env->regs[14]);
+ #endif
+-#ifdef TARGET_ARM
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
+     /*
+      * ★★★ ОБРАТНЫЙ СЛЕД БЕДНЯКА.
+      *
+@@ -855,4 +855,42 @@
+         }
+     }
+ #endif
++#ifdef TARGET_AARCH64
++    /*
++     * RetroBox TWRP: 64 位元客體的崩潰報告。上面兩段是 32 位元
++     * ARM 的形狀（regs[15]/regs[14]/regs[13]），TARGET_ARM 在
++     * aarch64 目標也成立，於是 arm64 客體 abort 時印的是
++     * PC=0x00000000「вне отображений」加一條空的棧追蹤——
++     * 2026-12-26 TWRP splashlogo abort 就只剩暫存器表，誰呼叫
++     * abort() 完全看不到。arm64 用 env->pc / xregs[30]，再沿
++     * x29 幀鏈走：[fp]=上一幀、[fp+8]=返回地址，逐幀以
++     * guest_addr_where 對映到函式庫與偏移。幀鏈任何一格不合
++     * 理（未對齊、不可讀、fp 不遞增）就停，不猜。
++     */
++    guest_addr_where("PC", (unsigned long)env->pc);
++    guest_addr_where("LR", (unsigned long)env->xregs[30]);
++    fprintf(stderr, "qemu: след по кадрам (x29, сверху вниз):\n");
++    {
++        abi_ulong fp = env->xregs[29];
++
++        for (int i = 0; i < 24; i++) {
++            abi_ulong next = 0, ret = 0;
++
++            if (!fp || (fp & 7) ||
++                !(page_get_flags(fp) & PAGE_READ) ||
++                !(page_get_flags(fp + 8) & PAGE_READ)) {
++                break;
++            }
++            memcpy(&next, g2h_untagged(fp), sizeof next);
++            memcpy(&ret, g2h_untagged(fp + 8), sizeof ret);
++            if (ret) {
++                guest_addr_where("  возврат", (unsigned long)ret);
++            }
++            if (next <= fp) {
++                break;
++            }
++            fp = next;
++        }
++    }
++#endif
+     fflush(stderr);

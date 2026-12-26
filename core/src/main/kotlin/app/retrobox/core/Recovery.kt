@@ -106,6 +106,41 @@ object Recovery {
         return cur
     }
 
+    /**
+     * TWRP 主題宣告的解析度（splash.xml／ui.xml 的 <resolution>）。
+     * 恢復模式的 fb 用這個尺寸、不用客體系統的 720x1280：主題
+     * 1080x1920 對 fb 720 時 TWRP 把每件圖片都經 minuitwrp
+     * res_scale_surface 縮 0.666667，真機同形狀能活、但我們這邊
+     * splashlogo 第一件就 abort（2026-12-26 diag：字型開完、
+     * splashlogo.png 開完、splashteamwin 沒開就 signal 6，函式庫
+     * 全來自 /sbin、fb 32bpp 雙頁 flip 都正常）。fb 等於主題
+     * 原生解析度時 scale=1.0、縮放路整條不走，宿主 GuestView
+     * 本來就把 bitmap 等比例畫到螢幕、觸控座標跟著 fb 尺寸走。
+     * 宣告缺件或尺寸不合理（原廠 recovery 沒有 twres）回 null，
+     * 呼叫端退回客體系統尺寸。GuestRunner 與 GuestView 必須用
+     * 同一份結果，所以解析只放這裡、兩邊都呼叫。
+     */
+    fun themeResolution(paths: GuestPaths): Pair<Int, Int>? {
+        val tag = Regex("""<resolution\b[^>]*>""")
+        val attr = { name: String ->
+            Regex("""\b$name\s*=\s*["'](\d+)["']""")
+        }
+        for (xml in listOf("splash.xml", "ui.xml")) {
+            val f = listOf("twres/$xml", "res/$xml", "system/twres/$xml")
+                .map { File(paths.recovery, it) }.firstOrNull { it.isFile }
+                ?: continue
+            val text = runCatching { f.readText() }.getOrNull() ?: continue
+            val m = tag.find(text) ?: continue
+            val w = attr("width").find(m.value)?.groupValues?.get(1)?.toIntOrNull()
+            val h = attr("height").find(m.value)?.groupValues?.get(1)?.toIntOrNull()
+            if (w != null && h != null &&
+                w in 240..2560 && h in 240..2560 && w.toLong() * h <= 4_194_304L) {
+                return w to h
+            }
+        }
+        return null
+    }
+
     /** 主題宣告了、但樹裡不存在或為空檔的 twres 資源相對路徑。 */
     fun missingTwresResources(
         tree: File,

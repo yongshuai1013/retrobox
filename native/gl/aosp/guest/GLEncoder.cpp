@@ -18,6 +18,26 @@
 #include "FixedBuffer.h"
 #include <cutils/log.h>
 #include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <unistd.h>
+
+// First-frame trace, mirroring GL2Encoder: capped so steady-state
+// GL1 rendering (SF, Grass) stays quiet after startup.
+static void rbglGl1Trace(const char *fmt, ...)
+{
+    static volatile int s_count = 0;
+    int n = __sync_fetch_and_add(&s_count, 1);
+    if (n >= 256)
+        return;
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    ALOGE("rbgl gl1 #%d pid=%d %s", n, (int)getpid(), buf);
+}
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -40,6 +60,17 @@ static GLubyte *gExtensionsString= (GLubyte *) ""; // no extensions at this poin
         ctx->setError(err);                                    \
         return ret;                                              \
     }
+
+// m_state/m_shared are NULL with no current context; the pointer /
+// buffer / draw overrides below used to assert-deref them (abort or
+// SIGSEGV in the guest).  Log + GL error instead, as in GL2Encoder.
+#define RBGL_REQUIRE_STATE_VOID(ctx) do { \
+    if (!(ctx)->m_state || !(ctx)->m_shared) { \
+        ALOGE("rbgl gl1 %s with no client state/shared (no current ctx?) pid=%d", \
+              __FUNCTION__, (int)getpid()); \
+        (ctx)->setError(GL_INVALID_OPERATION); \
+        return; \
+    } } while (0)
 
 GLenum GLEncoder::s_glGetError(void * self)
 {
@@ -261,45 +292,89 @@ void GLEncoder::s_glPixelStorei(void *self, GLenum param, GLint value)
     ctx->m_state->setPixelStore(param, value);
 }
 
+// Recording an invalid array (size outside 1..4, negative stride,
+// unknown type) made elementSize garbage and the draw packer memcpy
+// with it.  Real GL errors and keeps the old state.
+static bool rbglGl1ValidArray(GLEncoder *ctx, const char *what,
+        int size, GLenum type, GLsizei stride, const void *data,
+        GLuint arrayVbo)
+{
+    rbglGl1Trace("%s size=%d type=0x%x stride=%d ptr=%p arrayVbo=%u",
+            what, size, type, stride, data, arrayVbo);
+    if (size < 1 || size > 4 || stride < 0) {
+        ALOGE("rbgl gl1 %s invalid size=%d stride=%d, ignoring",
+                what, size, stride);
+        ctx->setError(GL_INVALID_VALUE);
+        return false;
+    }
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE:
+    case GL_SHORT: case GL_UNSIGNED_SHORT:
+    case GL_FLOAT: case GL_FIXED:
+        return true;
+    default:
+        ALOGE("rbgl gl1 %s invalid type=0x%x, ignoring", what, type);
+        ctx->setError(GL_INVALID_ENUM);
+        return false;
+    }
+}
+
 void GLEncoder::s_glVertexPointer(void *self, int size, GLenum type, GLsizei stride, const void *data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glVertexPointer", size, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     ctx->m_state->setState(GLClientState::VERTEX_LOCATION, size, type, false, stride, data);
 }
 
 void GLEncoder::s_glNormalPointer(void *self, GLenum type, GLsizei stride, const void *data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glNormalPointer", 3, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     ctx->m_state->setState(GLClientState::NORMAL_LOCATION, 3, type, false, stride, data);
 }
 
 void GLEncoder::s_glColorPointer(void *self, int size, GLenum type, GLsizei stride, const void *data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glColorPointer", size, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     ctx->m_state->setState(GLClientState::COLOR_LOCATION, size, type, false, stride, data);
 }
 
 void GLEncoder::s_glPointsizePointer(void *self, GLenum type, GLsizei stride, const void *data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glPointSizePointer", 1, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     ctx->m_state->setState(GLClientState::POINTSIZE_LOCATION, 1, type, false, stride, data);
 }
 
 void GLEncoder::s_glClientActiveTexture(void *self, GLenum texture)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (texture < GL_TEXTURE0 ||
+            texture >= GL_TEXTURE0 + 8  /* TEXCOORD0..7 locations */) {
+        ALOGE("rbgl gl1 glClientActiveTexture invalid texture=0x%x, "
+              "ignoring", texture);
+        ctx->setError(GL_INVALID_ENUM);
+        return;
+    }
     ctx->m_state->setActiveTexture(texture - GL_TEXTURE0);
 }
 
 void GLEncoder::s_glTexcoordPointer(void *self, int size, GLenum type, GLsizei stride, const void *data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glTexCoordPointer", size, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     int loc = ctx->m_state->getLocation(GL_TEXTURE_COORD_ARRAY);
     ctx->m_state->setState(loc, size, type, false, stride, data);
 }
@@ -307,7 +382,9 @@ void GLEncoder::s_glTexcoordPointer(void *self, int size, GLenum type, GLsizei s
 void GLEncoder::s_glMatrixIndexPointerOES(void *self, int size, GLenum type, GLsizei stride, const void * data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glMatrixIndexPointer", size, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     int loc = ctx->m_state->getLocation(GL_MATRIX_INDEX_ARRAY_OES);
     ctx->m_state->setState(loc, size, type, false, stride, data);
 }
@@ -315,31 +392,56 @@ void GLEncoder::s_glMatrixIndexPointerOES(void *self, int size, GLenum type, GLs
 void GLEncoder::s_glWeightPointerOES(void * self, int size, GLenum type, GLsizei stride, const void * data)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (!rbglGl1ValidArray(ctx, "glWeightPointer", size, type, stride, data, ctx->m_state->currentArrayVbo()))
+        return;
     int loc = ctx->m_state->getLocation(GL_WEIGHT_ARRAY_OES);
     ctx->m_state->setState(loc, size, type, false, stride, data);
+}
+
+static bool rbglGl1ValidClientState(GLEncoder *ctx,
+        GLClientState *clientState, const char *what,
+        GLenum state, int *loc)
+{
+    rbglGl1Trace("%s state=0x%x", what, state);
+    switch (state) {
+    case GL_VERTEX_ARRAY: case GL_NORMAL_ARRAY: case GL_COLOR_ARRAY:
+    case GL_TEXTURE_COORD_ARRAY: case GL_POINT_SIZE_ARRAY_OES:
+    case GL_MATRIX_INDEX_ARRAY_OES: case GL_WEIGHT_ARRAY_OES:
+        *loc = clientState->getLocation(state);
+        return true;
+    default:
+        ALOGE("rbgl gl1 %s invalid state=0x%x, ignoring", what, state);
+        ctx->setError(GL_INVALID_ENUM);
+        return false;
+    }
 }
 
 void GLEncoder::s_glEnableClientState(void *self, GLenum state)
 {
     GLEncoder *ctx = (GLEncoder *) self;
-    assert(ctx->m_state != NULL);
-    int loc = ctx->m_state->getLocation(state);
-    ctx->m_state->enable(loc, 1);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    int loc;
+    if (rbglGl1ValidClientState(ctx, ctx->m_state, "glEnableClientState", state, &loc))
+        ctx->m_state->enable(loc, 1);
 }
 
 void GLEncoder::s_glDisableClientState(void *self, GLenum state)
 {
     GLEncoder *ctx = (GLEncoder *) self;
-    assert(ctx->m_state != NULL);
-    int loc = ctx->m_state->getLocation(state);
-    ctx->m_state->enable(loc, 0);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    int loc;
+    if (rbglGl1ValidClientState(ctx, ctx->m_state, "glDisableClientState", state, &loc))
+        ctx->m_state->enable(loc, 0);
 }
 
 GLboolean GLEncoder::s_glIsEnabled(void *self, GLenum cap)
 {
     GLEncoder *ctx = (GLEncoder *) self;
-    assert(ctx->m_state != NULL);
+    if (!ctx->m_state || !ctx->m_shared) {
+        ctx->setError(GL_INVALID_OPERATION);
+        return GL_FALSE;
+    }
     int loc = ctx->m_state->getLocation(cap);
     const GLClientState::VertexAttribState *state = ctx->m_state->getState(loc);
 
@@ -352,15 +454,22 @@ GLboolean GLEncoder::s_glIsEnabled(void *self, GLenum cap)
 void GLEncoder::s_glBindBuffer(void *self, GLenum target, GLuint id)
 {
     GLEncoder *ctx = (GLEncoder *) self;
-    assert(ctx->m_state != NULL);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl1Trace("glBindBuffer target=0x%x id=%u", target, id);
+    SET_ERROR_IF(target != GL_ARRAY_BUFFER &&
+                 target != GL_ELEMENT_ARRAY_BUFFER, GL_INVALID_ENUM);
     ctx->m_state->bindBuffer(target, id);
-    // TODO set error state if needed;
     ctx->m_glBindBuffer_enc(self, target, id);
 }
 
 void GLEncoder::s_glBufferData(void * self, GLenum target, GLsizeiptr size, const GLvoid * data, GLenum usage)
 {
     GLEncoder *ctx = (GLEncoder *) self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl1Trace("glBufferData target=0x%x size=%d data=%p usage=0x%x",
+            target, (int)size, data, usage);
+    SET_ERROR_IF(target != GL_ARRAY_BUFFER &&
+                 target != GL_ELEMENT_ARRAY_BUFFER, GL_INVALID_ENUM);
     GLuint bufferId = ctx->m_state->getBuffer(target);
     SET_ERROR_IF(bufferId==0, GL_INVALID_OPERATION);
     SET_ERROR_IF(size<0, GL_INVALID_VALUE);
@@ -372,8 +481,12 @@ void GLEncoder::s_glBufferData(void * self, GLenum target, GLsizeiptr size, cons
 void GLEncoder::s_glBufferSubData(void * self, GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid * data)
 {
     GLEncoder *ctx = (GLEncoder *) self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    SET_ERROR_IF(target != GL_ARRAY_BUFFER &&
+                 target != GL_ELEMENT_ARRAY_BUFFER, GL_INVALID_ENUM);
     GLuint bufferId = ctx->m_state->getBuffer(target);
     SET_ERROR_IF(bufferId==0, GL_INVALID_OPERATION);
+    SET_ERROR_IF(size > 0 && data == NULL, GL_INVALID_VALUE);
 
     GLenum res = ctx->m_shared->subUpdateBufferData(bufferId, offset, size, (void*)data);
     SET_ERROR_IF(res, res);
@@ -384,24 +497,74 @@ void GLEncoder::s_glBufferSubData(void * self, GLenum target, GLintptr offset, G
 void GLEncoder::s_glDeleteBuffers(void * self, GLsizei n, const GLuint * buffers)
 {
     GLEncoder *ctx = (GLEncoder *) self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
     SET_ERROR_IF(n<0, GL_INVALID_VALUE);
+    SET_ERROR_IF(n>0 && buffers==NULL, GL_INVALID_VALUE);
     for (int i=0; i<n; i++) {
         ctx->m_shared->deleteBufferData(buffers[i]);
+        // Real GL unbinds a deleted buffer; keeping the name bound
+        // in guest state resurrects it on the host at restore-bind.
+        if (buffers[i] != 0 &&
+                buffers[i] == ctx->m_state->currentArrayVbo())
+            ctx->m_state->bindBuffer(GL_ARRAY_BUFFER, 0);
+        if (buffers[i] != 0 &&
+                buffers[i] == ctx->m_state->currentIndexVbo())
+            ctx->m_state->bindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         ctx->m_glDeleteBuffers_enc(self,1,&buffers[i]);
     }
 }
 
-void GLEncoder::sendVertexData(unsigned int first, unsigned int count)
+// VBO-offset handling mirrors GL2Encoder (Build24 Galaxy fix): an
+// enabled array whose recorded bufferObject is 0 but whose pointer
+// is a small integer is a VBO offset whose capture was lost, not a
+// client array to memcpy from address 0/4.  GL1 had no guard at
+// all here.  See GL2Encoder.cpp for the full rationale.
+static bool rbglIsOffsetPointer(const void *data)
 {
-    assert(m_state != NULL);
+    return (uintptr_t)data < 4096;
+}
+
+static GLuint rbglEffectiveBufferObject(GLClientState *clientState,
+        const GLClientState::VertexAttribState *state)
+{
+    if (state->bufferObject != 0)
+        return state->bufferObject;
+    if (rbglIsOffsetPointer(state->data))
+        return clientState->currentArrayVbo();
+    return 0;
+}
+
+static GLsizeiptr rbglBufferSize(GLSharedGroup *shared, GLuint id)
+{
+    if (!shared || id == 0)
+        return -1;
+    BufferData *buf = shared->getBufferData(id);
+    return buf ? buf->m_size : -1;
+}
+
+static bool rbglAttribRangeFits(
+        const GLClientState::VertexAttribState *state,
+        GLint first, GLsizei count, GLsizeiptr bufSize)
+{
+    if (count <= 0)
+        return true;
+    uint64_t stride = state->stride == 0
+        ? state->elementSize : (uint64_t)state->stride;
+    uint64_t lastVertex = (uint64_t)(uint32_t)first + (uint64_t)count - 1;
+    uint64_t end = (uint64_t)(uintptr_t)state->data
+        + stride * lastVertex + state->elementSize;
+    return end <= (uint64_t)bufSize;
+}
+
+void GLEncoder::sendVertexData(GLint first, GLsizei count,
+        bool vertexRangeKnown)
+{
+    if (!m_state || first < 0 || count < 0)
+        return;
     for (int i = 0; i < GLClientState::LAST_LOCATION; i++) {
         bool enableDirty;
         const GLClientState::VertexAttribState *state = m_state->getStateAndEnableDirty(i, &enableDirty);
-
-        // do not process if state not valid
         if (!state) continue;
-
-        // do not send disable state if state was already disabled
         if (!enableDirty && !state->enabled) continue;
 
         if ( i >= GLClientState::TEXCOORD0_LOCATION &&
@@ -409,99 +572,137 @@ void GLEncoder::sendVertexData(unsigned int first, unsigned int count)
             m_glClientActiveTexture_enc(this, GL_TEXTURE0 + i - GLClientState::TEXCOORD0_LOCATION);
         }
 
-        if (state->enabled) {
+        if (!state->enabled) {
+            m_glDisableClientState_enc(this, state->glConst);
+            continue;
+        }
 
-            if (enableDirty)
-                m_glEnableClientState_enc(this, state->glConst);
-
-            unsigned int datalen = state->elementSize * count;
-            int stride = state->stride;
-            if (stride == 0) stride = state->elementSize;
-            int firstIndex = stride * first;
-
-            if (state->bufferObject == 0) {
-
-                switch(i) {
-                case GLClientState::VERTEX_LOCATION:
-                    this->glVertexPointerData(this, state->size, state->type, state->stride,
-                                              (unsigned char *)state->data + firstIndex, datalen);
-                    break;
-                case GLClientState::NORMAL_LOCATION:
-                    this->glNormalPointerData(this, state->type, state->stride,
-                                              (unsigned char *)state->data + firstIndex, datalen);
-                    break;
-                case GLClientState::COLOR_LOCATION:
-                    this->glColorPointerData(this, state->size, state->type, state->stride,
-                                             (unsigned char *)state->data + firstIndex, datalen);
-                    break;
-                case GLClientState::TEXCOORD0_LOCATION:
-                case GLClientState::TEXCOORD1_LOCATION:
-                case GLClientState::TEXCOORD2_LOCATION:
-                case GLClientState::TEXCOORD3_LOCATION:
-                case GLClientState::TEXCOORD4_LOCATION:
-                case GLClientState::TEXCOORD5_LOCATION:
-                case GLClientState::TEXCOORD6_LOCATION:
-                case GLClientState::TEXCOORD7_LOCATION:
-                    this->glTexCoordPointerData(this, i - GLClientState::TEXCOORD0_LOCATION, state->size, state->type, state->stride,
-                                                (unsigned char *)state->data + firstIndex, datalen);
-                    break;
-                case GLClientState::POINTSIZE_LOCATION:
-                    this->glPointSizePointerData(this, state->type, state->stride,
-                                                 (unsigned char *) state->data + firstIndex, datalen);
-                    break;
-                case GLClientState::WEIGHT_LOCATION:
-                    this->glWeightPointerData(this, state->size, state->type, state->stride,
-                                              (unsigned char * ) state->data + firstIndex, datalen);
-                    break;
-                case GLClientState::MATRIXINDEX_LOCATION:
-                    this->glMatrixIndexPointerData(this, state->size, state->type, state->stride,
-                                                  (unsigned char *)state->data + firstIndex, datalen);
-                    break;
-                }
-            } else {
-                this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, state->bufferObject);
-
-                switch(i) {
-                case GLClientState::VERTEX_LOCATION:
-                    this->glVertexPointerOffset(this, state->size, state->type, state->stride,
-                                                (GLuint)state->data + firstIndex);
-                    break;
-                case GLClientState::NORMAL_LOCATION:
-                    this->glNormalPointerOffset(this, state->type, state->stride,
-                                                (GLuint) state->data + firstIndex);
-                    break;
-                case GLClientState::POINTSIZE_LOCATION:
-                    this->glPointSizePointerOffset(this, state->type, state->stride,
-                                                   (GLuint) state->data + firstIndex);
-                    break;
-                case GLClientState::COLOR_LOCATION:
-                    this->glColorPointerOffset(this, state->size, state->type, state->stride,
-                                               (GLuint) state->data + firstIndex);
-                    break;
-                case GLClientState::TEXCOORD0_LOCATION:
-                case GLClientState::TEXCOORD1_LOCATION:
-                case GLClientState::TEXCOORD2_LOCATION:
-                case GLClientState::TEXCOORD3_LOCATION:
-                case GLClientState::TEXCOORD4_LOCATION:
-                case GLClientState::TEXCOORD5_LOCATION:
-                case GLClientState::TEXCOORD6_LOCATION:
-                case GLClientState::TEXCOORD7_LOCATION:
-                    this->glTexCoordPointerOffset(this, state->size, state->type, state->stride,
-                                                  (GLuint) state->data + firstIndex);
-                    break;
-                case GLClientState::WEIGHT_LOCATION:
-                    this->glWeightPointerOffset(this,state->size,state->type,state->stride,
-                                                (GLuint)state->data+firstIndex);
-                    break;
-                case GLClientState::MATRIXINDEX_LOCATION:
-                    this->glMatrixIndexPointerOffset(this,state->size,state->type,state->stride,
-                                              (GLuint)state->data+firstIndex);
-                    break;
-                }                
-                this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
+        GLuint recorded = state->bufferObject;
+        GLuint bufferObject = rbglEffectiveBufferObject(m_state, state);
+        bool rescued = (recorded == 0 && bufferObject != 0);
+        if (bufferObject == 0 && vertexRangeKnown &&
+                !rbglIsOffsetPointer(state->data)) {
+            GLuint cur = m_state->currentArrayVbo();
+            GLsizeiptr curSize = rbglBufferSize(m_shared.Ptr(), cur);
+            if (cur != 0 && curSize > 0 &&
+                    (uint64_t)(uintptr_t)state->data < (uint64_t)curSize &&
+                    rbglAttribRangeFits(state, first, count, curSize)) {
+                bufferObject = cur;
+                rescued = true;
             }
+        }
+        if (bufferObject == 0 && rbglIsOffsetPointer(state->data)) {
+            ALOGE("rbgl gl1 sendVertexData: loc %d enabled with "
+                  "offset-like data %p and no array buffer, disabling",
+                  i, state->data);
+            m_glDisableClientState_enc(this, state->glConst);
+            continue;
+        }
+        if (bufferObject != 0) {
+            GLsizeiptr bufSize = rbglBufferSize(m_shared.Ptr(), bufferObject);
+            if (bufSize <= 0 || (vertexRangeKnown &&
+                    !rbglAttribRangeFits(state, first, count, bufSize))) {
+                ALOGE("rbgl gl1 sendVertexData: loc %d buf=%u recorded=%u "
+                      "data=%p bufSize=%d first=%d count=%d does not "
+                      "fit, disabling", i, bufferObject, recorded,
+                      state->data, (int)bufSize, first, count);
+                m_glDisableClientState_enc(this, state->glConst);
+                continue;
+            }
+        }
+        uint64_t datalen = (uint64_t)state->elementSize * (uint64_t)count;
+        if (bufferObject == 0 && datalen > 0xffffffffULL) {
+            ALOGE("rbgl gl1 sendVertexData: loc %d client datalen "
+                  "overflow elem=%u count=%d, disabling",
+                  i, state->elementSize, count);
+            m_glDisableClientState_enc(this, state->glConst);
+            continue;
+        }
+        // Re-enable every draw: a previous draw may have
+        // guard-disabled this array while guest state never toggled
+        // (the old enableDirty-only send left it disabled on host).
+        m_glEnableClientState_enc(this, state->glConst);
+
+        int stride = state->stride == 0 ? state->elementSize : state->stride;
+        int64_t firstIndex = (int64_t)stride * (int64_t)first;
+        rbglGl1Trace("sendVertexData loc=%d buf=%u recorded=%u rescued=%d "
+                "data=%p stride=%d elem=%u first=%d count=%d",
+                i, bufferObject, recorded, rescued ? 1 : 0, state->data,
+                state->stride, state->elementSize, first, count);
+
+        if (bufferObject == 0) {
+            // Client array: decoder pointer calls capture the host
+            // ARRAY_BUFFER binding; unbind first, restore after.
+            this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, 0);
+            unsigned char *src = (unsigned char *)state->data + firstIndex;
+            switch(i) {
+            case GLClientState::VERTEX_LOCATION:
+                this->glVertexPointerData(this, state->size, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            case GLClientState::NORMAL_LOCATION:
+                this->glNormalPointerData(this, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            case GLClientState::COLOR_LOCATION:
+                this->glColorPointerData(this, state->size, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            case GLClientState::TEXCOORD0_LOCATION:
+            case GLClientState::TEXCOORD1_LOCATION:
+            case GLClientState::TEXCOORD2_LOCATION:
+            case GLClientState::TEXCOORD3_LOCATION:
+            case GLClientState::TEXCOORD4_LOCATION:
+            case GLClientState::TEXCOORD5_LOCATION:
+            case GLClientState::TEXCOORD6_LOCATION:
+            case GLClientState::TEXCOORD7_LOCATION:
+                this->glTexCoordPointerData(this, i - GLClientState::TEXCOORD0_LOCATION, state->size, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            case GLClientState::POINTSIZE_LOCATION:
+                this->glPointSizePointerData(this, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            case GLClientState::WEIGHT_LOCATION:
+                this->glWeightPointerData(this, state->size, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            case GLClientState::MATRIXINDEX_LOCATION:
+                this->glMatrixIndexPointerData(this, state->size, state->type, state->stride, src, (GLuint)datalen);
+                break;
+            }
+            this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
         } else {
-            this->m_glDisableClientState_enc(this, state->glConst);
+            this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, bufferObject);
+            GLuint offset = (GLuint)((uintptr_t)state->data +
+                    (uintptr_t)firstIndex);
+            switch(i) {
+            case GLClientState::VERTEX_LOCATION:
+                this->glVertexPointerOffset(this, state->size, state->type, state->stride, offset);
+                break;
+            case GLClientState::NORMAL_LOCATION:
+                this->glNormalPointerOffset(this, state->type, state->stride, offset);
+                break;
+            case GLClientState::POINTSIZE_LOCATION:
+                this->glPointSizePointerOffset(this, state->type, state->stride, offset);
+                break;
+            case GLClientState::COLOR_LOCATION:
+                this->glColorPointerOffset(this, state->size, state->type, state->stride, offset);
+                break;
+            case GLClientState::TEXCOORD0_LOCATION:
+            case GLClientState::TEXCOORD1_LOCATION:
+            case GLClientState::TEXCOORD2_LOCATION:
+            case GLClientState::TEXCOORD3_LOCATION:
+            case GLClientState::TEXCOORD4_LOCATION:
+            case GLClientState::TEXCOORD5_LOCATION:
+            case GLClientState::TEXCOORD6_LOCATION:
+            case GLClientState::TEXCOORD7_LOCATION:
+                // No unit in the Offset entry: it applies to the
+                // host client-active texture set at the loop top.
+                this->glTexCoordPointerOffset(this, state->size, state->type, state->stride, offset);
+                break;
+            case GLClientState::WEIGHT_LOCATION:
+                this->glWeightPointerOffset(this, state->size, state->type, state->stride, offset);
+                break;
+            case GLClientState::MATRIXINDEX_LOCATION:
+                this->glMatrixIndexPointerOffset(this, state->size, state->type, state->stride, offset);
+                break;
+            }
+            this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
         }
     }
 }
@@ -509,55 +710,103 @@ void GLEncoder::sendVertexData(unsigned int first, unsigned int count)
 void GLEncoder::s_glDrawArrays(void *self, GLenum mode, GLint first, GLsizei count)
 {
     GLEncoder *ctx = (GLEncoder *)self;
-
+    rbglGl1Trace("glDrawArrays mode=0x%x first=%d count=%d", mode, first, count);
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    SET_ERROR_IF(count < 0 || first < 0, GL_INVALID_VALUE);
+    if (count == 0) return;
     ctx->sendVertexData(first, count);
     ctx->m_glDrawArrays_enc(ctx, mode, /*first*/ 0, count);
+    rbglGl1Trace("glDrawArrays done count=%d", count);
 }
 
 void GLEncoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
-
     GLEncoder *ctx = (GLEncoder *)self;
-    assert(ctx->m_state != NULL);
+    rbglGl1Trace("glDrawElements mode=0x%x count=%d type=0x%x indices=%p idxVbo=%u",
+            mode, count, type, indices,
+            ctx->m_state ? ctx->m_state->currentIndexVbo() : 0);
+    RBGL_REQUIRE_STATE_VOID(ctx);
     SET_ERROR_IF(count<0, GL_INVALID_VALUE);
+    if (count == 0) return;
+    // Validate before any host binding side effect; the old code
+    // only logged an unsupported type and drew anyway with
+    // min/max still 0.
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE:
+    case GL_SHORT: case GL_UNSIGNED_SHORT:
+        break;
+    default:
+        ALOGE("rbgl gl1 glDrawElements unsupported index type=0x%x, "
+              "ignoring draw", type);
+        ctx->setError(GL_INVALID_ENUM);
+        return;
+    }
 
     bool has_immediate_arrays = false;
     bool has_indirect_arrays = false;
-
     for (int i = 0; i < GLClientState::LAST_LOCATION; i++) {
         const GLClientState::VertexAttribState *state = ctx->m_state->getState(i);
-        if (state->enabled) {
-            if (state->bufferObject != 0) {
+        if (state && state->enabled) {
+            if (rbglEffectiveBufferObject(ctx->m_state, state) != 0) {
                 has_indirect_arrays = true;
-            } else {
+            } else if (!rbglIsOffsetPointer(state->data)) {
                 has_immediate_arrays = true;
             }
         }
     }
-
     if (!has_immediate_arrays && !has_indirect_arrays) {
-        ALOGE("glDrawElements: no data bound to the command - ignoring\n");
+        ALOGE("rbgl gl1 glDrawElements: no usable arrays, ignoring draw");
+        ctx->sendVertexData(0, 1, false);
+        ctx->setError(GL_INVALID_OPERATION);
         return;
     }
 
+    GLuint guestIndexVbo = ctx->m_state->currentIndexVbo();
     bool adjustIndices = true;
-    if (ctx->m_state->currentIndexVbo() != 0) {
+    if (guestIndexVbo != 0) {
+        BufferData *buf = ctx->m_shared->getBufferData(guestIndexVbo);
+        if (!buf || buf->m_size <= 0) {
+            ALOGE("rbgl gl1 glDrawElements: index VBO %u has no "
+                  "BufferData, ignoring draw", guestIndexVbo);
+            ctx->setError(GL_INVALID_OPERATION);
+            return;
+        }
+        if ((GLintptr)indices < 0 ||
+                (uint64_t)(uintptr_t)indices +
+                    (uint64_t)count * glSizeof(type) > (uint64_t)buf->m_size) {
+            ALOGE("rbgl gl1 glDrawElements: index VBO range off=%p "
+                  "count=%d type=0x%x exceeds BufferData size=%d, "
+                  "ignoring draw", indices, count, type, (int)buf->m_size);
+            ctx->setError(GL_INVALID_OPERATION);
+            return;
+        }
         if (!has_immediate_arrays) {
-            ctx->sendVertexData(0, count);
-            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, ctx->m_state->currentIndexVbo());
-            ctx->glDrawElementsOffset(ctx, mode, count, type, (GLuint)indices);
+            ctx->sendVertexData(0, count, false);
+            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, guestIndexVbo);
+            ctx->glDrawElementsOffset(ctx, mode, count, type,
+                    (GLuint)(uintptr_t)indices);
+            rbglGl1Trace("glDrawElements done offset count=%d", count);
             adjustIndices = false;
         } else {
-            BufferData * buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
-            if (!buf) return;
-            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, 0);
-            indices = (void*)((GLintptr)buf->m_fixedBuffer.ptr() + (GLintptr)indices);
+            if (!buf->m_fixedBuffer.ptr()) {
+                ALOGE("rbgl gl1 glDrawElements: index VBO %u copy is "
+                      "empty, ignoring draw", guestIndexVbo);
+                ctx->setError(GL_INVALID_OPERATION);
+                return;
+            }
+            indices = (void*)((GLintptr)buf->m_fixedBuffer.ptr() +
+                    (GLintptr)indices);
         }
-    } 
+    }
     if (adjustIndices) {
+        if (rbglIsOffsetPointer(indices)) {
+            ALOGE("rbgl gl1 glDrawElements: offset-like client indices "
+                  "%p count=%d, ignoring draw", indices, count);
+            ctx->setError(GL_INVALID_OPERATION);
+            return;
+        }
         void *adjustedIndices = (void*)indices;
         int minIndex = 0, maxIndex = 0;
-
         switch(type) {
         case GL_BYTE:
         case GL_UNSIGNED_BYTE:
@@ -575,26 +824,24 @@ void GLEncoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum 
             if (minIndex != 0) {
                 adjustedIndices = ctx->m_fixedBuffer.alloc(glSizeof(type) * count);
                 GLUtils::shiftIndices<unsigned short>((unsigned short *)indices,
-                                                 (unsigned short *)adjustedIndices,
-                                                 count, -minIndex);
+                                                  (unsigned short *)adjustedIndices,
+                                                  count, -minIndex);
             }
             break;
         default:
-            ALOGE("unsupported index buffer type %d\n", type);
+            break;  // validated above
         }
-        if (has_indirect_arrays || 1) {
-            ctx->sendVertexData(minIndex, maxIndex - minIndex + 1);
-            ctx->glDrawElementsData(ctx, mode, count, type, adjustedIndices,
-                                      count * glSizeof(type));
-            // XXX - OPTIMIZATION (see the other else branch) should be implemented
-            if(!has_indirect_arrays) {
-                //ALOGD("unoptimized drawelements !!!\n");
-            }
-        } else {
-            // we are all direct arrays and immidate mode index array -
-            // rebuild the arrays and the index array;
-            ALOGE("glDrawElements: direct index & direct buffer data - will be implemented in later versions;\n");
-        }
+        ctx->sendVertexData(minIndex, maxIndex - minIndex + 1);
+        // Host-pointer indices: unbind ELEMENT for the draw, then
+        // restore the guest binding (old code left host unbound).
+        ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, 0);
+        ctx->glDrawElementsData(ctx, mode, count, type, adjustedIndices,
+                                count * glSizeof(type));
+        if (guestIndexVbo != 0)
+            ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER,
+                    guestIndexVbo);
+        rbglGl1Trace("glDrawElements done data count=%d min=%d max=%d",
+                count, minIndex, maxIndex);
     }
 }
 

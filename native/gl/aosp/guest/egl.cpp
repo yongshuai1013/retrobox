@@ -522,17 +522,21 @@ EGLBoolean egl_window_surface_t::ensureReady()
     // Failure is retryable: nothing is held, the next makeCurrent or
     // swap tries again once a buffer frees up.
     pthread_mutex_lock(&initLock);
-    if (ready) {
+    if (ready && buffer) {
         pthread_mutex_unlock(&initLock);
         return EGL_TRUE;
     }
+    // ready && !buffer: swapBuffers queued the last buffer without
+    // prefetching the next one (see there), so re-dequeue here, on
+    // next use. The rcSurface already exists and usage was already
+    // set on first init; neither is redone below (guarded by !ready).
     /* 32-bit app windows: GB libagl sets the window usage explicitly
      * before dequeue (its connect()); the firmware default usage can
      * mix SW+H/W bits our gralloc rejects with -EINVAL, which fails
      * dequeue.  Force the HW usage the host colorbuffer path needs.
      * FramebufferNativeWindow has common.version larger than
      * sizeof(ANativeWindow), so SurfaceFlinger's fb window is excluded. */
-    if (sizeof(void*) == 4 &&
+    if (!ready && sizeof(void*) == 4 &&
             nativeWindow->common.version <= (int)sizeof(ANativeWindow)) {
         int urc = native_window_set_usage(nativeWindow,
                 GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER);
@@ -566,14 +570,16 @@ EGLBoolean egl_window_surface_t::ensureReady()
         pthread_mutex_unlock(&initLock);
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
     }
-    rcSurface = rcEnc->rcCreateWindowSurface(rcEnc, (uint32_t)config,
-            getWidth(), getHeight());
-    if (!rcSurface) {
-        ALOGE("rcCreateWindowSurface returned 0");
-        cancelWindowBuffer(nativeWindow, buffer);
-        buffer = NULL;
-        pthread_mutex_unlock(&initLock);
-        setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
+    if (!ready) {
+        rcSurface = rcEnc->rcCreateWindowSurface(rcEnc, (uint32_t)config,
+                getWidth(), getHeight());
+        if (!rcSurface) {
+            ALOGE("rcCreateWindowSurface returned 0");
+            cancelWindowBuffer(nativeWindow, buffer);
+            buffer = NULL;
+            pthread_mutex_unlock(&initLock);
+            setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
+        }
     }
     {
         uint32_t hostHandle = buffer->handle
@@ -633,31 +639,20 @@ EGLBoolean egl_window_surface_t::swapBuffers()
     eglBreadcrumb("swap queue rcSurface=%u buf=%p", rcSurface, (void*)buffer);
     queueWindowBuffer(nativeWindow, buffer);
     buffer = NULL;
-    eglBreadcrumb("swap dequeue rcSurface=%u", rcSurface);
-    int dq = dequeueWindowBuffer(nativeWindow, &buffer);
-    if (dq != NO_ERROR || !buffer) {
-        /* Preview surfaces can be abandoned mid-swap; the old code
-         * dereferenced the NULL buffer here (lockBuffer + handle),
-         * segfaulting the wallpaper process before its first frame. */
-        ALOGE("rbgl win swap: dequeue failed dq=%d rcSurface=%u pid=%d",
-                dq, rcSurface, (int)getpid());
-        buffer = NULL;
-        setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
-        return EGL_FALSE;
-    }
-    refreshSize();
-    nativeWindow->lockBuffer(nativeWindow, buffer);
-
-    rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface,
-            buffer->handle ? ((cb_handle_t *)(buffer->handle))->hostHandle : 0);
-
+    // No prefetch dequeue here: on the first frame the BufferQueue
+    // may hold no free buffer until SurfaceFlinger/WMS consumes the
+    // one just queued, so dequeueing inside swapBuffers blocks the
+    // producer thread while WMS waits for that first frame to be
+    // presented -- a deadlock that only breaks at the 30s BOOT
+    // TIMEOUT. The next buffer is dequeued lazily by ensureReady()
+    // on next use (makeCurrent/swap), by which time the queued
+    // frame has been consumed and a buffer is free.
     // Completion line for the first swaps: distinguishes "died inside
     // swapBuffers" from "died drawing the next frame" (Fall logged
     // swap #1 entry and then died; without this the two look alike).
     if (mSwapLog <= 3)
-        ALOGE("rbgl win swap #%d done rcSurface=%u nextBuf=%p %dx%d pid=%d",
-                mSwapLog, rcSurface, (void*)buffer,
-                (int)buffer->width, (int)buffer->height, (int)getpid());
+        ALOGE("rbgl win swap #%d done rcSurface=%u pid=%d",
+                mSwapLog, rcSurface, (int)getpid());
     eglBreadcrumb("swap done rcSurface=%u", rcSurface);
     return EGL_TRUE;
 }

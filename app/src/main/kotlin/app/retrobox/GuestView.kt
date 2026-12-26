@@ -11,6 +11,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import app.retrobox.core.FrameSource
 import app.retrobox.core.InputEvents
+import app.retrobox.core.Recovery
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -18,13 +19,35 @@ import java.nio.ByteOrder
 class GuestView(context: Context, private val guest: Guest) : SurfaceView(context), SurfaceHolder.Callback {
     private val info = guest.info
     private val evBytes = if (info?.is64Bit == true) 24 else 16
-    private val guestW = info?.width ?: 480
-    private val guestH = info?.height ?: 800
+
+    // fb 尺寸不是固定的：recovery 路用 TWRP 主題原生解析度
+    // （GuestRunner 同一支 Recovery.themeResolution，scale=1.0
+    // 不走 minui 圖片縮放），系統路用客體解析度。同一畫面可能
+    // 跨兩輪開機（reboot 進 recovery），所以尺寸跟著 generation
+    // 在 Renderer 裡重算，觸控映射讀同一組值。
+    @Volatile
+    private var guestW = info?.width ?: 480
+    @Volatile
+    private var guestH = info?.height ?: 800
     private var renderer: Renderer? = null
 
     @Volatile
     private var area = RectF()
+    @Volatile
+    private var surfaceW = 0
+    @Volatile
+    private var surfaceH = 0
     private var wakeGesture = false
+
+    private fun updateArea() {
+        val width = surfaceW
+        val height = surfaceH
+        if (width <= 0 || height <= 0) return
+        val scale = minOf(width.toFloat() / guestW, height.toFloat() / guestH)
+        val w = guestW * scale
+        val h = guestH * scale
+        area = RectF((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
+    }
 
     init {
         holder.addCallback(this)
@@ -36,10 +59,9 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        val scale = minOf(width.toFloat() / guestW, height.toFloat() / guestH)
-        val w = guestW * scale
-        val h = guestH * scale
-        area = RectF((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
+        surfaceW = width
+        surfaceH = height
+        updateArea()
         renderer?.dirty = true
     }
 
@@ -111,6 +133,15 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
                     if (state == Guest.State.RUNNING && guest.generation != generation) {
                         source?.close()
                         val paths = guest.paths
+                        // 與 GuestRunner.fbSize 同一份判準：recovery 用
+                        // 主題原生解析度、系統用客體解析度。
+                        val size = if (guest.recoveryMode)
+                            Recovery.themeResolution(paths)
+                                ?: ((info?.width ?: 480) to (info?.height ?: 800))
+                        else (info?.width ?: 480) to (info?.height ?: 800)
+                        guestW = size.first
+                        guestH = size.second
+                        updateArea()
                         // TWRP minui 只在 32bpp 真機證明能活（AE 形狀）；系統路維持 565。
                         val bpp = if (guest.recoveryMode) 4 else 2
                         bitmap = Bitmap.createBitmap(guestW, guestH,
