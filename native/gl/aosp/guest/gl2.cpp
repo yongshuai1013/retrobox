@@ -24,7 +24,7 @@
 #include "ThreadInfo.h"
 
 //XXX: fix this macro to get the context from fast tls path
-#define GET_CONTEXT GL2Encoder * ctx = getEGLThreadInfo()->hostConn->gl2Encoder();
+#define GET_CONTEXT GL2Encoder * ctx = getEGLThreadInfo()->hostConn ? getEGLThreadInfo()->hostConn->gl2Encoder() : NULL;
 
 #include "gl2_entry.cpp"
 
@@ -63,6 +63,7 @@ void glEGLImageTargetTexture2DOES(void * self, GLenum target, GLeglImageOES imag
     }
 
     GET_CONTEXT;
+    if (!ctx) return;
     DEFINE_AND_VALIDATE_HOST_CONNECTION();
 
     ctx->override2DTextureTarget(target);
@@ -119,6 +120,7 @@ const GLubyte *my_glGetString (void *self, GLenum name)
 void init()
 {
     GET_CONTEXT;
+    if (!ctx) return;
     ctx->set_glEGLImageTargetTexture2DOES(glEGLImageTargetTexture2DOES);
     ctx->set_glEGLImageTargetRenderbufferStorageOES(glEGLImageTargetRenderbufferStorageOES);
     ctx->set_glGetString(my_glGetString);

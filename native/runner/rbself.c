@@ -66,6 +66,18 @@
 
 #include "rb_binder.h"
 
+/* Pin asm-generic aarch64 numbers: the sigaltstack/set_tid_address
+ * trap + handler cases are #ifdef-guarded, so a build header missing
+ * the macro would silently compile the virtualisation out and let a
+ * guest sigaltstack reach the kernel and replace the host SIGSYS
+ * altstack (8.0 native 139: fault at guest ss_sp, no nr132 trap). */
+#ifndef __NR_sigaltstack
+#define __NR_sigaltstack 132
+#endif
+#ifndef __NR_set_tid_address
+#define __NR_set_tid_address 96
+#endif
+
 #define GUEST_BASE   (0x20ULL << 32)
 #define GUEST_SPAN   (256UL << 20)            /* main + interp */
 #define ARENA_START  (GUEST_BASE + (256UL << 20))
@@ -181,6 +193,17 @@ static long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long 
  * guest's; swapping in this value (and restoring the guest's on the
  * way out) keeps host TLS (errno, malloc arenas) intact. */
 static uintptr_t rb_host_tpidr;
+
+/* Host altstack identity + SIGSYS trampoline breadcrumb.  The
+ * breadcrumb is written by the naked trampoline before it touches
+ * any stack, so rb_fault can name the delivery sp / syscall even
+ * when death happens before rb_sigsys_work (trace ring empty). */
+static void *rb_host_alt_sp;
+static size_t rb_host_alt_size;
+static long rb_host_tid;
+__attribute__((used)) uintptr_t rb_entry_sp;
+__attribute__((used)) uintptr_t rb_entry_info;
+__attribute__((used)) uintptr_t rb_entry_uc;
 
 /* Last guest TPIDR_EL0 seen at a trap, for change logging: the first
  * traps of a fresh program should show 0 (kernel exec state) flipping
@@ -1978,6 +2001,51 @@ static long rb_do_set_tid_address(long addr, uintptr_t guest_tpidr)
     return HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
 }
 
+/* If the kernel altstack no longer matches the host's, a guest
+ * sigaltstack reached the kernel somehow; restore ours so the next
+ * SIGSYS/fault delivery lands on the 1 MiB host stack, not the
+ * guest's 12 KiB one.  Main thread only: cloned threads never had
+ * the host altstack and must not share it. */
+static void rb_reassert_host_altstack(void)
+{
+    stack_t cur;
+    if (!rb_host_alt_sp) return;
+    if (HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0) != rb_host_tid) return;
+    if (HOST_CALL(__NR_sigaltstack, 0, (long)&cur, 0, 0, 0, 0) == 0 &&
+        (cur.ss_sp != rb_host_alt_sp || cur.ss_size != rb_host_alt_size)) {
+        stack_t ss;
+        rb_log("altstack: kernel ss_sp=%p size=%zu flags=%x != host %p/%zu, reasserting",
+               cur.ss_sp, cur.ss_size, cur.ss_flags,
+               rb_host_alt_sp, rb_host_alt_size);
+        ss.ss_sp = rb_host_alt_sp;
+        ss.ss_size = rb_host_alt_size;
+        ss.ss_flags = 0;
+        HOST_CALL(__NR_sigaltstack, (long)&ss, 0, 0, 0, 0, 0);
+    }
+}
+
+/* Authoritative protection of the mapping containing addr, from
+ * /proc/self/maps (pread on /proc/self/mem cannot distinguish
+ * PROT_NONE from RW).  Handler context: host TLS + hstk, libc ok. */
+static void rb_log_maps_range(uintptr_t addr)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    if (!f) { rb_log("maps: open failed errno=%d", errno); return; }
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 &&
+            addr >= lo && addr < hi) {
+            line[strcspn(line, "\n")] = 0;
+            rb_log("maps: %lx in %s", (unsigned long)addr, line);
+            fclose(f);
+            return;
+        }
+    }
+    rb_log("maps: %lx not in any mapping", (unsigned long)addr);
+    fclose(f);
+}
+
 static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -2006,6 +2074,15 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     rb_trace[trace_slot].pc = (uintptr_t)uc->uc_mcontext.pc;
     rb_trace[trace_slot].lr = (uintptr_t)r[30];
     rb_trace[trace_slot].path[0] = 0;
+    if (nr == __NR_sigaltstack || nr == __NR_set_tid_address) {
+        stack_t cur;
+        long q = HOST_CALL(__NR_sigaltstack, 0, (long)&cur, 0, 0, 0, 0);
+        rb_log("trap nr=%ld pc=%lx sp=%lx a0=%lx a1=%lx kernel_altstack q=%ld sp=%p size=%zu flags=%x",
+               nr, (unsigned long)uc->uc_mcontext.pc,
+               (unsigned long)uc->uc_mcontext.sp,
+               (unsigned long)r[0], (unsigned long)r[1], q,
+               cur.ss_sp, cur.ss_size, cur.ss_flags);
+    }
     if ((saved_tpidr != rb_last_tpidr ||
          rb_trace[trace_slot].pid != rb_last_tpidr_pid) &&
         rb_tls_log_count < 64) {
@@ -2595,6 +2672,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */
             rb_vthreads_reset(); /* exec: altstack/tid_addr do not survive */
+            rb_host_tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0); /* child main thread owns host altstack; done: reasserts it */
             memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
             memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
             HOST_CALL(__NR_munmap, (long)GUEST_BASE, (long)(GUEST_END - GUEST_BASE), 0, 0, 0, 0);
@@ -3621,14 +3699,20 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
      * reaches a svc when the vdso path is broken).  Semantics are
      * the host kernel's, unchanged.  futex is deliberately absent:
      * a waiting futex in here would hold the handler stack lock. */
-#if defined(__NR_mprotect) || defined(__NR_munmap) || \
+#ifdef __NR_mprotect
+    case __NR_mprotect:
+        res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        rb_log("mprotect %lx+%lx prot=%lx -> %ld",
+               (unsigned long)r[0], (unsigned long)r[1],
+               (unsigned long)r[2], res);
+        if (res == 0) rb_log_maps_range((uintptr_t)r[0]);
+        break;
+#endif
+#if defined(__NR_munmap) || \
     defined(__NR_getrandom) || defined(__NR_uname) || \
     defined(__NR_clock_gettime) || defined(__NR_gettimeofday) || \
     defined(__NR_sched_getaffinity) || defined(__NR_sysinfo) || \
     defined(__NR_getrlimit) || defined(__NR_madvise)
-#ifdef __NR_mprotect
-    case __NR_mprotect:
-#endif
 #ifdef __NR_munmap
     case __NR_munmap:
 #endif
@@ -3680,6 +3764,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     r[0] = res;
     uc->uc_mcontext.pc += 4;   /* skip the svc instruction */
 done:
+    rb_reassert_host_altstack();
     __asm__ volatile("msr tpidr_el0, %0" :: "r"(saved_tpidr) : "memory");
 }
 
@@ -3727,6 +3812,13 @@ __attribute__((naked)) static void rb_sigsys(int sig, siginfo_t *info, void *ctx
      * x29 points at the first pair; args at [x29-16](sig) [x29-8](info)
      * [x29-32](ctxv).  Only a few stores happen on the guest stack. */
     __asm__ volatile(
+        "adrp x9, rb_entry_sp\n"
+        "mov x10, sp\n"
+        "str x10, [x9, :lo12:rb_entry_sp]\n"
+        "adrp x9, rb_entry_info\n"
+        "str x1, [x9, :lo12:rb_entry_info]\n"
+        "adrp x9, rb_entry_uc\n"
+        "str x2, [x9, :lo12:rb_entry_uc]\n"
         "stp x29, x30, [sp, #-16]!\n"
         "mov x29, sp\n"
         "stp x0, x1, [sp, #-16]!\n"
@@ -4049,6 +4141,11 @@ static int rb_install_filter(void)
     f[T + 11] = F_JA(0);
     f[ALLOW] = F_RET(SECCOMP_RET_ALLOW);
 
+    {
+        int has132 = 0;
+        for (i = 0; i < n; i++) if (rb_trapped[i] == 132) has132 = 1;
+        rb_log("filter: %d trapped, sigaltstack132=%d", n, has132);
+    }
     prog.len = total;
     prog.filter = f;
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) { free(f); return -1; }
@@ -4251,6 +4348,17 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
         }
         rb_puts2("\n");
     }
+    {
+        unsigned int nr32 = 0;
+        rb_puts2("rbself: entry_sp=0x"); rb_puthex(rb_entry_sp);
+        rb_puts2(" entry_info=0x"); rb_puthex(rb_entry_info);
+        rb_puts2(" entry_uc=0x"); rb_puthex(rb_entry_uc);
+        if (rb_entry_info &&
+            rb_peek(rb_entry_info + 24, &nr32, sizeof(nr32)) == (long)sizeof(nr32)) {
+            rb_puts2(" entry_si_syscall="); rb_puthex(nr32);
+        }
+        rb_puts2("\n");
+    }
     rb_puts2("rbself: last traps:\n");
     {
         int ti, ttot = rb_trace_pos, tstart = ttot > 64 ? ttot - 64 : 0;
@@ -4382,6 +4490,9 @@ int main(int argc, char **argv, char **envp)
         ss.ss_size = 1024 * 1024;
         ss.ss_flags = 0;
         sigaltstack(&ss, NULL);
+        rb_host_alt_sp = alt;
+        rb_host_alt_size = 1024 * 1024;
+        rb_host_tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = rb_sigsys;
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK;

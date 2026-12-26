@@ -35,7 +35,7 @@ OUT="${GUEST_OUT:-$PROJ/app/src/main/assets/rbgl}"
 rm -rf "$O"; mkdir -p "$O" "$OUT"
 # -fmax-type-align=1：編碼器直接用型別指標寫入封包（位移可能是奇數），不讓編譯器合併成
 # STRD／STM（ARM 上需要對齊，否則 SIGBUS）。
-FLAGS="-include unistd.h -include cutils/log.h -O2 -fPIC -fno-exceptions -fno-rtti -fno-threadsafe-statics
+FLAGS="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -include unistd.h -include cutils/log.h -O2 -fPIC -fno-exceptions -fno-rtti -fno-threadsafe-statics
     -fmax-type-align=1 -fno-unwind-tables -fno-asynchronous-unwind-tables -DANDROID -I$HERE/compat -I$HERE/include -I$HERE/aosp
     -I$HERE/aosp/guest -I$spec -I$GEN/enc_gl -I$GEN/enc_gl2 -I$GEN/enc_renderControl -w"
 LD="-shared -nostdlib++ -Wl,--hash-style=sysv -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=4096"
@@ -88,6 +88,16 @@ $CC -O2 -fPIC -shared -Wall \
     -Wl,-z,max-page-size=4096 -Wl,-soname,keystore.retrobox.so \
     -o "$OUT/keystore.retrobox.so" \
     "$PROJ/native/keystore/keystore_retrobox.c" "$O/libcrypto.so"
+# Symbol gate: guest libs are built against android-21 headers but run
+# on 2.3/4.4.  signal/sigemptyset & friends are only exported from
+# API 21 (header-inline before), and fortify __*_chk from API 17;
+# referencing either is a dlopen failure on old guests (Build #20
+# wallpaper crash handler broke 2.3+4.4 SF exactly this way).
+for f in "$OUT"/*.so; do
+    if "$BIN/llvm-nm" -D --undefined-only "$f" | grep -Ew 'signal|sigemptyset|sigfillset|sigaddset|sigdelset|sigismember|__libc_current_sigrtmin|__libc_current_sigrtmax|__[a-z_]+_chk'; then
+        echo "old-bionic-missing symbol in $f"; exit 1
+    fi
+done
 for f in "$OUT"/*.so; do "$BIN/llvm-strip" --strip-unneeded "$f"; done
 
 echo "== 3/3 主機渲染器（arm64）"

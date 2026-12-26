@@ -234,6 +234,17 @@ int ApiGen::genEntryPoints(const std::string & filename, SideType side)
         e->print(fp);
         fprintf(fp, "{\n");
         fprintf(fp, "\tGET_CONTEXT; \n");
+        if (side == CLIENT_SIDE) {
+            // No host connection on this thread (never made current):
+            // ctx is NULL and every entry would dereference it.
+            if (e->retval().isVoid())
+                fprintf(fp, "\tif (!ctx) return;\n");
+            else if (e->retval().isPointer())
+                fprintf(fp, "\tif (!ctx) return NULL;\n");
+            else
+                fprintf(fp, "\tif (!ctx) return (%s)0;\n",
+                        e->retval().type()->name().c_str());
+        }
 
         bool shouldReturn = !e->retval().isVoid();
         bool shouldCallWithContext = (side == CLIENT_SIDE);
@@ -546,6 +557,16 @@ int ApiGen::genEncoderImpl(const std::string &filename)
                 if (nvars == 0 && j == maxvars) {
                     // Simple shortcut for the common case where we don't have large variables;
                     fprintf(fp, "\tptr = stream->alloc(packetSize);\n");
+                    // stream->alloc returns NULL when the host socket
+                    // died; writing the opcode through it is a guest
+                    // SIGSEGV at addr 0 (wallpaper first-frame shape).
+                    if (e->retval().isVoid())
+                        fprintf(fp, "\tif (!ptr) return;\n");
+                    else if (e->retval().isPointer())
+                        fprintf(fp, "\tif (!ptr) return NULL;\n");
+                    else
+                        fprintf(fp, "\tif (!ptr) return (%s)0;\n",
+                                e->retval().type()->name().c_str());
 
                 } else {
                     // allocate buffer from the stream until the first large variable
@@ -608,7 +629,14 @@ int ApiGen::genEncoderImpl(const std::string &filename)
         fprintf(fp, " + %u * 4;\n", (unsigned int) npointers);
 
         // allocate buffer from the stream;
-        fprintf(fp, "\t unsigned char *ptr = stream->alloc(packetSize);\n\n");
+        fprintf(fp, "\t unsigned char *ptr = stream->alloc(packetSize);\n");
+        if (e->retval().isVoid())
+            fprintf(fp, "\tif (!ptr) return;\n\n");
+        else if (e->retval().isPointer())
+            fprintf(fp, "\tif (!ptr) return NULL;\n\n");
+        else
+            fprintf(fp, "\tif (!ptr) return (%s)0;\n\n",
+                    e->retval().type()->name().c_str());
 
         // encode into the stream;
         fprintf(fp, "\t*(unsigned int *)(ptr) = OP_%s; ptr += 4;\n",  e->name().c_str());

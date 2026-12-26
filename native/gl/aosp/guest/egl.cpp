@@ -98,7 +98,7 @@ const char *  eglStrError(EGLint err)
 #endif //LOG_EGL_ERRORS
 
 #define VALIDATE_CONFIG(cfg,ret) \
-    if(((int)cfg<0)||((int)cfg>s_display.getNumConfigs())) { \
+    if(((int)cfg<0)||((int)cfg>=s_display.getNumConfigs())) { \
         RETURN_ERROR(ret,EGL_BAD_CONFIG); \
     }
 
@@ -207,7 +207,15 @@ static void rbglCrashHandler(int sig, siginfo_t *info, void *uc_)
         old->sa_handler(sig);
         return;
     }
-    signal(sig, SIG_DFL);
+    /* signal() is API-21-exported in bionic (inline before); guest
+     * libs run on 2.3/4.4, so use sigaction (old symbol) instead --
+     * same class as the sigemptyset dlopen failure. */
+    {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigaction(sig, &dfl, NULL);
+    }
     raise(sig);
 }
 
@@ -219,7 +227,7 @@ static void rbglInstallCrashHandler()
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = rbglCrashHandler;
     sa.sa_flags = SA_SIGINFO;
-    sigemptyset(&sa.sa_mask);
+    /* sa_mask zeroed by memset: sigemptyset not exported by old bionic (2.3/4.4 dlopen fails) */
     sigaction(SIGSEGV, &sa, &s_oldSegv);
     sigaction(SIGBUS, &sa, &s_oldBus);
     ALOGE("rbgl crash handler installed pid=%d", (int)getpid());
@@ -1060,7 +1068,7 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config, const EGLin
     int32_t h = 0;
     EGLint texFormat = EGL_NO_TEXTURE;
     EGLint texTarget = EGL_NO_TEXTURE;
-    while (attrib_list[0]) {
+    while (attrib_list && attrib_list[0]) {
         switch (attrib_list[0]) {
             case EGL_WIDTH:
                 w = attrib_list[1];
@@ -1116,6 +1124,9 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface eglSurface)
 {
     VALIDATE_DISPLAY_INIT(dpy, EGL_FALSE);
     VALIDATE_SURFACE_RETURN(eglSurface, EGL_FALSE);
+    if (eglSurface == EGL_NO_SURFACE) {
+        setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
+    }
 
     egl_surface_t* surface(static_cast<egl_surface_t*>(eglSurface));
     pthread_mutex_lock(&s_bindLock);
@@ -1135,6 +1146,9 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface, EGLint attribu
 {
     VALIDATE_DISPLAY_INIT(dpy, EGL_FALSE);
     VALIDATE_SURFACE_RETURN(eglSurface, EGL_FALSE);
+    if (eglSurface == EGL_NO_SURFACE || !value) {
+        setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
+    }
 
     egl_surface_t* surface( static_cast<egl_surface_t*>(eglSurface) );
     EGLBoolean ret = EGL_TRUE;

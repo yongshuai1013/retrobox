@@ -25,7 +25,7 @@
 
 
 //XXX: fix this macro to get the context from fast tls path
-#define GET_CONTEXT GLEncoder * ctx = getEGLThreadInfo()->hostConn->glEncoder();
+#define GET_CONTEXT GLEncoder * ctx = getEGLThreadInfo()->hostConn ? getEGLThreadInfo()->hostConn->glEncoder() : NULL;
 
 #include "gl_entry.cpp"
 

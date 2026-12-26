@@ -143,7 +143,27 @@ class GuestRunner(
             // 注意：linux-user 的 QEMU 不吃 -smp（實測 "unknown option 'smp'"，
             // 那是 softmmu 選項）。客體的多執行緒本來就由 TCG 各自的主機執行緒
             // 平行執行；QEMU 模式的速度上限就是翻譯本身，要更快用原生模式。
-            ProcessBuilder(engine.path, "-L", guestTree.path, "-0", "/init", File(guestTree, "init").path)
+            // TWRP 直 exec /sbin/recovery（AE 形狀）：經 ramdisk /init 拉
+            // recovery service 時，TWRP 每約 5.3 秒 abort 被 init 重拉、
+            // 死在 Loading resources 第一幀前，32bpp/twres/fstab 全齊仍
+            // 同形。AE 證明不需 ueventd/adbd/logd/property_service 也能
+            // 出第一幀。閘門：有 twres（TWRP）且 sbin/recovery 存在才
+            // 直 exec；原廠 recovery（需 ANDROID_SOCKET_recovery/BCB）
+            // 與缺件時退回 /init。extraEnv GUEST_RECOVERY_INIT=1 可強制
+            // /init 做 A/B（GUEST_ 前綴被引擎剔除、不漏給客體）。
+            // 不做「快速退出自動退回」：會吞掉 exit code 與死因。
+            val twrpBin = if (config.recoveryMode &&
+                    config.extraEnv["GUEST_RECOVERY_INIT"] != "1" &&
+                    File(guestTree, "twres").exists())
+                Recovery.resolveGuest(guestTree, "sbin/recovery", sys)
+                    .takeIf { it.isFile }
+            else null
+            if (twrpBin != null) {
+                ProcessBuilder(engine.path, "-L", guestTree.path,
+                    "-0", "/sbin/recovery", twrpBin.path)
+            } else {
+                ProcessBuilder(engine.path, "-L", guestTree.path, "-0", "/init", File(guestTree, "init").path)
+            }
         }
         pb.directory(guestTree)
         pb.redirectErrorStream(true)
@@ -339,6 +359,19 @@ class GuestRunner(
             env["GUEST_ZYGISK"] = "1"
         }
         env.putAll(profile.engineEnv)
+        if (config.recoveryMode) {
+            // 直 exec /sbin/recovery 時沒有 init 段 export 這些；
+            // LD_LIBRARY_PATH 是 /sbin 私有庫的找法（AE 形狀）。
+            // 不給 ANDROID_SOCKET_*/ANDROID_PROPERTY_WORKSPACE：
+            // 沒有對應 fd，給了是假成功。
+            env["PATH"] = "/sbin:/system/bin"
+            env["LD_LIBRARY_PATH"] =
+                if (info.is64Bit) ".:/sbin:/system/lib64:/system/lib"
+                else ".:/sbin:/system/lib"
+            env["EXTERNAL_STORAGE"] = "/sdcard"
+            env["TMPDIR"] = "/tmp"
+            env["HOME"] = "/"
+        }
         env.putAll(config.extraEnv)
         // fb 格式必須與畫面端（GuestView）與 fb0 檔案大小（prepareRuntime）
         // 三邊一致：recovery 的 TWRP/minui 只在 32bpp 活（AE 形狀），系統路
@@ -538,6 +571,37 @@ class GuestRunner(
                     "/recovery emmc /dev/block/by-name/recovery flags=display=\"Recovery\";backup=1\n"
                 )
             }
+            // 直 exec 時沒有 init 種節點：補 null/zero/full/random/
+            // urandom（bionic arc4random 要 urandom）、kmsg 連回
+            // GUEST_KMSG（fwinit append 判定要目標等於該路徑）、
+            // fd/stdin/out/err 連結、tmp/sideload/mnt/pts 目錄。
+            // dev 每場重建，不怕陳舊。tty0 繼續不種（見上）。
+            for (node in listOf("null", "zero", "full", "random", "urandom")) {
+                val link = File(dev, node)
+                if (!link.exists() && !sys.isSymlink(link)) {
+                    runCatching { sys.symlink("/dev/$node", link) }
+                }
+            }
+            val kmsgLink = File(dev, "kmsg")
+            if (!kmsgLink.exists() && !sys.isSymlink(kmsgLink)) {
+                runCatching { sys.symlink(File(paths.run, "kmsg.log").path, kmsgLink) }
+            }
+            for ((name, target) in listOf(
+                "fd" to "/proc/self/fd",
+                "stdin" to "fd/0", "stdout" to "fd/1", "stderr" to "fd/2",
+            )) {
+                val link = File(dev, name)
+                if (!link.exists() && !sys.isSymlink(link)) {
+                    runCatching { sys.symlink(target, link) }
+                }
+            }
+            File(dev, "pts").mkdirs()
+            for (d in listOf("tmp", "sideload", "mnt")) File(tree, d).mkdirs()
+            // 舊 recovery.log 不冒充本場（AE 同形）。
+            runCatching {
+                RandomAccessFile(File(tree, "tmp/recovery.log"), "rw")
+                    .use { it.setLength(0) }
+            }
             seedTwresResources(tree)
         }
         paths.flip.writeBytes(ByteArray(16))
@@ -687,7 +751,9 @@ class GuestRunner(
             val g = renderer
             if (g != null && !alive(g)) result = StopReason.CRASHED to "GPU 渲染器結束（${g.exitValue()}），可到設定關閉 GPU 加速"
             else if (b != null && !alive(b)) result = StopReason.CRASHED to "binderd 結束（${b.exitValue()}）"
-            else if (p != null && !alive(p)) result = StopReason.CRASHED to "init 結束（${p.exitValue()}）"
+            else if (p != null && !alive(p)) result = StopReason.CRASHED to
+                (if (config.recoveryMode) "recovery 結束（${p.exitValue()}）"
+                 else "init 結束（${p.exitValue()}）")
             else if (reboot.length() > 0) result = parseReboot(reboot.readText())
             runCatching { screenPower?.poll() }
             if (++ticks % 50 == 0) trimLogs()
