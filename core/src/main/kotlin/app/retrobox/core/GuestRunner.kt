@@ -364,6 +364,28 @@ class GuestRunner(
             sys.symlink("../../../tree/dev/graphics/fb0", fb)
             // 掛載點先備好空目錄；映射回客體樹是段 1。
             for (d in listOf("system", "data", "cache", "sdcard", "external_sd")) File(tree, d).mkdirs()
+            // ro.hardware=retrobox 使 init import init.recovery.retrobox.rc、
+            // 讀 fstab.retrobox，TWRP 的 set_permissive 服務跑 /sbin/permissive.sh；
+            // 原廠 ramdisk 沒有這批，缺件時 TWRP 起來約 0.3 秒就 abort 重拉。
+            // 種齊（已存在不覆蓋）：空 rc、最小 fstab、no-op permissive.sh，
+            // 連帶 logd/ldconfig/mksh/vold_decrypt 的 import 缺件一併補空檔。
+            for (rc in listOf("init.recovery.retrobox.rc", "init.recovery.logd.rc",
+                    "init.recovery.ldconfig.rc", "init.recovery.mksh.rc",
+                    "init.recovery.vold_decrypt.rc")) {
+                val f = File(tree, rc)
+                if (!f.exists()) f.writeText("# seeded by RetroBox: ro.hardware=retrobox\n")
+            }
+            val fstab = File(tree, "fstab.retrobox")
+            if (!fstab.exists()) fstab.writeText(
+                "/dev/block/by-name/system /system ext4 ro wait\n" +
+                "/dev/block/by-name/userdata /data ext4 nosuid,nodev,noatime wait,check\n" +
+                "/dev/block/by-name/cache /cache ext4 nosuid,nodev,noatime wait,check\n")
+            val sbin = File(tree, "sbin").apply { mkdirs() }
+            val permissive = File(sbin, "permissive.sh")
+            if (!permissive.exists()) {
+                permissive.writeText("#!/sbin/sh\nexit 0\n")
+                permissive.setExecutable(true, false)
+            }
         }
         paths.flip.writeBytes(ByteArray(16))
         paths.owners.createNewFile()
