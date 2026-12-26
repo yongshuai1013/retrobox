@@ -7,6 +7,9 @@ class GuestPaths(val root: File) {
     /** 客體根目錄（qemu -L）。 */
     val tree = File(root, "tree")
 
+    /** recovery ramdisk 解出的樹（恢復模式的客體根目錄，qemu -L）。 */
+    val recovery = File(root, "recovery")
+
     /** 每次開機重建的執行期檔案（socket、紀錄）。 */
     val run = File(root, "run")
 

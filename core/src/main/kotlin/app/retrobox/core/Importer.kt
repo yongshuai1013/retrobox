@@ -25,6 +25,7 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             val vendorRaw = File(tmp, "vendor.raw")
             var boot: ByteArray? = null
             var ramdisk: ByteArray? = null
+            var recovery: ByteArray? = null
             var gotVendor = false
             var gotSystem = false
             progress(Stage.UNPACK, 0)
@@ -32,6 +33,9 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
                 when (name.substringAfterLast('/').lowercase()) {
                     "boot.img" -> boot = readBounded(data, 64 shl 20)
                     "ramdisk.img" -> ramdisk = readBounded(data, 64 shl 20)
+                    // 恢復模式用：原廠 factory 包的 image zip 裡有 recovery.img，
+                    // 保留下來解到獨立的 recovery 樹（SDK 映像多半沒有）。
+                    "recovery.img" -> recovery = readBounded(data, 64 shl 20)
                     "system.img" -> {
                         var last = 0L
                         SparseImage.writeRaw(data, raw) {
@@ -92,6 +96,15 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
 
             if (paths.tree.exists()) sys.deleteTree(paths.tree)
             if (!tree.renameTo(paths.tree)) throw IOException("無法啟用新系統")
+            // recovery 跟著韌體走：新韌體有就換上，沒有就清掉舊的，
+            // 免得拿上一套的 recovery 開這一套（arm64 客體還能用內建 TWRP）。
+            val recoveryImage = recovery
+            if (recoveryImage != null) {
+                runCatching { Recovery.install(paths, sys, recoveryImage) }
+                    .onFailure { if (paths.recovery.exists()) sys.deleteTree(paths.recovery) }
+            } else if (paths.recovery.exists()) {
+                sys.deleteTree(paths.recovery)
+            }
             val keptKernel = File(tmp, "kernel")
             if (keptKernel.isFile) keptKernel.copyTo(paths.kernel, overwrite = true) else paths.kernel.delete()
             paths.owners.delete()

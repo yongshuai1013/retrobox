@@ -11,6 +11,7 @@ import app.retrobox.core.GpuConfig
 import app.retrobox.core.GuestPaths
 import app.retrobox.core.GuestProcesses
 import app.retrobox.core.GuestRunner
+import app.retrobox.core.Recovery
 import app.retrobox.core.RunConfig
 import app.retrobox.core.StopReason
 import java.io.File
@@ -45,6 +46,11 @@ class Guest internal constructor(private val app: Context, val id: String) {
     private var link: HostLink? = null
     private val lock = Any()
     private var rebootTimes = ArrayList<Long>()
+
+    /** 這一輪是不是恢復模式開機（reboot 分流要用）。 */
+    @Volatile
+    var recoveryMode = false
+        private set
     private val main = Handler(Looper.getMainLooper())
 
     val info: FirmwareInfo? get() = FirmwareInfo.load(paths.info)
@@ -71,20 +77,30 @@ class Guest internal constructor(private val app: Context, val id: String) {
         runner?.sendInput(data)
     }
 
-    fun start() {
+    fun start(recovery: Boolean = false) {
         synchronized(lock) {
             if (state != State.STOPPED) return
             state = State.STARTING
             lastMessage = null
             rebootTimes = ArrayList()
+            recoveryMode = recovery
         }
         Guests.notifyListeners()
-        thread(name = "guest-start-$id") { boot() }
+        thread(name = "guest-start-$id") { boot(recovery) }
     }
 
-    private fun boot() {
+    private fun boot(recovery: Boolean = false) {
         try {
             val info = info ?: throw IllegalStateException(app.getString(R.string.no_firmware))
+            if (recovery) {
+                // 匯入保留的 recovery 優先；沒有時 arm64 用內建 TWRP（angler）。
+                val bundled = if (info.is64Bit) {
+                    runCatching {
+                        app.assets.open("recovery/twrp-angler.img").use { it.readBytes() }
+                    }.getOrNull()
+                } else null
+                Recovery.ensure(paths, AndroidSys, bundled)
+            }
             val lib = File(app.applicationInfo.nativeLibraryDir)
             val locale = if (Build.VERSION.SDK_INT >= 24) app.resources.configuration.locales.get(0)
             else Locale.getDefault()
@@ -108,6 +124,7 @@ class Guest internal constructor(private val app: Context, val id: String) {
                 gpu = gpu,
                 nativeRunner = File(lib, "librbself.so").takeIf { it.isFile },
                 nativeMode = info.nativeMode && Build.SUPPORTED_64_BIT_ABIS.contains("arm64-v8a"),
+                recoveryMode = recovery,
             )
             val r = GuestRunner(AndroidSys, paths, config, info)
             synchronized(lock) {
@@ -152,21 +169,24 @@ class Guest internal constructor(private val app: Context, val id: String) {
     private fun onStopped(r: GuestRunner, reason: StopReason, detail: String) {
         if (reason == StopReason.REQUESTED) return
         synchronized(lock) { if (runner !== r) return }
-        if (reason == StopReason.GUEST_REBOOT) {
+        if (reason == StopReason.GUEST_REBOOT && detail != "bootloader") {
             val now = SystemClock.elapsedRealtime()
             val again = synchronized(lock) {
                 rebootTimes.removeAll { now - it > 5 * 60_000 }
                 rebootTimes.add(now)
                 // 客體在短時間內一直要求重開（多半是系統服務反覆崩潰）就停手。
-                rebootTimes.size <= 3 && detail != "recovery" && detail != "bootloader"
+                rebootTimes.size <= 3
             }
             if (again) {
+                // reboot("recovery") 進恢復模式；恢復模式裡 reboot() 回系統。
+                val nextRecovery = detail == "recovery"
                 synchronized(lock) {
                     runner = null
                     state = State.STARTING
+                    recoveryMode = nextRecovery
                 }
                 Guests.notifyListeners()
-                boot()
+                boot(nextRecovery)
                 return
             }
         }

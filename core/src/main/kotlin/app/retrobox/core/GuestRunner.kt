@@ -33,6 +33,8 @@ data class RunConfig(
     val nativeRunner: File? = null,
     /** 原生模式（arm64 客體在 arm64 主機直接執行，不經 QEMU）。實驗功能。 */
     val nativeMode: Boolean = false,
+    /** 恢復模式：換 recovery 樹拉它的 /init，一律走 QEMU（原生路缺假 fb）。 */
+    val recoveryMode: Boolean = false,
 )
 
 enum class StopReason { REQUESTED, GUEST_POWER_OFF, GUEST_REBOOT, CRASHED }
@@ -56,6 +58,9 @@ class GuestRunner(
     private var renderer: Process? = null
 
     /** 這個版本的啟動設定；版本相關的行為都由它決定。 */
+    /** 這一輪開機的客體根目錄：一般模式是 tree，恢復模式是 recovery 樹。 */
+    private val guestTree: File get() = if (config.recoveryMode) paths.recovery else paths.tree
+
     private val profile = info.profile
         ?: throw IOException("不支援 Android ${info.release}（API ${info.sdk}）：沒有對應的啟動設定")
 
@@ -92,7 +97,7 @@ class GuestRunner(
         // 螢幕等待節點：只有需要具名管道的版本才建（見 BootProfile.screenWait）。
         val cmd = mutableListOf(config.binderd.path)
         if (info.is64Bit) cmd += "--binder64" // 交易資料裡的 flat_binder_object 是 64 位元佈局
-        if (profile.screenWait) {
+        if (profile.screenWait && !config.recoveryMode) {
             cmd += listOf(
                 "--fifo", File(paths.tree, ScreenPower.SLEEP).path,
                 "--fifo", File(paths.tree, ScreenPower.WAKE).path,
@@ -111,12 +116,14 @@ class GuestRunner(
             waited += 50
         }
 
-        if (profile.screenWait) screen = ScreenPower(paths.tree).also { it.open() }
-        startGpu()
-        Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)
-        startRadio()
+        if (profile.screenWait && !config.recoveryMode) screen = ScreenPower(paths.tree).also { it.open() }
+        if (!config.recoveryMode) {
+            startGpu()
+            Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)
+            startRadio()
+        }
 
-        val pb: ProcessBuilder = if (config.nativeMode) {
+        val pb: ProcessBuilder = if (config.nativeMode && !config.recoveryMode) {
             if (!info.is64Bit) throw IOException("原生模式目前只支援 arm64 客體（Android 8.0+）")
             val runner = config.nativeRunner?.takeIf { it.isFile }
                 ?: throw IOException("原生模式：APK 裡沒有 librbself.so（先建置 native/runner/build.sh），或到客體設定關閉原生模式")
@@ -131,9 +138,9 @@ class GuestRunner(
             // 注意：linux-user 的 QEMU 不吃 -smp（實測 "unknown option 'smp'"，
             // 那是 softmmu 選項）。客體的多執行緒本來就由 TCG 各自的主機執行緒
             // 平行執行；QEMU 模式的速度上限就是翻譯本身，要更快用原生模式。
-            ProcessBuilder(engine.path, "-L", paths.tree.path, "-0", "/init", File(paths.tree, "init").path)
+            ProcessBuilder(engine.path, "-L", guestTree.path, "-0", "/init", File(guestTree, "init").path)
         }
-        pb.directory(paths.tree)
+        pb.directory(guestTree)
         pb.redirectErrorStream(true)
         pb.environment().clear()
         pb.environment().putAll(environment())
@@ -309,6 +316,9 @@ class GuestRunner(
             env["GUEST_PROP_LOG"] = File(r, "prop.log").path
             env["GUEST_KILL_LOG"] = File(r, "kill.log").path
         }
+        if (config.recoveryMode) {
+            env["GUEST_CMDLINE"] = env["GUEST_CMDLINE"] + " androidboot.mode=recovery"
+        }
         if (gpuName != null) {
             // qemu.gles=1 → ro.kernel.qemu.gles：4.x 據此改用 GPU 並開啟硬體加速介面。
             env["GUEST_CMDLINE"] = env["GUEST_CMDLINE"] + " qemu.gles=1"
@@ -333,23 +343,36 @@ class GuestRunner(
         paths.creds.mkdirs()
         paths.sdcard.mkdirs()
         File(paths.run, "tmp").mkdirs()
-        val dev = File(paths.tree, "dev")
+        val tree = guestTree
+        val dev = File(tree, "dev")
         if (dev.exists()) sys.deleteTree(dev)
         for (d in listOf("graphics", "input", "log")) File(dev, d).mkdirs()
         for (f in listOf("main", "events", "radio", "system")) File(dev, "log/$f").createNewFile()
         File(dev, "input/event0").createNewFile()
         File(dev, "rb").mkdirs()
         File(dev, "socket").mkdirs()
-        File(paths.tree, "proc").mkdirs()
-        File(paths.tree, "proc/modules").writeText("")
+        File(tree, "proc").mkdirs()
+        File(tree, "proc/modules").writeText("")
         File(paths.run, "netgate").writeText("0")
         RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(info.width * info.height * 4L) }
+        if (config.recoveryMode) {
+            // 畫面端固定對映 tree 的 fb0；recovery 樹的 fb0 連過去同一份，
+            // TWRP 的 minui 畫進來、宿主畫面讀同一份。
+            File(paths.tree, "dev/graphics").mkdirs()
+            val fb = File(dev, "graphics/fb0")
+            if (fb.exists() || sys.isSymlink(fb)) sys.deleteTree(fb)
+            sys.symlink("../../../tree/dev/graphics/fb0", fb)
+            // 掛載點先備好空目錄；映射回客體樹是段 1。
+            for (d in listOf("system", "data", "cache", "sdcard", "external_sd")) File(tree, d).mkdirs()
+        }
         paths.flip.writeBytes(ByteArray(16))
         paths.owners.createNewFile()
 
-        Tweaks.apply(paths.tree, sys, info, profile)
-        Tweaks.writeSysNodes(paths.tree, config.cpus)
-        writeDefaultProps()
+        if (!config.recoveryMode) {
+            Tweaks.apply(paths.tree, sys, info, profile)
+            Tweaks.writeSysNodes(paths.tree, config.cpus)
+            writeDefaultProps()
+        }
     }
 
     /** 依韌體 ABI 選引擎：64 位元客體用 libqemu64.so，其餘用 libqemu.so。 */
