@@ -15,7 +15,7 @@
 #ifndef GUEST_INPUT_H
 #define GUEST_INPUT_H
 
-int guest_input_try_open(const char *path, int *fd);
+int guest_input_try_open(int dirfd, const char *path, int *fd);
 int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret);
 void guest_input_close(int fd);
 

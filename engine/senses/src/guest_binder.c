@@ -2948,7 +2948,7 @@ static int binder_mmap(int fd, size_t len, abi_ulong *out) {
 // /dev/binder, обрабатывается здесь; остальное qemu делает как обычно.
 
 /* Открытие: 1 — это наш путь, в *fd лежит результат. */
-int guest_binder_try_open(const char *path, int flags, int *fd)
+int guest_binder_try_open(int dirfd, const char *path, int flags, int *fd)
 {
     /*
      * RetroBox TWRP: open 入誌必須在所有裝置攔截之前。舊呼叫點在
@@ -2969,7 +2969,11 @@ int guest_binder_try_open(const char *path, int flags, int *fd)
     }
     // Поддельный сенсорный экран (см. guest_input.c). Все наши устройства
     // перехватываются одной точкой: в syscall.c про них знает только эта.
-    if (guest_input_try_open(path, fd)) {
+    // RetroBox TWRP: dirfd 一併傳下去——minuitwrp ev_init 是
+    // openat(dirfd(opendir("/dev/input")), "event0") 相對名開檔，
+    // 只認絕對路徑的攔截會漏掉，落到種子空檔、EVIOCGNAME 失敗
+    // （recovery.log "Unable to query event object."、觸控全死）。
+    if (guest_input_try_open(dirfd, path, fd)) {
         return 1;
     }
     // Будильники гостя: /dev/alarm на таймерах хозяина (см. guest_alarm.c, Р-120).

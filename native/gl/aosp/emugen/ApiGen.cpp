@@ -671,8 +671,17 @@ int ApiGen::genEncoderImpl(const std::string &filename)
                     e->name().c_str());
             fprintf(fp, "\t return NULL;\n");
         } else if (e->retval().type()->name() != "void") {
-            fprintf(fp, "\n\t%s retval;\n", e->retval().type()->name().c_str());
-            fprintf(fp, "\tstream->readback(&retval, %u);\n",(uint) e->retval().type()->bytes());
+            // Zero-init and keep zero on readback failure: a dead
+            // connection (host dropped us) must not return
+            // uninitialized stack as e.g. a glGetError code -- that
+            // presented as the same pointer-like "GL error" on
+            // every call.  The stream logs the failure once.
+            fprintf(fp, "\n\t%s retval = (%s)0;\n",
+                    e->retval().type()->name().c_str(),
+                    e->retval().type()->name().c_str());
+            fprintf(fp, "\tif (!stream->readback(&retval, %u)) retval = (%s)0;\n",
+                    (uint) e->retval().type()->bytes(),
+                    e->retval().type()->name().c_str());
             fprintf(fp, "\treturn retval;\n");
         }
         fprintf(fp, "}\n\n");

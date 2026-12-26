@@ -184,8 +184,26 @@ GLenum GL2Encoder::s_glGetError(void * self)
         return err;
     }
 
-    return ctx->m_glGetError_enc(self);
-
+    GLenum hostErr = ctx->m_glGetError_enc(self);
+    // Sentinel: a value outside the GL error set means the
+    // readback stream is desynced or the connection is dead, not
+    // a real GL error.  Log capped, with pid, so the next run
+    // distinguishes the two instead of flooding logcat.
+    switch (hostErr) {
+    case GL_NO_ERROR: case GL_INVALID_ENUM: case GL_INVALID_VALUE:
+    case GL_INVALID_OPERATION: case GL_OUT_OF_MEMORY:
+    case GL_INVALID_FRAMEBUFFER_OPERATION:
+        break;
+    default: {
+        static volatile int s_badErrLog = 0;
+        if (__sync_fetch_and_add(&s_badErrLog, 1) < 16)
+            ALOGE("rbgl glGetError implausible 0x%x pid=%d "
+                  "(readback desync or dead connection)",
+                  hostErr, (int)getpid());
+        break;
+    }
+    }
+    return hostErr;
 }
 
 void GL2Encoder::s_glFlush(void *self)

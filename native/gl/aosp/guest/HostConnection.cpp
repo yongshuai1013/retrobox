@@ -18,6 +18,7 @@
 #include "QemuPipeStream.h"
 #include "ThreadInfo.h"
 #include <cutils/log.h>
+#include <unistd.h>
 #include "GLEncoder.h"
 #include "GL2Encoder.h"
 
@@ -30,7 +31,8 @@ HostConnection::HostConnection() :
     m_stream(NULL),
     m_glEnc(NULL),
     m_gl2Enc(NULL),
-    m_rcEnc(NULL)
+    m_rcEnc(NULL),
+    m_pid(getpid())
 {
 }
 
@@ -51,6 +53,28 @@ HostConnection *HostConnection::get()
     EGLThreadInfo *tinfo = getEGLThreadInfo();
     if (!tinfo) {
         return NULL;
+    }
+
+    if (tinfo->hostConn && tinfo->hostConn->m_pid != getpid()) {
+        // Inherited across fork (zygote preloads EGL/GL, then forks
+        // system_server/SystemUI/apps): the socket, the stream
+        // buffer with its unflushed packets, and the encoders are
+        // copies of the parent's.  Sharing the fd interleaves two
+        // processes' packets on one connection and lets either read
+        // the other's query responses -- the stream desyncs, the
+        // host eventually sees an undecodable packet (opcode=0
+        // size=0) and drops the connection, and every later query
+        // on it returns garbage.  Drop the inherited connection
+        // without flushing (the parent flushes its own copy;
+        // closing our fd only drops the child's reference) and
+        // reconnect as this process.  The inherited current
+        // context belongs to the parent, so forget it too.
+        ALOGE("rbgl HostConnection inherited across fork "
+              "(pid %d -> %d), reconnecting",
+              (int)tinfo->hostConn->m_pid, (int)getpid());
+        delete tinfo->hostConn;
+        tinfo->hostConn = NULL;
+        tinfo->currentContext = NULL;
     }
 
     if (tinfo->hostConn == NULL) {

@@ -102,6 +102,17 @@ int QemuPipeStream::commitBuffer(size_t size)
     return writeFully(m_buf, size);
 }
 
+// A dead connection otherwise fails silently on every packet and
+// query; log the first failure per process so the log shows where
+// the stream died instead of only downstream garbage readbacks.
+static void rbglStreamDeadOnce(const char *what)
+{
+    static volatile int s_logged = 0;
+    if (__sync_fetch_and_add(&s_logged, 1) == 0)
+        ERR("QemuPipeStream: %s (pid %d), connection dead\n",
+            what, (int)getpid());
+}
+
 int QemuPipeStream::writeFully(const void *buf, size_t len)
 {
     //DBG(">> QemuPipeStream::writeFully %d\n", len);
@@ -117,7 +128,7 @@ int QemuPipeStream::writeFully(const void *buf, size_t len)
             continue;
         }
         if (stat == 0) { /* EOF */
-            ERR("QemuPipeStream::writeFully failed: premature EOF\n");
+            rbglStreamDeadOnce("writeFully premature EOF");
             retval = -1;
             break;
         }
@@ -125,7 +136,7 @@ int QemuPipeStream::writeFully(const void *buf, size_t len)
             continue;
         }
         retval =  stat;
-        ERR("QemuPipeStream::writeFully failed: %s\n", strerror(errno));
+        rbglStreamDeadOnce("writeFully failed");
         break;
     }
     //DBG("<< QemuPipeStream::writeFully %d\n", len );
@@ -155,7 +166,10 @@ const unsigned char *QemuPipeStream::readFully(void *buf, size_t len)
     while (res > 0) {
         ssize_t stat = ::read(m_sock, (char *)(buf) + len - res, res);
         if (stat == 0) {
-            // client shutdown;
+            // Host closed the connection (e.g. it dropped us after
+            // an undecodable packet).  Every later readback fails
+            // the same way; say so once.
+            rbglStreamDeadOnce("readFully EOF from host");
             return NULL;
         } else if (stat < 0) {
             if (errno == EINTR) {

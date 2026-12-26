@@ -3877,13 +3877,22 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_munmap: {
         /* Build 24/25 guest jemalloc logged "Error in munmap():
          * Success" x4 while the trap record showed munmap -> 0.
-         * Through a bionic syscall stub those two cannot describe
-         * the same call: raw 0 returns 0, raw in [-4095,-1] sets
-         * errno and returns -1, and errno 0 with a nonzero return
-         * means the stub saw a value outside both ranges (or the
-         * failing calls are not the trapped ones).  Static reading
-         * of the writeback (r[0] = res, pc += 4, sigreturn) shows
-         * no corruption, so this is a bisect, not a verdict:
+         * jemalloc (old, chunk_mmap.c pages_unmap) prints that
+         * only when munmap() == -1, and "Success" is errno 0, so
+         * the stub returned -1 with errno 0.  Root cause found
+         * statically (see the writeback site below): the generic
+         * writeback did pc += 4, but for SECCOMP_RET_TRAP the
+         * kernel already presents uc pc as though the syscall
+         * happened -- pointing at the instruction after the svc,
+         * i.e. the bionic stub's cmn x0, #4096.  The extra +4
+         * skipped the cmn, so cneg/b.hi ran on the caller's stale
+         * NZCV: at this call site hi (C=1, Z=0) held, cneg turned
+         * res 0 into 0, and __set_errno_internal(0) returned -1
+         * with errno 0.  Every trapped call was subject to the
+         * same stale-flags roulette (real -errno results could
+         * likewise leak through unconverted when hi was clear).
+         * The dontneed bookkeeping below stays for now; it was
+         * exonerated, not vindicated as a final allocator:
          *
          * - Every munmap is logged with addr/len/raw res/errno
          *   shape/path/pc/lr, success included, so the four
@@ -3925,32 +3934,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * verdict is in, either restore plain munmap or teach
          * the bump allocator a free list of kept ranges.
          *
-         * That outcome is now in: path=arena-anon-dontneed -> 0
-         * and jemalloc still prints "Error in munmap(): Success"
-         * x4, so the host munmap semantics are exonerated and the
-         * suspect is the return-value path between this handler
-         * and the guest wrapper.  Through a bionic aarch64 stub
-         * (mov x8,#215; svc; cmn x0,#4096; cneg/b.hi to
-         * __set_errno_internal) errno 0 with a nonzero return
-         * means x0 after the svc was positive — most simply the
-         * original addr, i.e. the writeback never landed or was
-         * overwritten.  Static reading still shows no overwrite
-         * (r[0] = res, pc += 4, reassert does not touch uc, the
-         * trampoline epilogue writes only below the sigframe),
-         * so add the discriminant instead of guessing: log
-         * x0_before here, the instruction words around pc (is
-         * this really the bionic stub, or an inlined/other
-         * wrapper whose post-svc check differs?), and r[0]/pc
-         * pre/post writeback and final at done: below.  Reading
-         * the verdict: final r0=0 with stub-shaped insns and
-         * jemalloc still erroring exonerates the handler
-         * writeback — what remains is sigreturn restoring a
-         * stale x0, the failing munmap being a different,
-         * untrapped call, or the errno/strerror print path;
-         * final r0 != 0 localises the overwrite inside the
-         * handler by which of pre/post/final first differs;
-         * non-stub insns kill the wrapper assumption.  Remove
-         * these lines with the rest of the bisect. */
+         * Verification for the pc fix, kept one more build:
+         * the writeback lines below should now show
+         * insn[pc-4]=d4000001 (svc) and insn[pc]=b140041f
+         * (cmn x0, #4096) -- proving pc already sat past the
+         * svc -- with entry NZCV hi=1 at this call site, final
+         * r0=0, and no jemalloc error after it.  Remove these
+         * lines with the rest of the bisect once that is in. */
         uintptr_t addr = (uintptr_t)r[0];
         size_t len = (size_t)r[1];
         const char *path;
@@ -4011,10 +4001,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 }
             }
             rb_log("munmap writeback: x0_before=%lx res=%ld pc=%lx "
-                   "lr=%lx uc=%p peeked=%ld "
+                   "lr=%lx uc=%p peeked=%ld nzcv=%lx hi=%d "
                    "insn[pc-4..pc+12]=%08x %08x %08x %08x %08x",
                    (unsigned long)r[0], res, (unsigned long)pc,
                    (unsigned long)r[30], (void *)uc, peeked,
+                   (unsigned long)((uc->uc_mcontext.pstate >> 28) & 0xf),
+                   (int)(((uc->uc_mcontext.pstate >> 29) & 1) &&
+                         !((uc->uc_mcontext.pstate >> 30) & 1)),
                    insn[0], insn[1], insn[2], insn[3], insn[4]);
         }
         break;
@@ -4076,7 +4069,19 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                (unsigned long)uc->uc_mcontext.pc);
 #endif
     r[0] = res;
-    uc->uc_mcontext.pc += 4;   /* skip the svc instruction */
+    /* Do NOT advance pc.  For SECCOMP_RET_TRAP the kernel presents
+     * uc_mcontext.pc as though the syscall happened: it points at
+     * the instruction after the svc (si_call_addr is the svc
+     * itself), which in a bionic stub is cmn x0, #4096.  The old
+     * pc += 4 skipped that cmn, so the stub's cneg/b.hi consumed
+     * the caller's stale NZCV from the sigframe pstate: hi set
+     * turned a successful res into __set_errno_internal(-res)
+     * returning -1 (munmap res 0 -> -1, errno 0, jemalloc's
+     * "Error in munmap(): Success" x4), hi clear leaked raw
+     * -errno to callers expecting -1 + errno.  res here is
+     * already in kernel shape (value or -errno); letting the
+     * stub's own cmn run converts it exactly once.  The execve
+     * goto-done paths rewrite pc outright and are unaffected. */
 #ifdef __NR_munmap
     if (nr == __NR_munmap)
         rb_log("munmap writeback: post r0=%lx pc=%lx",

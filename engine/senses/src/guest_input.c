@@ -212,11 +212,72 @@ static int in_single(void)
  * (закрытие гостевого описателя ЛЮБЫМ путём, не только close) и что за приветствие он
  * шлёт стенду сразу после подключения.
  */
-int guest_input_try_open(const char *path, int *fd)
+/*
+ * RetroBox TWRP: 相對名開檔的 dirfd 是不是客體的 /dev/input。
+ *
+ * Android EventHub 用絕對路徑 /dev/input/event0 開裝置，舊攔截只認
+ * 這一種；TWRP minuitwrp 的 ev_init 卻是 opendir("/dev/input") 後
+ * openat(dirfd(dir), de->d_name, O_RDONLY)，傳進攔截點的 fname 只剩
+ * 裸名 "event0"。攔截漏掉就落到 GuestRunner 種的空普通檔，vk_init
+ * 第一槍 ioctl(EVIOCGNAME) 在普通檔上失敗，recovery.log 印
+ * "Unable to query event object."，那支 fd 之後 poll 的是空檔、
+ * 永遠沒有事件——畫面全對、觸控全死（2026-12-27 diag：
+ * twrp-open.log 只有 open event0 (relative)、零行 input ioctl）。
+ *
+ * 裸名不能無條件認：客體任何目錄下都可能有叫 event0 的真檔。
+ * dirfd 是宿主 fd（qemu linux-user 客體/宿主 fd 同號），readlink
+ * /proc/self/fd/<dirfd> 拿到宿主目錄，尾巴是 /dev/input 才算
+ * （recovery 樹 .../recovery/dev/input、系統樹 .../tree/dev/input
+ * 都合）。AT_FDCWD 時看 cwd，同判準。
+ */
+#ifndef AT_FDCWD
+#define AT_FDCWD -100
+#endif
+static int in_dir_is_dev_input(int dirfd)
 {
-    if (!path || strcmp(path, "/dev/input/event0") != 0) {
+    char linkpath[64];
+    char target[4096];
+    ssize_t n;
+
+    if (dirfd == AT_FDCWD) {
+        snprintf(linkpath, sizeof linkpath, "/proc/self/cwd");
+    } else if (dirfd >= 0) {
+        snprintf(linkpath, sizeof linkpath, "/proc/self/fd/%d", dirfd);
+    } else {
         return 0;
     }
+    n = readlink(linkpath, target, sizeof target - 1);
+    if (n <= 0) {
+        return 0;
+    }
+    target[n] = '\0';
+    const char *suffix = "/dev/input";
+    size_t tlen = strlen(target);
+    size_t slen = strlen(suffix);
+    return tlen >= slen && strcmp(target + tlen - slen, suffix) == 0;
+}
+
+int guest_input_try_open(int dirfd, const char *path, int *fd)
+{
+    if (!path) {
+        return 0;
+    }
+    const char *rel = path;
+    if (strncmp(rel, "./", 2) == 0) {
+        rel += 2;
+    }
+    if (strcmp(path, "/dev/input/event0") != 0 &&
+        !(strcmp(rel, "event0") == 0 && in_dir_is_dev_input(dirfd))) {
+        if (strcmp(rel, "event0") == 0) {
+            /* 近失入誌：裸名 event0 但 dirfd 不是 /dev/input，
+             * 下一場 diag 直接看得出是沒攔到還是攔錯。 */
+            guest_twrp_log("input open MISS relative event0 dirfd=%d "
+                           "(dirfd not .../dev/input)", dirfd);
+        }
+        return 0;
+    }
+    guest_twrp_log("input open MATCH path=%s dirfd=%d geom=%dx%d",
+                   path, dirfd, IN_W, IN_H);
     in_path_init();
     if (!g_gi_path[0]) {
         /* Приложение путь не задало — устройства нет. Честный отказ лучше
@@ -230,6 +291,7 @@ int guest_input_try_open(const char *path, int *fd)
     if (gi_open(fd) < 0) {
         *fd = -1;
     }
+    guest_twrp_log("input open fd=%d", *fd);
     return 1;
 }
 

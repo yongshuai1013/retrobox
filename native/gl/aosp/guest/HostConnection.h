@@ -16,6 +16,7 @@
 #ifndef __COMMON_HOST_CONNECTION_H
 #define __COMMON_HOST_CONNECTION_H
 
+#include <sys/types.h>
 #include "IOStream.h"
 #include "renderControl_enc.h"
 
@@ -50,6 +51,7 @@ private:
     GLEncoder   *m_glEnc;
     GL2Encoder  *m_gl2Enc;
     renderControl_encoder_context_t *m_rcEnc;
+    pid_t m_pid;  // process that opened m_stream; see get()
 };
 
 #endif

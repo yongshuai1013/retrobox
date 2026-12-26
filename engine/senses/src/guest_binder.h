@@ -20,7 +20,7 @@
 /* ★ Р-130: и ashmem — do_mmap зовёт guest_ashmem_mmap_prep (патч 0097), отдельный include в syscall.c не нужен. */
 #include "guest_ashmem.h"
 
-int guest_binder_try_open(const char *path, int flags, int *fd);
+int guest_binder_try_open(int dirfd, const char *path, int flags, int *fd);
 int guest_binder_owns(int fd);
 int guest_binder_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret);
 int guest_binder_mmap(int fd, abi_ulong len, abi_ulong *addr);

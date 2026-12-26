@@ -1231,6 +1231,7 @@ void serve(int fd) {
     SocketStream stream(fd);
     std::vector<unsigned char> buf(1 << 16);
     size_t used = 0;
+    uint64_t consumed = 0;  // packet bytes decoded on this connection
     bool flags = false;
     for (;;) {
         if (used == buf.size()) {
@@ -1264,11 +1265,24 @@ void serve(int fd) {
             uint32_t opcode, size;
             memcpy(&opcode, buf.data() + pos, 4);
             memcpy(&size, buf.data() + pos + 4, 4);
-            if (size <= used - pos) {
-                logf("pid %d 無法解碼的指令 opcode=%u size=%u，中斷連線", t->pid, opcode, size);
+            // size<8 can never be a packet (header alone is 8) and
+            // size>64MiB exceeds the recv buffer cap below; both
+            // mean the guest stream is desynced (e.g. two processes
+            // sharing one inherited socket), not a packet to wait
+            // for.  Dump the head bytes so the desync shape is
+            // visible instead of only opcode/size.
+            if (size < 8 || size > (64u << 20) || size <= used - pos) {
+                char hex[3 * 16 + 1] = {0};
+                size_t hn = used - pos < 16 ? used - pos : 16;
+                for (size_t i = 0; i < hn; i++)
+                    snprintf(hex + 3 * i, 4, "%02x ", buf[pos + i]);
+                logf("pid %d 無法解碼的指令 opcode=%u size=%u consumed=%llu head=[%s]，中斷連線",
+                     t->pid, opcode, size,
+                     (unsigned long long)consumed, hex);
                 break;
             }
         }
+        consumed += pos;
         // 解碼器直接用指標讀取封包，剩下的部分搬回開頭以維持對齊。
         if (pos) {
             memmove(buf.data(), buf.data() + pos, used - pos);
