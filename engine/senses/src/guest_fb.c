@@ -78,6 +78,7 @@
 #include <linux/fb.h>
 
 #include "guest_fb.h"
+#include "guest_fs.h"
 
 /*
  * ⚠️ Своё определение: в linux/fb.h FBIO_WAITFORVSYNC объявлен через __u32, а
@@ -447,6 +448,19 @@ static void fill_fix(struct target_fb_fix_screeninfo *f)
 
 int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
 {
+    /*
+     * RetroBox TWRP: нормализация ГОСТЕВОГО FBIOGET_FSCREENINFO — ДО
+     * первого switch. Раньше она стояла после него и была мёртвым кодом:
+     * switch сверял запрос с ХОЗЯЙСКИМ номером (размер структуры 80 у
+     * arm64-хозяина), запрос 32-битного гостя несёт размер 68 и не
+     * совпадал никогда — minui получал ENOTTY от обычного файла, а
+     * smem_len/line_length оставались незаполненными. Признаём запрос по
+     * направлению/типу/номеру, размер принимаем любой из двух.
+     */
+    if (((req >> 30) & 3) == 2 && ((req >> 8) & 0xff) == 'F' &&
+        (req & 0xff) == 2) {
+        req = FBIOGET_FSCREENINFO;
+    }
     switch (req) {
     case FBIOGET_VSCREENINFO:
     case FBIOPUT_VSCREENINFO:
@@ -459,23 +473,32 @@ int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
         return 0;                      /* не наш запрос */
     }
     if (!is_fb_fd(fd)) {
+        guest_twrp_log("fb ioctl REJECTED fd=%d req=0x%lx (not fb0)", fd, req);
         return 0;                      /* не наш описатель */
     }
 
     *ret = 0;
-    if (req == RB_FBIOGET_FSCREENINFO_GUEST) {
-        req = FBIOGET_FSCREENINFO;
-    }
     switch (req) {
     case FBIOGET_VSCREENINFO: {
         struct fb_var_screeninfo v;
         fill_var(&v);
+        guest_twrp_log("fb GET_V fd=%d %ux%u virt=%ux%u yoff=%u bpp=%u "
+                       "r=%u/%u g=%u/%u b=%u/%u a=%u/%u mm=%ux%u",
+                       fd, v.xres, v.yres, v.xres_virtual, v.yres_virtual,
+                       v.yoffset, v.bits_per_pixel,
+                       v.red.offset, v.red.length, v.green.offset,
+                       v.green.length, v.blue.offset, v.blue.length,
+                       v.transp.offset, v.transp.length, v.width, v.height);
         memcpy(g2h_untagged(arg), &v, sizeof v);
         return 1;
     }
     case FBIOGET_FSCREENINFO: {
         struct target_fb_fix_screeninfo f;
         fill_fix(&f);
+        guest_twrp_log("fb GET_F fd=%d smem_len=%u line_length=%u "
+                       "ypanstep=%u type=%u visual=%u",
+                       fd, f.smem_len, f.line_length, f.ypanstep,
+                       f.type, f.visual);
         memcpy(g2h_untagged(arg), &f, sizeof f);
         return 1;
     }
@@ -489,6 +512,15 @@ int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
          * ★ Р-144: при двух страницах yoffset просьбы — страница к показу
          * (композитор 1.x листает именно этим вызовом, FB_ACTIVATE_VBL).
          */
+        {
+            struct fb_var_screeninfo want;
+            memcpy(&want, g2h_untagged(arg), sizeof want);
+            guest_twrp_log("fb PUT_V fd=%d want %ux%u virt=%ux%u yoff=%u "
+                           "bpp=%u activate=%u",
+                           fd, want.xres, want.yres, want.xres_virtual,
+                           want.yres_virtual, want.yoffset,
+                           want.bits_per_pixel, want.activate);
+        }
         fb_geom_init();
         if (fb_pages == 2) {
             int page = fb_page_of(arg);
@@ -504,6 +536,8 @@ int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
     case FBIOPAN_DISPLAY:
         /* Одна страница — переключать нечего. ★ Р-144: две — показать yoffset. */
         fb_geom_init();
+        guest_twrp_log("fb PAN fd=%d pages=%d page=%d", fd, fb_pages,
+                       fb_pages == 2 ? fb_page_of(arg) : -1);
         if (fb_pages == 2) {
             int page = fb_page_of(arg);
             if (page < 0) {
@@ -515,12 +549,14 @@ int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
         }
         return 1;
     case GUEST_FBIO_WAITFORVSYNC:
+        guest_twrp_log("fb WAITFORVSYNC fd=%d", fd);
         /*
          * Ждать нечего: настоящей развёртки нет. Возвращаемся сразу — гость
          * сам ограничит частоту, а мы не хотим спать в его потоке.
          */
         return 1;
     case FBIOBLANK:
+        guest_twrp_log("fb BLANK fd=%d arg=%lu", fd, (unsigned long)arg);
         return 1;
     }
     return 0;

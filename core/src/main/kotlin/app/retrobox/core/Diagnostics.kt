@@ -106,6 +106,26 @@ object Diagnostics {
                     .append(describe(File(paths.recovery, "twres/splash.xml"))).append('\n')
                 append("twres/ui.xml: ")
                     .append(describe(File(paths.recovery, "twres/ui.xml"))).append('\n')
+                // 主題縮放判準：xml 宣告的 resolution 對上 fb 720x1280 的
+                // scale、default.prop 的密度（直 exec 沒有 property
+                // service，這份檔案 TWRP 讀不讀得到要跟 twrp-open.log 對）。
+                for (xml in listOf("splash.xml", "ui.xml")) {
+                    val f = File(paths.recovery, "twres/$xml")
+                    val m = if (f.isFile) Regex(
+                        """<resolution\b[^>]*\bwidth\s*=\s*["'](\d+)["'][^>]*\bheight\s*=\s*["'](\d+)["']"""
+                    ).find(runCatching { f.readText() }.getOrNull() ?: "") else null
+                    append("twres/$xml resolution: ")
+                        .append(if (m != null) "${m.groupValues[1]}x${m.groupValues[2]}" else "(none)")
+                        .append('\n')
+                }
+                val defProp = File(paths.recovery, "default.prop")
+                val defLines = if (defProp.isFile)
+                    runCatching { defProp.readLines() }.getOrNull().orEmpty() else emptyList()
+                for (key in listOf("ro.sf.lcd_density", "ro.twrp.boot", "ro.boot.recovery")) {
+                    append("default.prop $key: ")
+                        .append(defLines.lastOrNull { it.startsWith("$key=") } ?: "(absent)")
+                        .append('\n')
+                }
                 for (dir in listOf("twres/fonts", "twres/images", "twres/languages")) {
                     val d = File(paths.recovery, dir)
                     // 絕對連結指去主機路徑時不列主機目錄，只報連結本身。

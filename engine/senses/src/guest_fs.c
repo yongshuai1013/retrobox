@@ -45,6 +45,8 @@
 #include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
+#include <stdarg.h>
+#include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -59,6 +61,91 @@
 #define FS_FREE    262144u      /* 1,0 ГБ */
 #define FS_FILES   65536u
 #define FS_FFREE   60000u
+
+/*
+ * RetroBox TWRP direct-exec диагностика: GUEST_TWRP_LOG задаёт стенд только
+ * в recovery-режиме. Каждая строка — отдельным open/write/close, как журналы
+ * guest_fwinit: процесс гостя может abort() посреди загрузки ресурсов, и
+ * последняя строка обязана уже лежать в файле. Нет переменной — ни одного
+ * лишнего вызова на обычном пути открытия.
+ */
+void guest_twrp_log(const char *fmt, ...)
+{
+    const char *log = getenv("GUEST_TWRP_LOG");
+    char line[1024];
+    struct timespec ts;
+    va_list ap;
+    int n, fd;
+
+    if (!log || !*log) {
+        return;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    n = snprintf(line, sizeof line, "%lld.%03lld pid=%d ",
+                 (long long)ts.tv_sec, (long long)(ts.tv_nsec / 1000000),
+                 (int)getpid());
+    if (n < 0 || n >= (int)sizeof line) {
+        return;
+    }
+    va_start(ap, fmt);
+    n += vsnprintf(line + n, sizeof line - n, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    if (n >= (int)sizeof line - 1) {
+        n = (int)sizeof line - 2;
+    }
+    line[n++] = '\n';
+    fd = open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        (void)!write(fd, line, n);
+        close(fd);
+    }
+}
+
+/* Пути, по которым видно загрузку темы TWRP по одному предмету за раз. */
+static void twrp_log_open(const char *gpath, int flags)
+{
+    static const char *const pre[] = {
+        "/twres/", "/res/", "/sbin/", "/system/lib/", "/system/lib64/",
+        "/vendor/lib/", "/vendor/lib64/", "/dev/graphics/", "/dev/fb0",
+        "/dev/input/", "/dev/__properties__", "/etc/twrp", NULL
+    };
+    char clean[512];
+    const char *host;
+    struct stat st;
+    size_t i;
+    int e = 0;
+
+    if (!gpath || !getenv("GUEST_TWRP_LOG")) {
+        return;
+    }
+    for (i = 0; pre[i]; i++) {
+        if (!strncmp(gpath, pre[i], strlen(pre[i]))) {
+            break;
+        }
+    }
+    if (!pre[i]) {
+        return;
+    }
+    snprintf(clean, sizeof clean, "%s", gpath);
+    for (i = 0; clean[i]; i++) {
+        if ((unsigned char)clean[i] < 0x20 || clean[i] == 0x7f) {
+            clean[i] = '?';
+        }
+    }
+    host = path(gpath);
+    if (!host || stat(host, &st) != 0) {
+        e = errno;
+        guest_twrp_log("open %s flags=0x%x host=%s stat_errno=%d",
+                       clean, flags, host ? host : "(null)", e);
+    } else {
+        guest_twrp_log("open %s flags=0x%x host=%s size=%lld mode=0%o",
+                       clean, flags, host, (long long)st.st_size,
+                       (unsigned)st.st_mode);
+    }
+}
 
 static int ours(const char *p)
 {
@@ -516,6 +603,9 @@ static int fbwait_open(int node, int flags, int *fd)
 int guest_fs_try_open(const char *path, int flags, int *fd)
 {
     size_t n;
+
+    /* RetroBox TWRP: попытка открытия — до настоящего open, см. twrp_log_open. */
+    twrp_log_open(path, flags);
 
     /* Раньше раннего выхода «не /proc»: узлы — в /sys. */
     if (path) {

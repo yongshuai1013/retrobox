@@ -364,10 +364,26 @@ class GuestRunner(
             // LD_LIBRARY_PATH 是 /sbin 私有庫的找法（AE 形狀）。
             // 不給 ANDROID_SOCKET_*/ANDROID_PROPERTY_WORKSPACE：
             // 沒有對應 fd，給了是假成功。
+            // 逐件日誌（引擎 guest_fs/guest_fb/guest_input）：recovery 每場
+            // 都開、不綁 verbose，diag 的 run/* 打包會帶上 twrp-open.log；
+            // 最後一行就是 abort 當下在載的那件字型／PNG／函式庫。
+            env["GUEST_TWRP_LOG"] = File(r, "twrp-open.log").path
             env["PATH"] = "/sbin:/system/bin"
-            env["LD_LIBRARY_PATH"] =
-                if (info.is64Bit) ".:/sbin:/system/lib64:/system/lib"
-                else ".:/sbin:/system/lib"
+            // /system 只在它是 recovery ramdisk 自帶的真目錄時才進
+            // LD_LIBRARY_PATH：prepareRuntime 把空的 recovery/system 連到
+            // 客體樹時，/system/lib64 是客體 Android 的函式庫，TWRP 缺在
+            // /sbin 的 DT_NEEDED（libpng／libfreetype／libz／libc++ 一類）
+            // 會靜默載到客體那份、跟 TWRP 自己的 libc 混在一起——twres
+            // 齊全卻死在 Loading resources 後的字型／PNG 解碼正是這形狀。
+            // "." 也拿掉：cwd 是客體根，相對搜尋路徑只會多一個不可控來源。
+            val sysLib = if (info.is64Bit) "system/lib64" else "system/lib"
+            val ownSystemLibs = !sys.isSymlink(File(guestTree, "system")) &&
+                File(guestTree, sysLib).isDirectory
+            env["LD_LIBRARY_PATH"] = when {
+                ownSystemLibs && info.is64Bit -> "/sbin:/system/lib64:/system/lib"
+                ownSystemLibs -> "/sbin:/system/lib"
+                else -> "/sbin"
+            }
             env["EXTERNAL_STORAGE"] = "/sdcard"
             env["TMPDIR"] = "/tmp"
             env["HOME"] = "/"
@@ -407,6 +423,11 @@ class GuestRunner(
             val fb = File(dev, "graphics/fb0")
             if (fb.exists() || sys.isSymlink(fb)) sys.deleteTree(fb)
             sys.symlink("../../../tree/dev/graphics/fb0", fb)
+            // 部分 minui 先開 /dev/graphics/fb0、失敗再試 /dev/fb0：
+            // 兩名指向同一份，免得第二名落到主機 /dev 或 ENOENT 被判無螢幕。
+            val fbAlt = File(dev, "fb0")
+            if (fbAlt.exists() || sys.isSymlink(fbAlt)) sys.deleteTree(fbAlt)
+            sys.symlink("graphics/fb0", fbAlt)
             // minui 若開得到 /dev/tty0 卻 KDSETMODE 失敗會放棄 graphics；
             // 沒有 tty0 它就跳過這步（AE 對照形狀）。dev 每場重建本來就
             // 沒有，這裡明刪防 ramdisk／fwinit 日後種回來。

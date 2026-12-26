@@ -139,13 +139,19 @@ static int gralloc_alloc(alloc_device_t* dev,
         return -EINVAL;
 
     //
-    // Validate usage: buffer cannot be written both by s/w and h/w access.
+    // Mixed s/w + h/w usage is valid and must not be rejected: a 4.4
+    // window buffer dequeues with producer HW_TEXTURE|HW_RENDER OR'd
+    // with the consumer's HW_COMPOSER|SW_READ_OFTEN|SW_WRITE_OFTEN
+    // (usage 0xb33 at 720x1280). The old goldfish validation returned
+    // -EINVAL for exactly that, so the first dequeue failed, no frame
+    // was ever queued, and WMS never told SurfaceFlinger boot was
+    // finished (service.bootanim.exit stayed 0). Both backing stores
+    // are allocated below -- ashmem for s/w access, a host ColorBuffer
+    // for h/w access -- and gralloc_lock/unlock keep them in sync
+    // (readback on s/w read, upload on s/w write), the same shape
+    // upstream goldfish adopted for screen capture.
     //
     bool sw_write = (0 != (usage & GRALLOC_USAGE_SW_WRITE_MASK));
-    bool hw_write = (usage & GRALLOC_USAGE_HW_RENDER);
-    if (hw_write && sw_write) {
-        return -EINVAL;
-    }
     bool sw_read = (0 != (usage & GRALLOC_USAGE_SW_READ_MASK));
 
     int ashmem_size = 0;
@@ -591,6 +597,22 @@ static int gralloc_lock(gralloc_module_t const* module,
             ALOGE("gralloc_lock cacheFlush failed postCount=%d sw_read=%d\n",
                  postCount, sw_read);
             return -EBUSY;
+        }
+
+        // The host ColorBuffer is authoritative for HW_RENDER buffers;
+        // the ashmem copy is stale until read back. Without this, an
+        // s/w read (screenshot, CPU fallback lock) of a mixed-usage
+        // buffer would see zeroes instead of the GPU frame, and a
+        // following s/w-write unlock would upload that stale copy
+        // over the frame. RGBA/UNSIGNED_BYTE only: that is the one
+        // format glReadPixels guarantees, and its 4bpp matches the
+        // ashmem sizing in gralloc_alloc (RGB565/RGB888 stay as-is).
+        if (sw_read && cpu_addr &&
+                (cb->usage & GRALLOC_USAGE_HW_RENDER) &&
+                cb->glFormat == GL_RGBA && cb->glType == GL_UNSIGNED_BYTE) {
+            rcEnc->rcReadColorBuffer(rcEnc, cb->hostHandle,
+                                     0, 0, cb->width, cb->height,
+                                     GL_RGBA, GL_UNSIGNED_BYTE, cpu_addr);
         }
 
     }

@@ -68,6 +68,7 @@
 
 #include "guest_input.h"
 #include "guest_input_pump.h"
+#include "guest_fs.h"
 
 /*
  * ⚠️ Разбор номера ioctl — свой.
@@ -277,6 +278,10 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
     unsigned nr = _IOC_NR(req);
     size_t sz = _IOC_SIZE(req);
     void *host = arg ? g2h_untagged(arg) : NULL;
+
+    /* RetroBox TWRP: ev_init виден по одному ioctl за раз (GUEST_TWRP_LOG). */
+    guest_twrp_log("input ioctl fd=%d nr=0x%02x sz=%zu geom=%dx%d",
+                   fd, nr, sz, IN_W, IN_H);
 
     *ret = 0;
 

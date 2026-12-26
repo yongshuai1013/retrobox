@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <stdint.h>
 
 // First-frame trace: the 2.3 RS wallpapers (Fall/Galaxy) die with
 // SIGSEGV before/at their first swap and guest debuggerd cannot
@@ -466,6 +467,36 @@ void GL2Encoder::s_glGetVertexAttribPointerv(void *self, GLuint index, GLenum pn
 }
 
 
+// An enabled attrib whose recorded bufferObject is 0 but whose data
+// pointer is a small integer (0, 4, ...) is not a client array: the
+// pointer is a VBO offset.  This happens when glVertexAttribPointer
+// was recorded before the array buffer was bound (or the capture was
+// lost across a context/state switch), while the draw itself has the
+// VBO bound (Galaxy: attribs at offsets 0/4, arrayVbo=1, a 192000-byte
+// BufferData for 12000 points at stride 16).  The old code took the
+// client-array branch and glUtilsPackPointerData memcpy'd from
+// address 0/4 -- a page-aligned SIGSEGV with pc in the encoder.  The
+// previous guard only caught data==NULL, so offset 4 slipped through,
+// and skipping offset 0 left the host attrib enabled with a stale
+// pointer.  Resolve the effective buffer instead: a small-integer
+// pointer with an array buffer bound at draw time is an offset into
+// that buffer; with nothing bound it is invalid and the attrib is
+// disabled on the host rather than dereferenced.
+static bool rbglIsOffsetPointer(const void *data)
+{
+    return (uintptr_t)data < 4096;
+}
+
+static GLuint rbglEffectiveBufferObject(GLClientState *clientState,
+        const GLClientState::VertexAttribState *state)
+{
+    if (state->bufferObject != 0)
+        return state->bufferObject;
+    if (rbglIsOffsetPointer(state->data))
+        return clientState->currentArrayVbo();
+    return 0;
+}
+
 void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
 {
     assert(m_state);
@@ -484,11 +515,17 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
 
 
         if (state->enabled) {
-            if (state->bufferObject == 0 && state->data == NULL) {
-                // Enabled client array with no pointer: the encoder
-                // would memcpy datalen bytes from NULL+firstIndex.
+            GLuint bufferObject = rbglEffectiveBufferObject(m_state, state);
+            if (bufferObject == 0 && rbglIsOffsetPointer(state->data)) {
+                // Enabled array with an offset-like pointer and no
+                // buffer to offset into: packing it as client data
+                // would memcpy from a near-NULL address.  Disable it
+                // on the host so a stale enabled attrib cannot make
+                // the host draw through an old pointer either.
                 ALOGE("rbgl gl2 sendVertexAttributes: attrib %d enabled "
-                      "with NULL data, skipping", i);
+                      "with offset-like data %p and no array buffer, "
+                      "disabling", i, state->data);
+                m_glDisableVertexAttribArray_enc(this, i);
                 continue;
             }
             m_glEnableVertexAttribArray_enc(this, i);
@@ -497,13 +534,26 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
             int stride = state->stride == 0 ? state->elementSize : state->stride;
             int firstIndex = stride * first;
 
-            if (state->bufferObject == 0) {
+            rbglGl2Trace("sendVertexAttributes attrib=%d buf=%u data=%p "
+                    "stride=%d elem=%u first=%d count=%d",
+                    i, bufferObject, state->data, state->stride,
+                    state->elementSize, first, count);
+
+            if (bufferObject == 0) {
+                // Client array: the host decoder calls
+                // glVertexAttribPointer with the stored copy, which
+                // captures whatever ARRAY_BUFFER is bound on the
+                // host.  Unbind first (and restore the guest's
+                // current binding after) or the host interprets the
+                // copy's address as an offset into the guest VBO.
+                this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, 0);
                 this->glVertexAttribPointerData(this, i, state->size, state->type, state->normalized, state->stride,
                                                 (unsigned char *)state->data + firstIndex, datalen);
+                this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
             } else {
-                this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, state->bufferObject);
+                this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, bufferObject);
                 this->glVertexAttribPointerOffset(this, i, state->size, state->type, state->normalized, state->stride,
-                                                  (GLuint) state->data + firstIndex);
+                                                  (GLuint)(uintptr_t)state->data + firstIndex);
                 this->m_glBindBuffer_enc(this, GL_ARRAY_BUFFER, m_state->currentArrayVbo());
             }
         } else {
@@ -522,6 +572,7 @@ void GL2Encoder::s_glDrawArrays(void *self, GLenum mode, GLint first, GLsizei co
         return;
     }
     SET_ERROR_IF(count < 0 || first < 0, GL_INVALID_VALUE);
+    if (count == 0) return;
     ctx->sendVertexAttributes(first, count);
     ctx->m_glDrawArrays_enc(ctx, mode, 0, count);
 }
@@ -549,9 +600,12 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
     for (int i = 0; i < nLocations; i++) {
         const GLClientState::VertexAttribState *state = ctx->m_state->getState(i);
         if (state->enabled) {
-            if (state->bufferObject != 0) {
+            // Same effective-buffer rule as sendVertexAttributes:
+            // an offset-like pointer with an array buffer bound is
+            // indirect, not a client array to pack from address 0/4.
+            if (rbglEffectiveBufferObject(ctx->m_state, state) != 0) {
                 has_indirect_arrays = true;
-            } else {
+            } else if (!rbglIsOffsetPointer(state->data)) {
                 has_immediate_arrays = true;
             }
         }
@@ -595,11 +649,11 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
         }
     }
     if (adjustIndices) {
-        if (!indices && count > 0) {
-            // Client index array is NULL: minmax below would read
-            // through it.
-            ALOGE("rbgl gl2 glDrawElements: NULL client indices count=%d, "
-                  "ignoring draw", count);
+        if (rbglIsOffsetPointer(indices) && count > 0) {
+            // Client index array is NULL/offset-like with no index
+            // buffer bound: minmax below would read through it.
+            ALOGE("rbgl gl2 glDrawElements: offset-like client indices "
+                  "%p count=%d, ignoring draw", indices, count);
             ctx->setError(GL_INVALID_OPERATION);
             return;
         }

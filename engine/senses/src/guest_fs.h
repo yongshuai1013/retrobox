@@ -19,5 +19,8 @@ struct statfs;
 void guest_fs_fake(const char *path, struct statfs *st);
 /* Открытие по ГОСТЕВОМУ имени; [flags] — флаги открытия гостя (хозяйские: O_NONBLOCK, O_CLOEXEC, режим доступа). 1 — наш путь, в *fd результат. */
 int guest_fs_try_open(const char *path, int flags, int *fd);
+/* RetroBox TWRP: построчный журнал в файл из GUEST_TWRP_LOG (нет переменной — тишина).
+ * Пишется открытием на каждую строку: гость может abort() в любой момент, буфер терять нельзя. */
+void guest_twrp_log(const char *fmt, ...);
 
 #endif

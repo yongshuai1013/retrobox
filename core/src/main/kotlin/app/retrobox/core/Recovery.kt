@@ -58,7 +58,7 @@ object Recovery {
         xmlNames: List<String> = listOf("splash.xml", "ui.xml"),
     ): List<String> {
         val out = LinkedHashSet<String>()
-        val re = Regex("""<(font|image)\b[^>]*\bfilename\s*=\s*["']([^"']+)["']""")
+        val re = Regex("""<(font|image|animation)\b[^>]*\bfilename\s*=\s*["']([^"']+)["']""")
         for (xml in xmlNames) {
             // twres 可能是別名佈局（res/、system/twres/），依序找第一份。
             val f = listOf("twres/$xml", "res/$xml", "system/twres/$xml")

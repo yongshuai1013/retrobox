@@ -70,7 +70,9 @@
  * trap + handler cases are #ifdef-guarded, so a build header missing
  * the macro would silently compile the virtualisation out and let a
  * guest sigaltstack reach the kernel and replace the host SIGSYS
- * altstack (8.0 native 139: fault at guest ss_sp, no nr132 trap). */
+ * altstack.  (The 8.0 native 139 once blamed on this was not
+ * altstack at all: it was the trace path-copy treating mprotect
+ * nr226 a0 as a string; see rb_sigsys_work.) */
 #ifndef __NR_sigaltstack
 #define __NR_sigaltstack 132
 #endif
@@ -204,6 +206,7 @@ static long rb_host_tid;
 __attribute__((used)) uintptr_t rb_entry_sp;
 __attribute__((used)) uintptr_t rb_entry_info;
 __attribute__((used)) uintptr_t rb_entry_uc;
+__attribute__((used)) unsigned int rb_entry_syscall;
 
 /* Last guest TPIDR_EL0 seen at a trap, for change logging: the first
  * traps of a fresh program should show 0 (kernel exec state) flipping
@@ -2070,7 +2073,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     rb_trace[trace_slot].a1 = r[1];
     rb_trace[trace_slot].a2 = r[2];
     rb_trace[trace_slot].a3 = r[3];
-    rb_trace[trace_slot].res = 0;
+    rb_trace[trace_slot].res = 0xdeadbeefL;   /* not-run sentinel: rb_fault must not print a fake "-> 0" */
     rb_trace[trace_slot].pc = (uintptr_t)uc->uc_mcontext.pc;
     rb_trace[trace_slot].lr = (uintptr_t)r[30];
     rb_trace[trace_slot].path[0] = 0;
@@ -2102,7 +2105,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         case 56: case 48: case 79: case 291: case 35: case 34:
         case 276: case 37: case 53: case 54: case 78:
             tp = (const char *)(uintptr_t)r[1]; break;   /* *at family */
-        case 43: case 45: case 226: case 40: case 49:
+        /* a0-path family: mount/statfs/truncate/chdir/execve.
+         * NOT 226: that is mprotect, whose a0 is an address, and
+         * snprintf("%s") on it faulted the host handler on the
+         * still-PROT_NONE bionic_tls carve-out (8.0 init 139:
+         * mmap 0x5000 PROT_NONE, prctl PR_SET_VMA, then death at
+         * the mprotect trap entry, before the switch ran). */
+        case 43: case 45: case 221: case 40: case 49:
             tp = (const char *)(uintptr_t)r[0]; break;
         default: break;
         }
@@ -3819,6 +3828,9 @@ __attribute__((naked)) static void rb_sigsys(int sig, siginfo_t *info, void *ctx
         "str x1, [x9, :lo12:rb_entry_info]\n"
         "adrp x9, rb_entry_uc\n"
         "str x2, [x9, :lo12:rb_entry_uc]\n"
+        "ldr w10, [x1, #24]\n"             /* siginfo.si_syscall, by value: */
+        "adrp x9, rb_entry_syscall\n"      /* the fault frame later overwrites */
+        "str w10, [x9, :lo12:rb_entry_syscall]\n"  /* the siginfo it points into */
         "stp x29, x30, [sp, #-16]!\n"
         "mov x29, sp\n"
         "stp x0, x1, [sp, #-16]!\n"
@@ -4349,14 +4361,10 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
         rb_puts2("\n");
     }
     {
-        unsigned int nr32 = 0;
         rb_puts2("rbself: entry_sp=0x"); rb_puthex(rb_entry_sp);
         rb_puts2(" entry_info=0x"); rb_puthex(rb_entry_info);
         rb_puts2(" entry_uc=0x"); rb_puthex(rb_entry_uc);
-        if (rb_entry_info &&
-            rb_peek(rb_entry_info + 24, &nr32, sizeof(nr32)) == (long)sizeof(nr32)) {
-            rb_puts2(" entry_si_syscall="); rb_puthex(nr32);
-        }
+        rb_puts2(" entry_si_syscall="); rb_puthex(rb_entry_syscall);
         rb_puts2("\n");
     }
     rb_puts2("rbself: last traps:\n");
