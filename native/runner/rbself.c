@@ -359,10 +359,19 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
      * relocate to the requested bias. */
     uintptr_t load_bias = (eh.e_type == ET_EXEC) ? 0 : bias - min_vaddr;
 
+    /* Pass 1: map + copy every PT_LOAD.  The mapping starts at the
+     * page below p_vaddr, so its length must include the in-page
+     * offset: rounding p_memsz alone truncates the segment tail by
+     * up to a page.  Static init's RW segment starts mid-page
+     * (vaddr ...848) and its .bss tail landed in the truncated page
+     * (native 8.0: FAULT addr=0x57f4d0 a few traps after entry).
+     * Overlapping edge pages are handled in pass 2, not by letting a
+     * later MAP_FIXED wipe an earlier segment's tail bytes: only
+     * pages no earlier segment covers get a fresh anonymous map. */
+    uintptr_t covered_lo = UINTPTR_MAX, covered_hi = 0;
     for (i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr *p = &ph[i];
-        uintptr_t addr;
-        void *map;
+        uintptr_t addr, end;
         if (p->p_type == PT_INTERP) {
             if (interp_out && p->p_filesz < interp_cap) {
                 lseek(fd, p->p_offset, SEEK_SET);
@@ -373,24 +382,65 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
         }
         if (p->p_type != PT_LOAD) continue;
         addr = load_bias + (p->p_vaddr & ~0xfffULL);
-        map = mmap((void *)addr, (p->p_memsz + 0xfff) & ~0xfffULL,
-                   PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (map == MAP_FAILED) goto out;
-        if (p->p_filesz) {
-            lseek(fd, p->p_offset, SEEK_SET);
-            if (read(fd, (void *)(load_bias + p->p_vaddr), p->p_filesz) != (ssize_t)p->p_filesz) goto out;
+        end = load_bias + ((p->p_vaddr + p->p_memsz + 0xfff) & ~0xfffULL);
+        if (end <= addr) continue;
+        /* map only the not-yet-covered head/tail ranges */
+        if (addr < covered_lo) {
+            uintptr_t hi = end < covered_lo ? end : covered_lo;
+            if (mmap((void *)addr, hi - addr,
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+                goto out;
         }
-        /* W^X-ish tightening per segment flags */
-        int prot = 0;
-        if (p->p_flags & PF_R) prot |= PROT_READ;
-        if (p->p_flags & PF_W) prot |= PROT_WRITE;
-        if (p->p_flags & PF_X) prot |= PROT_EXEC;
-        mprotect((void *)addr, (p->p_memsz + 0xfff) & ~0xfffULL, prot);
-        if (!*phdr_out || (eh.e_phoff >= p->p_offset &&
-                           eh.e_phoff < p->p_offset + p->p_filesz)) {
-            *phdr_out = load_bias + eh.e_phoff;
+        if (end > covered_hi) {
+            uintptr_t lo = addr > covered_hi ? addr : covered_hi;
+            if (mmap((void *)lo, end - lo,
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+                goto out;
+        }
+        if (addr < covered_lo) covered_lo = addr;
+        if (end > covered_hi) covered_hi = end;
+        if (p->p_filesz) {
+            uintptr_t done = 0;
+            lseek(fd, p->p_offset, SEEK_SET);
+            while (done < p->p_filesz) {
+                ssize_t n = read(fd, (void *)(load_bias + p->p_vaddr + done),
+                                 p->p_filesz - done);
+                if (n <= 0) goto out;
+                done += (uintptr_t)n;
+            }
+        }
+        /* AT_PHDR is where the phdrs actually landed in memory: the
+         * segment containing e_phoff, at its vaddr — not load_bias +
+         * e_phoff (for ET_EXEC that is 0x40, unmapped). */
+        if (eh.e_phoff >= p->p_offset &&
+            eh.e_phoff < p->p_offset + p->p_filesz) {
+            *phdr_out = load_bias + p->p_vaddr + (eh.e_phoff - p->p_offset);
             *phnum_out = eh.e_phnum;
+        }
+        rb_log("load %s seg vaddr=%lx memsz=%lx flags=%x",
+               host_path, (unsigned long)(load_bias + p->p_vaddr),
+               (unsigned long)p->p_memsz, p->p_flags);
+    }
+    /* Pass 2: W^X-ish tightening.  A page shared by two segments gets
+     * the union of their protections. */
+    {
+        uintptr_t page;
+        for (page = covered_lo; page < covered_hi; page += 0x1000) {
+            int prot = 0;
+            for (i = 0; i < eh.e_phnum; i++) {
+                Elf64_Phdr *p = &ph[i];
+                uintptr_t lo, hi;
+                if (p->p_type != PT_LOAD) continue;
+                lo = load_bias + (p->p_vaddr & ~0xfffULL);
+                hi = load_bias + ((p->p_vaddr + p->p_memsz + 0xfff) & ~0xfffULL);
+                if (page < lo || page >= hi) continue;
+                if (p->p_flags & PF_R) prot |= PROT_READ;
+                if (p->p_flags & PF_W) prot |= PROT_WRITE;
+                if (p->p_flags & PF_X) prot |= PROT_EXEC;
+            }
+            mprotect((void *)page, 0x1000, prot);
         }
     }
     *entry_out = load_bias + eh.e_entry;
