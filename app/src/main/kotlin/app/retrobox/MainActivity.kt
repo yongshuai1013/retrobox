@@ -188,13 +188,19 @@ class MainActivity : Activity() {
         val stopped = guest.state == Guest.State.STOPPED
         val menu = PopupMenu(this, anchor)
         menu.menu.add(0, ITEM_SETTINGS, 0, R.string.guest_settings)
-        menu.menu.add(0, ITEM_RENAME, 1, R.string.rename)
-        menu.menu.add(0, ITEM_REIMPORT, 2, R.string.reimport_firmware).isEnabled = stopped && !ImportJob.running
-        menu.menu.add(0, ITEM_DIAGNOSTICS, 3, R.string.export_diagnostics)
-        menu.menu.add(0, ITEM_DELETE, 4, R.string.delete).isEnabled = stopped
+        menu.menu.add(0, ITEM_RECOVERY, 1, R.string.recovery_section).isEnabled = stopped && !ImportJob.running
+        menu.menu.add(0, ITEM_RENAME, 2, R.string.rename)
+        menu.menu.add(0, ITEM_REIMPORT, 3, R.string.reimport_firmware).isEnabled = stopped && !ImportJob.running
+        menu.menu.add(0, ITEM_DIAGNOSTICS, 4, R.string.export_diagnostics)
+        menu.menu.add(0, ITEM_DELETE, 5, R.string.delete).isEnabled = stopped
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 ITEM_SETTINGS -> startActivity(Intent(this, GuestSettingsActivity::class.java).putExtra(GuestSettingsActivity.EXTRA_GUEST, guest.id))
+                ITEM_RECOVERY -> {
+                    guest.start(recovery = true)
+                    GuestService.start(this)
+                    startActivity(Intent(this, ScreenActivity::class.java).putExtra(ScreenActivity.EXTRA_ID, guest.id))
+                }
                 ITEM_RENAME -> rename(guest)
                 ITEM_REIMPORT -> confirm(getString(R.string.reimport_warning)) { chooseFirmware(guest.id, false) }
                 ITEM_DIAGNOSTICS -> chooseDiagnostics(guest)
@@ -323,6 +329,7 @@ class MainActivity : Activity() {
         const val ITEM_DIAGNOSTICS = 3
         const val ITEM_DELETE = 4
         const val ITEM_SETTINGS = 5
+        const val ITEM_RECOVERY = 6
         const val STATE_IMPORT = "importTarget"
         const val STATE_FRESH = "importFresh"
         const val STATE_DIAGNOSTICS = "diagnosticsTarget"

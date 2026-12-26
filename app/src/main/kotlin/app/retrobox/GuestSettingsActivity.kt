@@ -27,7 +27,6 @@ class GuestSettingsActivity : Activity() {
     private lateinit var includeData: Switch
     private lateinit var backupButton: Button
     private lateinit var restoreButton: Button
-    private lateinit var recoveryButton: Button
     private lateinit var uploadRecoveryButton: Button
     private lateinit var recoveryStatus: TextView
     private lateinit var status: TextView
@@ -71,17 +70,6 @@ class GuestSettingsActivity : Activity() {
             }
         }
         column.addView(uploadRecoveryButton, row(12))
-        recoveryButton = Button(this).apply {
-            setText(R.string.boot_recovery)
-            setOnClickListener {
-                if (guest.state != Guest.State.STOPPED || busy) { refreshEnabled(); return@setOnClickListener }
-                guest.start(recovery = true)
-                GuestService.start(this@GuestSettingsActivity)
-                startActivity(Intent(this@GuestSettingsActivity, ScreenActivity::class.java)
-                    .putExtra(ScreenActivity.EXTRA_ID, guest.id))
-            }
-        }
-        column.addView(recoveryButton, row(8))
         column.addView(TextView(this).apply {
             setText(R.string.backup_section)
             textSize = 16f
@@ -119,7 +107,6 @@ class GuestSettingsActivity : Activity() {
         val enabled = stopped && !busy
         backupButton.isEnabled = enabled
         restoreButton.isEnabled = enabled
-        recoveryButton.isEnabled = enabled
         uploadRecoveryButton.isEnabled = enabled
         val image = guest.paths.recoveryImage
         recoveryStatus.text = if (Recovery.present(guest.paths) && image.isFile) {

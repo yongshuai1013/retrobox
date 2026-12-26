@@ -12,3 +12,11 @@ on boot
     mkdir /data/misc/vpn 0770 system system
     mkdir /data/misc/keystore 0770 keystore keystore
 END
+
+[system]
+# common 只留 gralloc，會把 bluetooth.default 與 keystore.default 一併刪掉：
+# 藍牙 binder 因此為 null（設定頁印不支援），keystore 找不到 keymaster 模組
+# 反覆退出，VPN 頁查 KeyStore.isUnlocked 直接空指標閃退。兩支都是軟體
+# 實作（HCI 走引擎代答、keymaster 軟體墊片），保留下來。
+# 注意：已被舊版刪掉的客體樹要重新匯入韌體才拿得回來。
+keep-hal += bluetooth.default keystore.default
