@@ -612,6 +612,41 @@ static void prop_emit(const unsigned char *m)
     }
 }
 
+/*
+ * 4.4 Wi-Fi start race: libhardware_legacy wifi_start_supplicant
+ * fire-and-forget ctl.stop, 10ms later ctl.start, then polls
+ * init.svc.<svc>; if the poll lands in the stopped window with a
+ * changed serial it returns -1 and the framework never retries
+ * (Build 29 boot-enabled Wi-Fi; Build 28 won the same race).
+ * wpa_supplicant/p2p_supplicant here are placeholder sleep
+ * services in front of radiod's always-listening wpa socket, so
+ * stop has no real work -- its only effect is manufacturing the
+ * stopped transition that poisons the poll.  Rewrite the value
+ * in the guest buffer (init has not parsed it yet; the tap runs
+ * inside init's read/recvmsg) to a nonexistent service name.
+ * Only whole messages contained in this chunk are rewritten;
+ * a split message keeps the old behaviour and prop.log shows it.
+ */
+static void prop_maybe_drop_supplicant_stop(unsigned char *m)
+{
+    char name[PROP_NAME_MAX + 1], value[PROP_VALUE_MAX + 1];
+
+    if ((m[0] | m[1] << 8 | m[2] << 16 | (unsigned)m[3] << 24) !=
+        PROP_CMD_SETPROP) {
+        return;
+    }
+    memcpy(name, m + 4, PROP_NAME_MAX);
+    name[PROP_NAME_MAX] = '\0';
+    memcpy(value, m + 4 + PROP_NAME_MAX, PROP_VALUE_MAX);
+    value[PROP_VALUE_MAX] = '\0';
+    if (strcmp(name, "ctl.stop") == 0 &&
+        (strcmp(value, "wpa_supplicant") == 0 ||
+         strcmp(value, "p2p_supplicant") == 0)) {
+        memset(m + 4 + PROP_NAME_MAX, 0, PROP_VALUE_MAX);
+        memcpy(m + 4 + PROP_NAME_MAX, "rb_no_such_svc", 14);
+    }
+}
+
 void guest_fwinit_prop_data(int fd, const void *buf, size_t n)
 {
     const unsigned char *b = buf;
@@ -638,6 +673,9 @@ void guest_fwinit_prop_data(int fd, const void *buf, size_t n)
         while (n > 0 && !done) {
             size_t take = MIN(n, PROP_MSG_SIZE - e->fill);
 
+            if (e->fill == 0 && take == PROP_MSG_SIZE) {
+                prop_maybe_drop_supplicant_stop((unsigned char *)b);
+            }
             memcpy(e->buf + e->fill, b, take);
             e->fill += take;
             b += take;

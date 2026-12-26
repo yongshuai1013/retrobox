@@ -79,6 +79,12 @@
 #ifndef __NR_set_tid_address
 #define __NR_set_tid_address 96
 #endif
+#ifndef __NR_exit
+#define __NR_exit 93
+#endif
+#ifndef __NR_exit_group
+#define __NR_exit_group 94
+#endif
 /* madvise is used directly by the arena munmap bookkeeping below;
  * pin it for the same reason (a missing macro must not silently
  * turn that path into a plain munmap). */
@@ -2260,6 +2266,18 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
         int fd;
         long flags = r[2];
+        if (ag && (!strcmp(ag, "/dev/.booting") ||
+                   !strcmp(ag, "/proc/cmdline") ||
+                   !strncmp(ag, "/sys/fs/selinux/", 16) ||
+                   !strncmp(ag, "/sepolicy", 9) ||
+                   !strcmp(ag, "/init.rc") ||
+                   (strlen(ag) > 3 &&
+                    !strcmp(ag + strlen(ag) - 3, ".rc")) ||
+                   strstr(ag, "fstab") != NULL))
+            rb_log("openat watch %s flags=%lx pc=%lx lr=%lx", ag,
+                   (unsigned long)flags,
+                   (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
         {
             bool handled;
             long sres = rb_try_open_special(ag, flags, &handled);
@@ -2267,6 +2285,17 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 res = sres;
                 break;
             }
+        }
+        if (ag && (!strcmp(ag, "/dev/kmsg") || !strcmp(ag, "/dev/console"))) {
+            /* init's KernelLogger writes here; an empty memfd ate
+             * every early-init message (Build 29 silent exit(1)).
+             * Hand back a dup of the preserved log fd so those
+             * messages land in init.out.  Independent fd: guest
+             * close is harmless. */
+            res = HOST_CALL(__NR_dup, rb_log_fd, 0, 0, 0, 0, 0);
+            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+            rb_log("openat %s -> dup(rb_log_fd)=%ld", ag, res);
+            break;
         }
         if (ag && rb_is_fake_path(ag)) {
             char fbuf[1024];
@@ -2368,11 +2397,17 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = HOST_CALL(__NR_openat, r[0], r[1], r[2], r[3], 0, 0);
         }
         if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
-        if (res < 0)
-            rb_log("openat %s flags=%lx -> %ld pc=%lx lr=%lx",
-                   ag ? ag : (const char *)r[1], (unsigned long)flags, res,
-                   (unsigned long)uc->uc_mcontext.pc,
-                   (unsigned long)r[30]);
+        if (res < 0) {
+            static int openat_fail_logged;
+            if (++openat_fail_logged <= 200)
+                rb_log("openat %s flags=%lx -> %ld pc=%lx lr=%lx",
+                       ag ? ag : (const char *)r[1],
+                       (unsigned long)flags, res,
+                       (unsigned long)uc->uc_mcontext.pc,
+                       (unsigned long)r[30]);
+            else if (openat_fail_logged == 201)
+                rb_log("openat failure log capped");
+        }
         break;
     }
 #endif
@@ -3171,9 +3206,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_mount
     case __NR_mount:
         rb_log("mount %s -> %s type=%s flags=%lx (fake ok) pc=%lx lr=%lx",
-               r[0] ? (const char *)r[0] : "(null)",
-               r[1] ? (const char *)r[1] : "(null)",
-               r[2] ? (const char *)r[2] : "(null)",
+               (r[0] >= GUEST_BASE && r[0] < GUEST_END) ?
+                   (const char *)r[0] : "(badptr)",
+               (r[1] >= GUEST_BASE && r[1] < GUEST_END) ?
+                   (const char *)r[1] : "(badptr)",
+               (r[2] >= GUEST_BASE && r[2] < GUEST_END) ?
+                   (const char *)r[2] : "(badptr)",
                (unsigned long)r[3],
                (unsigned long)uc->uc_mcontext.pc,
                (unsigned long)r[30]);
