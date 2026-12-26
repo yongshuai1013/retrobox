@@ -14,9 +14,15 @@ on boot
 END
 
 [system]
-# common 只留 gralloc，會把 bluetooth.default 與 keystore.default 一併刪掉：
+# common 只留 gralloc，會把 bluetooth 與 keystore HAL 一併刪掉：
 # 藍牙 binder 因此為 null（設定頁印不支援），keystore 找不到 keymaster 模組
-# 反覆退出，VPN 頁查 KeyStore.isUnlocked 直接空指標閃退。兩支都是軟體
-# 實作（HCI 走引擎代答、keymaster 軟體墊片），保留下來。
+# 反覆退出，VPN 頁查 KeyStore.isUnlocked 直接空指標閃退。保留下來
+# （HCI 走引擎代答、keymaster 軟體墊片或平台變體）。
+# 前綴只寫到「bluetooth.」／「keystore.」：HAL 檔名不一定是 .default，
+# 原廠映像常是平台變體（如 Nexus 4 的 keystore.msm8960.so，libhardware
+# 依 ro.board.platform 先找它、找不到才找 .default）；寫死 .default
+# 會讓變體檔在重新匯入時照樣被 keep-hal 清掉，看起來像設定沒生效。
+# HAL 也可能住在 system/vendor/lib/hw（/vendor 的實體位置）：Tweaks 的
+# delete 與 keep-hal 都要認得那裡，見 Tweaks.kt。
 # 注意：已被舊版刪掉的客體樹要重新匯入韌體才拿得回來。
-keep-hal += bluetooth.default keystore.default
+keep-hal += bluetooth. keystore.

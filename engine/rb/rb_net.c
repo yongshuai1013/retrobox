@@ -97,7 +97,12 @@ bool rb_net_blocked(const void *addr, size_t len)
 
 static int virtual_iface(const uint8_t *name)
 {
-    if (!strncmp((const char *)name, "eth0", 16)) {
+    /* eth0（2.3 世代）與 wlan0（4.2 起 wifi.interface=wlan0）是同一張
+     * 虛擬 WiFi 網卡：同索引、同位址 10.0.2.15，DHCP 填的才對得上
+     * netd／框架用 SIOCGIFADDR 讀回來的值。少了 wlan0，ioctl 會穿到
+     * 主機、回 ENODEV，4.4 的 setInterfaceConfig 就失敗。 */
+    if (!strncmp((const char *)name, "eth0", 16) ||
+        !strncmp((const char *)name, "wlan0", 16)) {
         return 0;
     }
     if (!strncmp((const char *)name, "rmnet0", 16)) {

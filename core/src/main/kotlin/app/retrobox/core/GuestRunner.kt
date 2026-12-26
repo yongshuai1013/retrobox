@@ -363,29 +363,89 @@ class GuestRunner(
             if (fb.exists() || sys.isSymlink(fb)) sys.deleteTree(fb)
             sys.symlink("../../../tree/dev/graphics/fb0", fb)
             // 掛載點先備好空目錄；映射回客體樹是段 1。
-            for (d in listOf("system", "data", "cache", "sdcard", "external_sd")) File(tree, d).mkdirs()
+            for (d in listOf("system", "data", "cache", "sdcard", "external_sd", "recovery")) {
+                File(tree, d).mkdirs()
+            }
             // ro.hardware=retrobox 使 init import init.recovery.retrobox.rc、
             // 讀 fstab.retrobox，TWRP 的 set_permissive 服務跑 /sbin/permissive.sh；
             // 原廠 ramdisk 沒有這批，缺件時 TWRP 起來約 0.3 秒就 abort 重拉。
-            // 種齊（已存在不覆蓋）：空 rc、最小 fstab、no-op permissive.sh，
-            // 連帶 logd/ldconfig/mksh/vold_decrypt 的 import 缺件一併補空檔。
+            // fstab.retrobox 與 permissive.sh 是我們種的（retrobox 是自家
+            // hardware 名，ramdisk 不會有同名真檔）：內容跟現行版本不符就是
+            // 舊版種的陳舊檔，一律強制更新，不做「存在就不覆蓋」。
+            // import 的 rc（logd/ldconfig/mksh/vold_decrypt）可能是 ramdisk
+            // 真檔，只在缺件時補空檔、不覆蓋。
             for (rc in listOf("init.recovery.retrobox.rc", "init.recovery.logd.rc",
                     "init.recovery.ldconfig.rc", "init.recovery.mksh.rc",
                     "init.recovery.vold_decrypt.rc")) {
                 val f = File(tree, rc)
-                if (!f.exists()) f.writeText("# seeded by RetroBox: ro.hardware=retrobox\n")
+                if (!f.exists()) {
+                    if (sys.isSymlink(f)) sys.deleteTree(f)
+                    f.writeText("# seeded by RetroBox: ro.hardware=retrobox\n")
+                }
             }
-            val fstab = File(tree, "fstab.retrobox")
-            if (!fstab.exists()) fstab.writeText(
+            val fstabText =
                 "/dev/block/by-name/system /system ext4 ro wait\n" +
                 "/dev/block/by-name/userdata /data ext4 nosuid,nodev,noatime wait,check\n" +
-                "/dev/block/by-name/cache /cache ext4 nosuid,nodev,noatime wait,check\n")
-            val sbin = File(tree, "sbin").apply { mkdirs() }
-            val permissive = File(sbin, "permissive.sh")
-            if (!permissive.exists()) {
-                permissive.writeText("#!/sbin/sh\nexit 0\n")
-                permissive.setExecutable(true, false)
+                "/dev/block/by-name/cache /cache ext4 nosuid,nodev,noatime wait,check\n" +
+                "/dev/block/by-name/recovery /recovery emmc defaults defaults\n"
+            val fstab = File(tree, "fstab.retrobox")
+            if (sys.isSymlink(fstab) || !fstab.isFile || fstab.readText() != fstabText) {
+                if (sys.isSymlink(fstab) || fstab.isDirectory) sys.deleteTree(fstab)
+                fstab.writeText(fstabText)
             }
+            val sbin = File(tree, "sbin").apply { mkdirs() }
+            // permissive.sh 的 interpreter 是 /sbin/sh，但這份 TWRP ramdisk
+            // 沒有它，init 拉 set_permissive 就因 interpreter 不存在失敗。
+            // 找 ramdisk 裡實際存在的 shell 補 /sbin/sh 相對連結（相對路徑
+            // 宿主／客體兩邊都通；busybox/toybox 靠 argv0=sh 分派 applet）。
+            // 已有真檔或指向存在目標的連結不動；斷鏈刪掉重種。
+            val sh = File(sbin, "sh")
+            if (!sh.isFile) {
+                if (sys.isSymlink(sh) || sh.exists()) sys.deleteTree(sh)
+                val shell = listOf(
+                    "mksh" to "sbin/mksh",
+                    "busybox" to "sbin/busybox",
+                    "toybox" to "sbin/toybox",
+                    "ash" to "sbin/ash",
+                    "bash" to "sbin/bash",
+                    "../system/bin/sh" to "system/bin/sh",
+                    "../system/bin/mksh" to "system/bin/mksh",
+                    "../bin/sh" to "bin/sh",
+                ).firstOrNull { (_, guest) -> File(tree, guest).isFile }
+                if (shell != null) sys.symlink(shell.first, sh)
+            }
+            val permissive = File(sbin, "permissive.sh")
+            val permissiveText = "#!/sbin/sh\nexit 0\n"
+            fun seedPermissiveScript() {
+                if (sys.isSymlink(permissive) || !permissive.isFile ||
+                        permissive.readText() != permissiveText) {
+                    if (sys.isSymlink(permissive) || permissive.isDirectory) {
+                        sys.deleteTree(permissive)
+                    }
+                    permissive.writeText(permissiveText)
+                }
+            }
+            if (sh.isFile) {
+                seedPermissiveScript()
+            } else {
+                // 連一個 shell 都找不到：permissive.sh 改連 true 本體，
+                // init 直接 exec 它就 exit 0，不經 interpreter；
+                // 連 true 都沒有才退回種腳本（diag 的 sbin/sh: missing 會現形）。
+                val trueBin = listOf(
+                    "true" to "sbin/true",
+                    "../system/bin/true" to "system/bin/true",
+                    "../bin/true" to "bin/true",
+                ).firstOrNull { (_, guest) -> File(tree, guest).isFile }
+                if (trueBin == null) {
+                    seedPermissiveScript()
+                } else if (sys.readlink(permissive.path) != trueBin.first) {
+                    if (sys.isSymlink(permissive) || permissive.exists()) {
+                        sys.deleteTree(permissive)
+                    }
+                    sys.symlink(trueBin.first, permissive)
+                }
+            }
+            if (permissive.isFile) permissive.setExecutable(true, false)
         }
         paths.flip.writeBytes(ByteArray(16))
         paths.owners.createNewFile()

@@ -18,11 +18,11 @@ service wpa_supplicant /system/bin/sleep 2000000000
     disabled
     oneshot
 
-service dhcpcd_eth0 /system/bin/sh /system/etc/rb-dhcp.sh
+service dhcpcd_eth0 /system/bin/sh /system/etc/rb-dhcp.sh eth0
     disabled
     oneshot
 
-service iprenew_eth0 /system/bin/sh /system/etc/rb-dhcp.sh
+service iprenew_eth0 /system/bin/sh /system/etc/rb-dhcp.sh eth0
     disabled
     oneshot
 
@@ -37,9 +37,25 @@ END
 system/etc/rb-dhcp.sh <<END
 #!/system/bin/sh
 # RetroBox：虛擬網卡的位址固定，不需要真的跑 DHCP。
-# 參數是「[-h 主機名] 介面」，介面固定是最後一個。
+# 服務定義先給介面名（eth0／wlan0），框架 ctl.start 再附加動態參數：
+# dhcpcd 是「-f /system/etc/dhcpcd/dhcpcd.conf [-h 主機名] 介面」，
+# iprenew 只有「介面」。跳過 -f／-h 與其值，最後一個裸參數就是介面；
+# 沒有任何參數時退回 eth0（舊版形狀）。介面名錯了，框架等的
+# dhcp.<介面>.result 永遠不會出現，DHCP 就逾時。
 IF=eth0
-for a in "$@"; do IF=$a; done
+skip=0
+for a in "$@"; do
+    if [ "$skip" = 1 ]; then
+        skip=0
+    elif [ "$a" = "-f" ] || [ "$a" = "-h" ]; then
+        skip=1
+    else
+        case "$a" in
+            -*) ;;
+            *) IF=$a ;;
+        esac
+    fi
+done
 setprop dhcp.$IF.ipaddress 10.0.2.15
 setprop dhcp.$IF.gateway 10.0.2.2
 setprop dhcp.$IF.mask 255.255.255.0

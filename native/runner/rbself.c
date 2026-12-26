@@ -676,6 +676,11 @@ static int rb_fake_content(const char *ag, char *buf, size_t cap)
              !strcmp(ag, "/sys/fs/selinux/mls") ||
              !strcmp(ag, "/sys/fs/selinux/deny_unknown"))
         c = "0\n";
+    else if (!strcmp(ag, "/proc/sys/vm/overcommit_memory"))
+        /* Android init writes 1 (always overcommit) here at boot; the
+         * guest has no host /proc to write to, so report the value it
+         * would have set.  Writes land in the memfd and are dropped. */
+        c = "1\n";
     else if (!strcmp(ag, "/sys/fs/selinux/policyvers"))
         c = "30\n";
     else if (!strncmp(ag, "/sys/fs/selinux/", 16))
@@ -687,6 +692,36 @@ static int rb_is_fake_path(const char *ag)
 {
     char buf[8];
     return ag && rb_fake_content(ag, buf, sizeof(buf)) >= 0;
+}
+
+/* Host character devices passed through verbatim: the tree has no
+ * device nodes, so guest entropy (bionic arc4random seeding, init,
+ * keystore) must come from the host's own /dev/random + urandom.
+ * The guest path is already the host path for these two. */
+static int rb_is_host_random(const char *ag)
+{
+    return ag && (!strcmp(ag, "/dev/urandom") || !strcmp(ag, "/dev/random"));
+}
+
+/* /dev/__properties__ and every per-context name under it map to the
+ * one shared property-area file (see openat).  stat/access must
+ * answer for that same file, not for a nonexistent tree path. */
+static int rb_is_props_path(const char *ag)
+{
+    return ag && (!strcmp(ag, "/dev/__properties__") ||
+                  !strncmp(ag, "/dev/__properties__/", 20));
+}
+
+/* open() of the property area creates the backing file (O_CREAT) and
+ * main() pre-creates it; make stat/access see the same existence. */
+static void rb_props_ensure(void)
+{
+    long fd;
+    if (!rb_props_host[0]) return;
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+                   O_WRONLY | O_CREAT | O_APPEND, 0644, 0, 0);
+    if (fd >= 0)
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
 }
 
 /* ---------- syscall handler ---------- */
@@ -1103,6 +1138,11 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = fd;
             break;
         }
+        if (rb_is_host_random(ag)) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)ag, flags, r[3], 0, 0);
+            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+            break;
+        }
         if (ag && (!strncmp(ag, "/proc/self/", 11))) {
             const char *what = ag + 11;
             if (!strcmp(what, "cmdline") && rb_guest_cmdline) {
@@ -1146,31 +1186,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * single-area layout): per-context files would need real
          * SELinux contexts; a single backing file keeps every guest
          * process coherent on 8.0 bionic. */
-        if (ag && (!strcmp(ag, "/dev/__properties__") ||
-                   !strncmp(ag, "/dev/__properties__/", 20))) {
-            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
-                            (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
-            break;
-        }
-        if (ag && !strcmp(ag, "/proc/self/attr/exec")) {
-            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host,
-                            O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
-            break;
-        }
-        if (ag && !strcmp(ag, "/sys/fs/selinux/enforce")) {
-            res = rb_fake_fd("0\n", 2);
-            break;
-        }
-        if (ag && !strcmp(ag, "/sys/fs/selinux/load")) {
-            res = rb_fake_fd("", 0);
-            break;
-        }
-        /* One shared property-area file for every context (the legacy
-         * single-area layout): per-context files would need real
-         * SELinux contexts; a single backing file keeps every guest
-         * process coherent on 8.0 bionic. */
-        if (ag && (!strcmp(ag, "/dev/__properties__") ||
-                   !strncmp(ag, "/dev/__properties__/", 20))) {
+        if (rb_is_props_path(ag)) {
             res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
                             (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
             break;
@@ -1189,13 +1205,25 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         /* struct open_how is downcast to flags by the kernel; approximate
          * with plain openat using the guest flags word. */
         {
-            const struct { unsigned long flags; } *how = (const void *)r[2];
+            const struct { unsigned long flags, mode, resolve; } *how = (const void *)r[2];
             char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
             const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
-            if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
-                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)hpath, (long)how->flags, r[3], 0, 0);
+            if (ag && rb_is_fake_path(ag)) {
+                char fbuf[1024];
+                int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
+                res = rb_fake_fd(fbuf, flen > 0 ? (size_t)flen : 0);
+            } else if (rb_is_host_random(ag)) {
+                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)ag,
+                                (long)how->flags, (long)how->mode, 0, 0);
+            } else if (rb_is_props_path(ag)) {
+                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+                                ((long)how->flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+            } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)hpath,
+                                (long)how->flags, (long)how->mode, 0, 0);
             else
                 res = -ENOSYS;
+            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
         }
         break;
 #endif
@@ -1206,10 +1234,22 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         const char *host = NULL;
         if (ag && rb_is_fake_path(ag)) {
             struct stat *st = (struct stat *)(uintptr_t)r[2];
+            char fbuf[1024];
+            int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
             memset(st, 0, sizeof(*st));
             st->st_mode = S_IFREG | 0644;
             st->st_nlink = 1;
+            st->st_size = flen > 0 ? flen : 0;
+            if (st->st_size >= (off_t)sizeof(fbuf))
+                st->st_size = (off_t)sizeof(fbuf) - 1;
             res = 0;
+        } else if (rb_is_host_random(ag)) {
+            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)ag, r[2], r[3], 0, 0);
+        } else if (rb_is_props_path(ag)) {
+            rb_props_ensure();
+            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)rb_props_host,
+                            r[2], r[3], 0, 0);
+            host = rb_props_host;
         } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
             host = hpath;
@@ -1229,15 +1269,37 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
         const char *host = NULL;
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
-            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], r[5]);
+        if (ag && rb_is_fake_path(ag)) {
+            /* struct statx (UAPI, 256 bytes): mask@0 blksize@4
+             * attributes@8 nlink@16 uid@20 gid@24 mode@28 ino@32 size@40 */
+            unsigned char *sx = (unsigned char *)(uintptr_t)r[4];
+            char fbuf[1024];
+            int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
+            memset(sx, 0, 256);
+            *(unsigned int *)(sx + 0) = 0x07ff;   /* STATX_BASIC_STATS */
+            *(unsigned int *)(sx + 4) = 4096;
+            *(unsigned int *)(sx + 16) = 1;
+            *(unsigned short *)(sx + 28) = S_IFREG | 0644;
+            *(long long *)(sx + 40) = flen > 0 ? flen : 0;
+            if (*(long long *)(sx + 40) >= (long long)sizeof(fbuf))
+                *(long long *)(sx + 40) = (long long)sizeof(fbuf) - 1;
+            res = 0;
+        } else if (rb_is_host_random(ag)) {
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)ag, r[2], r[3], r[4], 0);
+        } else if (rb_is_props_path(ag)) {
+            rb_props_ensure();
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)rb_props_host,
+                            r[2], r[3], r[4], 0);
+            host = rb_props_host;
+        } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], 0);
             host = hpath;
         } else {
-            res = HOST_CALL(__NR_statx, r[0], r[1], r[2], r[3], r[4], r[5]);
+            res = HOST_CALL(__NR_statx, r[0], r[1], r[2], r[3], r[4], 0);
         }
         if (res == 0 && host) {
             /* struct statx (UAPI): mask@0 blksize@4 attributes@8 nlink@16 uid@20 gid@24 */
-            unsigned char *sx = (unsigned char *)(uintptr_t)r[3];
+            unsigned char *sx = (unsigned char *)(uintptr_t)r[4];
             uid_t u = *(uid_t *)(sx + 20);
             gid_t g = *(gid_t *)(sx + 24);
             rb_fix_owner(&u, &g, host, -1);
@@ -1247,23 +1309,30 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         break;
     }
 #endif
+#if defined(__NR_faccessat) || defined(__NR_faccessat2)
 #ifdef __NR_faccessat
-    case __NR_faccessat: {
+    case __NR_faccessat:
+#endif
+#ifdef __NR_faccessat2
+    case __NR_faccessat2:
+#endif
+    {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
         if (ag && rb_is_fake_path(ag))
             res = 0;
-        else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        else if (rb_is_host_random(ag))
+            res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)ag, r[2], 0, 0, 0);
+        else if (rb_is_props_path(ag)) {
+            rb_props_ensure();
+            res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)rb_props_host,
+                            r[2], 0, 0, 0);
+        } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
             res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
         else
             res = HOST_CALL(__NR_faccessat, r[0], r[1], r[2], 0, 0, 0);
         break;
     }
-#endif
-#ifdef __NR_faccessat2
-    case __NR_faccessat2:
-        res = -ENOSYS;
-        break;
 #endif
 #ifdef __NR_readlinkat
     case __NR_readlinkat: {

@@ -23,7 +23,23 @@ object Tweaks {
         }
         for (path in profile.deletePaths) {
             val f = safeChild(tree, path, sys) ?: continue
-            if (f.exists() || sys.isSymlink(f)) sys.deleteTree(f)
+            if (!f.exists() && !sys.isSymlink(f)) continue
+            // delete 清單裡有整個 hw 目錄（common 的 system/vendor/lib/hw，
+            // 那是 /vendor/lib/hw 的實體位置，bluetooth／keystore HAL 可能
+            // 住在那裡）。整目錄刪掉會繞過 keep-hal：重新匯入後 HAL 照樣
+            // 不見，看起來像 keep-hal 沒生效。目錄裡有要保留的 HAL 時只
+            // 清掉其餘檔案，保留的留給下面的 keepHal 統一處理。
+            val kept = if (f.isDirectory && !sys.isSymlink(f)) {
+                f.listFiles()?.filter { c -> profile.keepHal.any { c.name.startsWith(it) } }
+                    ?.map { it.name }?.toSet() ?: emptySet()
+            } else {
+                emptySet()
+            }
+            if (kept.isEmpty()) {
+                sys.deleteTree(f)
+            } else {
+                f.listFiles()?.filter { it.name !in kept }?.forEach { sys.deleteTree(it) }
+            }
         }
         keepHal(tree, sys, profile.keepHal)
         if (profile.launcher2d) {
@@ -74,7 +90,14 @@ object Tweaks {
         if (keep.isEmpty()) return
         // 32 位元在 system/lib/hw、64 位元在 system/lib64/hw；Treble 映像的
         // gralloc 在 vendor/lib64/hw（SDK 的 ranchu/goldfish 就在那裡），也要掃。
-        for (p in listOf("system/lib/hw", "system/lib64/hw", "vendor/lib/hw", "vendor/lib64/hw")) {
+        // Treble 以前 /vendor 是連到 system/vendor 的連結，HAL 的實體位置是
+        // system/vendor/lib/hw，libhardware 經 /vendor/lib/hw 找到它；那裡
+        // 也要掃，否則 keep-hal 保護不到、delete 又整目錄清掉。
+        for (p in listOf(
+            "system/lib/hw", "system/lib64/hw",
+            "system/vendor/lib/hw", "system/vendor/lib64/hw",
+            "vendor/lib/hw", "vendor/lib64/hw",
+        )) {
             val hw = safeChild(tree, p, sys) ?: continue
             if (sys.isSymlink(hw)) continue
             hw.listFiles()?.filter { f -> keep.none { f.name.startsWith(it) } }?.forEach { sys.deleteTree(it) }
@@ -197,6 +220,11 @@ object Tweaks {
         }
         iface("lo", 1, 772, "0x9", 65536, "00:00:00:00:00:00")
         iface("eth0", 10, 1, "0x1043", 1500, "02:00:5e:10:00:00")
+        // 4.2 起框架的 Wi-Fi 介面叫 wlan0（wifi.interface=wlan0），netd 與
+        // NetworkInterface 靠 /sys/class/net 列舉、靠 ioctl 讀位址；少了
+        // wlan0，DHCP 後的 setInterfaceConfig／getcfg 就找不到介面。
+        // 與 eth0 是同一張虛擬網卡，所以索引與 MAC 相同。
+        iface("wlan0", 10, 1, "0x1043", 1500, "02:00:5e:10:00:00")
         iface("rmnet0", 11, 1, "0x1043", 1500, "02:00:5e:10:00:01")
         File(tree, "sys/class/net").listFiles()?.filter { it.name.startsWith("tun") }
             ?.forEach { dir -> dir.listFiles()?.forEach { it.delete() }; dir.delete() }

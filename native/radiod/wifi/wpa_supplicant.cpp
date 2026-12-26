@@ -200,6 +200,7 @@ std::string Wpa::command(const std::string& cmd, const std::string& from) {
             s += "ssid=" + clean(r_.host.ssid) + "\n";
             s += "id=" + std::to_string(current_) + "\n";
             s += "pairwise_cipher=NONE\ngroup_cipher=NONE\nkey_mgmt=NONE\n";
+            s += "freq=" + std::to_string(r_.host.freq) + "\nmode=station\n";
         }
         s += std::string("wpa_state=") + kStateNames[state_] + "\n";
         if (state_ == COMPLETED) s += "ip_address=10.0.2.15\n";
@@ -223,6 +224,31 @@ std::string Wpa::command(const std::string& cmd, const std::string& from) {
             s += line;
         }
         return s;
+    }
+    if (verb == "BSS") {
+        // 4.2 起框架不再送 SCAN_RESULTS，WifiNative.scanResults() 改送
+        // 「BSS RANGE=ALL MASK=0x1986」，WifiStateMachine.setScanResults()
+        // 只認 bssid=/freq=/level=/tsf=/flags=/ssid= 加 ==== 分隔的格式；
+        // 回 OK 會被解析成零個結果，設定頁永遠掃不到網路。
+        // 只有第一筆（RANGE=ALL／FIRST／0）是我們那台 AP，其餘回空。
+        std::string arg = word(cmd, 1);
+        if (!r_.host.online || !driver_) return "";
+        if (!(arg.empty() || arg == "RANGE=ALL" || arg == "FIRST" || arg == "0")) return "";
+        long long tsf = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+        char line[512];
+        snprintf(line, sizeof line,
+                 "bssid=%s\nfreq=%d\nlevel=%d\ntsf=%lld\nage=0\nflags=[ESS]\nssid=%s\n====\n",
+                 r_.host.bssid.c_str(), r_.host.freq, r_.host.rssi, tsf,
+                 clean(r_.host.ssid).c_str());
+        return line;
+    }
+    if (verb == "SIGNAL_POLL") {
+        char line[160];
+        snprintf(line, sizeof line, "RSSI=%d\nLINKSPEED=%d\nNOISE=9999\nFREQUENCY=%d\n",
+                 r_.host.rssi, r_.host.speed, r_.host.freq);
+        return line;
     }
     if (verb == "LIST_NETWORKS") {
         std::string s = "network id / ssid / bssid / flags\n";
@@ -324,13 +350,18 @@ std::string Wpa::command(const std::string& cmd, const std::string& from) {
             return line;
         }
         if (sub == "GETPOWER") return "powermode = 0\n";
-        if (sub == "STOP" && driver_) {
+        // 4.2 起框架的 DriverStarting／DriverStopping 狀態等
+        // CTRL-EVENT-DRIVER-STATE 事件才往下走（掃描、連線、DHCP 都在
+        // DriverStarted 之後）。ATTACH 時 driver_ 已先設 true，DRIVER START
+        // 若因「已啟動」不發事件，框架就卡在 DriverStarting 永遠不掃描。
+        // 所以 START／STOP 不論先前狀態一律回事件。
+        if (sub == "STOP") {
             driver_ = false;
             r_.loop.after(100, [this]() {
                 disconnect(true);
                 event("CTRL-EVENT-DRIVER-STATE STOPPED");
             });
-        } else if (sub == "START" && !driver_) {
+        } else if (sub == "START") {
             driver_ = true;
             r_.loop.after(100, [this]() {
                 event("CTRL-EVENT-DRIVER-STATE STARTED");
@@ -431,7 +462,10 @@ void Wpa::save() {
         logf("無法寫入 %s：%s", tmp.c_str(), strerror(errno));
         return;
     }
-    fputs("ctrl_interface=eth0\nupdate_config=1\n", f);
+    // ctrl_interface 是介面名（wpa_eth0 → eth0、wpa_wlan0 → wlan0）。
+    std::string iface = r_.cfg.wpaSocket;
+    if (iface.rfind("wpa_", 0) == 0) iface = iface.substr(4);
+    fprintf(f, "ctrl_interface=%s\nupdate_config=1\n", iface.c_str());
     for (auto& n : networks_) {
         fputs("network={\n", f);
         for (auto& [k, v] : n.vars) fprintf(f, "\t%s%s=%s\n", k == "rb_auto" ? "#" : "", k.c_str(), v.c_str());

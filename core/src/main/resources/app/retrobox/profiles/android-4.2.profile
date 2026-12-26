@@ -26,11 +26,11 @@ ril = 7
 socket = wpa_wlan0
 init += <<END
 
-service dhcpcd_wlan0 /system/bin/sh /system/etc/rb-dhcp.sh
+service dhcpcd_wlan0 /system/bin/sh /system/etc/rb-dhcp.sh wlan0
     disabled
     oneshot
 
-service iprenew_wlan0 /system/bin/sh /system/etc/rb-dhcp.sh
+service iprenew_wlan0 /system/bin/sh /system/etc/rb-dhcp.sh wlan0
     disabled
     oneshot
 
