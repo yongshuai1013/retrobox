@@ -57,6 +57,7 @@
 #include <sys/prctl.h>
 #include <sys/auxv.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/xattr.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -100,7 +101,7 @@ static unsigned int rb_cap_eff[2], rb_cap_perm[2], rb_cap_inh[2];
 static unsigned int rb_cap_bset[2], rb_cap_amb[2];
 static int rb_keepcaps;
 static int rb_trace_on;
-struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, res; };
+struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, res; uintptr_t pc, lr; char path[96]; };
 static struct rb_trace_ent rb_trace[1024];
 static volatile int rb_trace_pos;
 static volatile int rb_hstk_owner;   /* handler-stack lock (defined early: execve child clears it) */
@@ -645,6 +646,49 @@ static int rb_status_content(char *buf, size_t cap)
         name, (int)getpid(), v_uid, v_euid, v_uid, v_euid, v_gid, v_egid, v_sgid, v_egid);
 }
 
+
+/* Early-init fake files: native mode has no fwinit synthesising
+ * /proc, /sys/fs/selinux or /dev/kmsg the way the QEMU engine does,
+ * so 8.0 init's first probes (kmsg logging, cmdline, selinuxfs)
+ * hit ENOENT in the tree and it aborts before mounting anything.
+ * Answer those paths from here.  Returns length or -1. */
+static int rb_fake_content(const char *ag, char *buf, size_t cap)
+{
+    const char *c = NULL;
+    if (!strcmp(ag, "/dev/kmsg") || !strcmp(ag, "/dev/console"))
+        c = "";
+    else if (!strcmp(ag, "/proc/cmdline")) {
+        const char *cl = getenv("GUEST_CMDLINE");
+        return snprintf(buf, cap, "%s\n", cl ? cl : "androidboot.hardware=retrobox");
+    } else if (!strcmp(ag, "/proc/filesystems"))
+        c = "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n"
+            "nodev\tpipefs\nnodev\tsockfs\n\text4\n\tvfat\nnodev\tfuse\n"
+            "nodev\tselinuxfs\n";
+    else if (!strcmp(ag, "/proc/mounts") || !strcmp(ag, "/proc/self/mounts"))
+        c = "proc /proc proc rw,relatime 0 0\n"
+            "sysfs /sys sysfs rw,relatime 0 0\n"
+            "selinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n"
+            "tmpfs /dev tmpfs rw,relatime 0 0\n"
+            "/dev/block/system /system ext4 ro,relatime 0 0\n"
+            "/dev/block/data /data ext4 rw,relatime 0 0\n";
+    else if (!strcmp(ag, "/sys/fs/selinux/enforce") ||
+             !strcmp(ag, "/sys/fs/selinux/checkreqprot") ||
+             !strcmp(ag, "/sys/fs/selinux/mls") ||
+             !strcmp(ag, "/sys/fs/selinux/deny_unknown"))
+        c = "0\n";
+    else if (!strcmp(ag, "/sys/fs/selinux/policyvers"))
+        c = "30\n";
+    else if (!strncmp(ag, "/sys/fs/selinux/", 16))
+        c = "";
+    if (!c) return -1;
+    return snprintf(buf, cap, "%s", c);
+}
+static int rb_is_fake_path(const char *ag)
+{
+    char buf[8];
+    return ag && rb_fake_content(ag, buf, sizeof(buf)) >= 0;
+}
+
 /* ---------- syscall handler ---------- */
 
 /* ---------- virtual file ownership ----------
@@ -1010,6 +1054,24 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     rb_trace[trace_slot].a1 = r[1];
     rb_trace[trace_slot].a2 = r[2];
     rb_trace[trace_slot].res = 0;
+    rb_trace[trace_slot].pc = (uintptr_t)uc->uc_mcontext.pc;
+    rb_trace[trace_slot].lr = (uintptr_t)r[30];
+    rb_trace[trace_slot].path[0] = 0;
+    {
+        const char *tp = NULL;
+        switch (nr) {
+        case 56: case 48: case 79: case 291: case 35: case 34:
+        case 276: case 37: case 53: case 54: case 78:
+            tp = (const char *)(uintptr_t)r[1]; break;   /* *at family */
+        case 43: case 45: case 226: case 40: case 49:
+            tp = (const char *)(uintptr_t)r[0]; break;
+        default: break;
+        }
+        if (tp && ((uintptr_t)tp < RB_EXEC_HI ||
+                   ((uintptr_t)tp >= GUEST_BASE && (uintptr_t)tp < GUEST_END)))
+            snprintf(rb_trace[trace_slot].path,
+                     sizeof(rb_trace[trace_slot].path), "%s", tp);
+    }
 
     switch (nr) {
 #ifdef __NR_openat
@@ -1019,6 +1081,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
         int fd;
         long flags = r[2];
+        if (ag && rb_is_fake_path(ag)) {
+            char fbuf[1024];
+            int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
+            res = rb_fake_fd(fbuf, flen > 0 ? (size_t)flen : 0);
+            break;
+        }
         if (ag && (!strcmp(ag, "/dev/binder") || !strcmp(ag, "/dev/hwbinder") ||
                    !strcmp(ag, "/dev/vndbinder"))) {
             if (rb_binder_try_open(ag, &fd)) {
@@ -1136,7 +1204,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
         const char *host = NULL;
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
+        if (ag && rb_is_fake_path(ag)) {
+            struct stat *st = (struct stat *)(uintptr_t)r[2];
+            memset(st, 0, sizeof(*st));
+            st->st_mode = S_IFREG | 0644;
+            st->st_nlink = 1;
+            res = 0;
+        } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
             host = hpath;
         } else {
@@ -1177,7 +1251,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_faccessat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        if (ag && rb_is_fake_path(ag))
+            res = 0;
+        else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
             res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
         else
             res = HOST_CALL(__NR_faccessat, r[0], r[1], r[2], 0, 0, 0);
@@ -1917,7 +1993,19 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_statfs: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)(uintptr_t)r[0], gpath, sizeof(gpath));
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        if (ag && (!strcmp(ag, "/sys/fs/selinux") ||
+                   !strncmp(ag, "/sys/fs/selinux/", 16) ||
+                   !strcmp(ag, "/proc") || !strncmp(ag, "/proc/", 6) ||
+                   !strcmp(ag, "/sys") || !strncmp(ag, "/sys/", 5))) {
+            struct statfs *sf = (struct statfs *)(uintptr_t)r[1];
+            memset(sf, 0, sizeof(*sf));
+            sf->f_type = !strncmp(ag, "/sys/fs/selinux", 15)
+                             ? 0xf97cff8cL   /* SELINUX_MAGIC */
+                             : (!strncmp(ag, "/proc", 5) ? 0x9fa0L : 0x62656572L);
+            sf->f_bsize = 4096;
+            sf->f_namelen = 255;
+            res = 0;
+        } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
             res = HOST_CALL(__NR_statfs, (long)hpath, r[1], 0, 0, 0, 0);
         else
             res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
@@ -2580,6 +2668,10 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
     rb_puthex((uintptr_t)r[30]);
     rb_puts2(" sp=0x");
     rb_puthex((uintptr_t)uc->uc_mcontext.sp);
+    rb_puts2(" x0="); rb_puthex((uintptr_t)r[0]);
+    rb_puts2(" x1="); rb_puthex((uintptr_t)r[1]);
+    rb_puts2(" x2="); rb_puthex((uintptr_t)r[2]);
+    rb_puts2(" x8="); rb_puthex((uintptr_t)r[8]);
     rb_puts2("\nrbself: last traps:\n");
     {
         int ti, ttot = rb_trace_pos, tstart = ttot > 64 ? ttot - 64 : 0;
@@ -2591,6 +2683,9 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
             rb_puts2(" a1="); rb_puthex((uintptr_t)e->a1);
             rb_puts2(" a2="); rb_puthex((uintptr_t)e->a2);
             rb_puts2(" -> "); rb_puthex((uintptr_t)e->res);
+            rb_puts2(" pc="); rb_puthex(e->pc);
+            rb_puts2(" lr="); rb_puthex(e->lr);
+            if (e->path[0]) { rb_puts2(" path="); rb_puts2(e->path); }
             rb_puts2("\n");
         }
     }
