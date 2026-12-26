@@ -7,6 +7,8 @@
 //
 //   * insmod/rmmod WiFi 驅動：只改假的 /proc/modules；
 //   * 藍牙 HCI 原始 socket 與 HCIDEVUP 等 ioctl（libbluedroid 開關藍牙用）；
+//   * Bluedroid 的 HCI 傳輸節點（/dev/smd2、/dev/smd3、/dev/ttyHS0）
+//     改接假 HCI 控制器，回答 stack 啟動要的指令，讓 adapter 到 ON；
 //   * L2CAP／SCO／RFCOMM socket 的替身（免得耳機服務不停重試）；
 //   * 路由／介面設定 ioctl 回報成功但不碰主機；
 //   * 客體「沒有網路」時擋掉對外連線，讓關閉 WiFi 與行動數據真的斷網。
@@ -17,8 +19,10 @@
 #include "user-internals.h"
 
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 
 #include "rb_net.h"
@@ -215,6 +219,7 @@ typedef struct {
 
 static RbFdSet hci_fds;    /* HCI 原始 socket（eventfd） */
 static RbFdSet link_fds;   /* L2CAP／SCO／RFCOMM（AF_UNIX 替身） */
+static RbFdSet transport_fds; /* Bluedroid HCI 傳輸（假控制器，見 rb_bt_open） */
 
 static bool owns(const RbFdSet *set, int fd)
 {
@@ -321,6 +326,11 @@ void rb_bt_close(int fd)
     if (owns(&link_fds, fd)) {
         qatomic_and(&link_fds.bits[fd / 32], ~(1u << (fd % 32)));
     }
+    if (owns(&transport_fds, fd)) {
+        /* 只清登記：socketpair 另一端由假控制器執行緒持有，客體端
+         * 關閉後它讀到 EOF 自己收尾，這裡不能替它 close。 */
+        qatomic_and(&transport_fds.bits[fd / 32], ~(1u << (fd % 32)));
+    }
 }
 
 /* ---------------------------------------------------------------- 藍牙 HCI */
@@ -344,6 +354,27 @@ bool rb_hci_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
 {
     int nr = cmd & 0xff;
 
+    if (owns(&transport_fds, fd)) {
+        /* 假傳輸是 socketpair，不是 tty／SMD：vendor lib 開 UART 後的
+         * termios、modem 線、時鐘 ioctl 一律回成功（查詢類填 0），
+         * 不然它在 USERIAL_OPEN 就判定硬體不存在。 */
+        *ret = 0;
+        if (cmd == 0x5401) {            /* TCGETS：kernel termios 36 位元組 */
+            uint8_t *t = lock_user(VERIFY_WRITE, arg, 36, 0);
+
+            if (!t) {
+                *ret = -TARGET_EFAULT;
+            } else {
+                memset(t, 0, 36);
+                unlock_user(t, arg, 36);
+            }
+        } else if (cmd == 0x5415 || cmd == 0x541B) { /* TIOCMGET／FIONREAD */
+            if (put_user_u32(0, arg)) {
+                *ret = -TARGET_EFAULT;
+            }
+        }
+        return true;
+    }
     if (((cmd >> 8) & 0xff) != 'H' || !owns(&hci_fds, fd)) {
         return false;
     }
@@ -378,6 +409,363 @@ bool rb_hci_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
         unlock_user(dl, arg, 12);
     }
     /* HCIDEVUP / HCIDEVDOWN / HCIDEVRESET 等：直接成功。 */
+    return true;
+}
+
+/* -------------------------------------------------- Bluedroid 假 HCI 傳輸 */
+
+/*
+ * 4.2 起的 Bluedroid 不走核心 HCI socket：stack 經原廠 libbt-vendor
+ * 開傳輸節點直接講 HCI。Qualcomm SMD 世代（Nexus 4）是 MCT 雙通道：
+ * /dev/smd2 講 command/event、/dev/smd3 講 ACL，封包不帶 H4 型別
+ * 位元組；UART 世代（/dev/ttyHS0）是 H4，型別位元組 0x01/0x02/0x03
+ * 在前、event 以 0x04 回。客體沒有這顆晶片，節點不存在時
+ * USERIAL_OPEN 直接失敗，preload 等滿 3 秒逾時，adapter 回 OFF。
+ *
+ * 這裡把節點改接一對 socketpair，另一端由一條只做主機 I/O 的執行緒
+ * 扮演控制器：stack 啟動序列送的指令（Reset、讀版本／功能／位址／
+ * buffer 大小、寫 scan enable 等）逐一回 Command Complete，讀取類
+ * 帶齊 stack 會解析的回傳參數，adapter 才走得到 ON。掃描回空結果
+ * （Inquiry 直接 Complete、無裝置），連線類指令回 Command
+ * Disallowed——假形狀夠開關與顯示，不假裝能配對。ACL 通道只排水，
+ * 沒有對端就不會有資料進來。
+ */
+typedef enum {
+    RB_HCI_MCT_CMD,
+    RB_HCI_MCT_ACL,
+    RB_HCI_H4,
+} RbHciMode;
+
+typedef struct {
+    int fd;
+    RbHciMode mode;
+    uint8_t name[248];
+    uint8_t cod[3];
+    uint8_t scan_enable;
+} RbHciConn;
+
+static bool hci_write_all(int fd, const uint8_t *buf, int len)
+{
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        buf += n;
+        len -= n;
+    }
+    return true;
+}
+
+static bool hci_send_evt(RbHciConn *c, uint8_t code,
+                         const uint8_t *params, int len)
+{
+    uint8_t buf[4 + 255];
+    int n = 0;
+
+    if (c->mode == RB_HCI_H4) {
+        buf[n++] = 0x04;
+    }
+    buf[n++] = code;
+    buf[n++] = len;
+    memcpy(buf + n, params, len);
+    return hci_write_all(c->fd, buf, n + len);
+}
+
+/*
+ * Command Complete 的回傳參數（status 之後的部分）。只列 stack 啟動
+ * 時會解析長度／內容的讀取類指令；其餘指令回 status 加 16 位元組 0，
+ * 解析端讀到的都是合法的零值，不會吃到未初始化的緩衝。
+ */
+static int hci_reply_params(RbHciConn *c, uint16_t opcode,
+                            const uint8_t *req, int req_len, uint8_t *out)
+{
+    static const uint8_t features[8] = {
+        0xFF, 0xFF, 0xFF, 0xFE, 0xDB, 0xFF, 0x7B, 0x87
+    };
+
+    memset(out, 0, 16);
+    switch (opcode) {
+    case 0x1001: /* Read Local Version：HCI 4.0、Qualcomm (0x001D) */
+        out[0] = 6;
+        out[3] = 6;
+        out[4] = 0x1D;
+        return 8;
+    case 0x1002: /* Read Local Supported Commands */
+        memset(out, 0xFF, 64);
+        return 64;
+    case 0x1003: /* Read Local Supported Features */
+        memcpy(out, features, 8);
+        return 8;
+    case 0x1004: /* Read Local Extended Features */
+        out[0] = req_len > 0 ? req[0] : 0;
+        out[1] = 1;                     /* max_page */
+        if (out[0] == 0) {
+            memcpy(out + 2, features, 8);
+        } else {
+            out[2] = 0x07;              /* SSP host／LE host／同時使用 */
+        }
+        return 10;
+    case 0x1005: /* Read Buffer Size：ACL 1021、SCO 64 */
+        out[0] = 0xFD;
+        out[1] = 0x03;
+        out[2] = 64;
+        out[3] = 8;
+        out[5] = 1;
+        return 7;
+    case 0x1009: /* Read BD Addr */
+        local_bdaddr(out);
+        return 6;
+    case 0x0C14: /* Read Local Name */
+        memcpy(out, c->name, 248);
+        return 248;
+    case 0x0C15: /* Read Connection Accept Timeout */
+        out[0] = 0x40;
+        out[1] = 0x1F;
+        return 2;
+    case 0x0C19: /* Read Scan Enable */
+        out[0] = c->scan_enable;
+        return 1;
+    case 0x0C1B: /* Read Page Timeout */
+        out[1] = 0x20;
+        return 2;
+    case 0x0C23: /* Read Class of Device */
+        memcpy(out, c->cod, 3);
+        return 3;
+    case 0x0C25: /* Read Voice Setting：CVSD */
+        out[0] = 0x60;
+        return 2;
+    case 0x0C2D: /* Read Number Of Supported IAC */
+        out[0] = 1;
+        return 1;
+    case 0x0C38: /* Read Current IAC LAP：GIAC */
+        out[0] = 1;
+        out[1] = 0x33;
+        out[2] = 0x8B;
+        out[3] = 0x9E;
+        return 4;
+    case 0x0C44: /* Read Inquiry Mode：extended */
+        out[0] = 2;
+        return 1;
+    case 0x0C51: /* Read Extended Inquiry Response */
+        memset(out, 0, 241);
+        return 241;
+    case 0x0C5C: /* Read Local OOB Data */
+        memset(out, 0, 32);
+        return 32;
+    case 0x0C6B: /* Read LE Host Supported */
+        out[0] = 1;
+        out[1] = 1;
+        return 2;
+    case 0x2002: /* LE Read Buffer Size（postload 內部指令會解析） */
+        out[0] = 0xFD;
+        out[1] = 0x03;
+        out[2] = 8;
+        return 3;
+    case 0x2003: /* LE Read Local Supported Features */
+        out[0] = 0x1F;
+        return 8;
+    case 0x200F: /* LE Read White List Size */
+        out[0] = 8;
+        return 1;
+    case 0x201C: /* LE Read Supported States */
+        memset(out, 0xFF, 5);
+        out[5] = 0x1F;
+        return 8;
+    case 0x080C: /* Read Link Policy Settings */
+    case 0x080E: /* Read Default Link Policy Settings */
+        out[0] = 0x0F;
+        return 2;
+    case 0x0C4A: /* Read AFH Channel Assessment Mode */
+    case 0x0C5A: /* Read Simple Pairing Mode */
+        out[0] = 1;
+        return 1;
+    case 0x0C42: /* Read Page Scan Period Mode */
+    case 0x0C46: /* Read Page Scan Mode */
+    case 0x0C4B: /* Read Inquiry Scan Type */
+    case 0x0C4F: /* Read Page Scan Type */
+    case 0x0C58: /* Read Inquiry Response TX Power */
+    case 0x2007: /* LE Read Advertising Channel TX Power */
+        return 1;
+    default:
+        return 16;
+    }
+}
+
+static bool hci_handle_cmd(RbHciConn *c, uint16_t opcode,
+                           const uint8_t *req, int req_len)
+{
+    uint8_t params[4 + 248];
+    int n;
+
+    /* 寫入類先存起來，之後的讀取才回得出一一致的值。 */
+    if (opcode == 0x0C13) {             /* Write Local Name */
+        memset(c->name, 0, sizeof(c->name));
+        memcpy(c->name, req, MIN(req_len, (int)sizeof(c->name)));
+    } else if (opcode == 0x0C24 && req_len >= 3) { /* Write Class of Device */
+        memcpy(c->cod, req, 3);
+    } else if (opcode == 0x0C1A && req_len >= 1) { /* Write Scan Enable */
+        c->scan_enable = req[0];
+    }
+
+    if (opcode == 0x0401) {
+        /* Inquiry：Command Status 後立刻 Inquiry Complete，零裝置。
+         * 掃描形狀完整（開始→結束），只是永遠找不到東西。 */
+        uint8_t st[4] = { 0, 1, opcode & 0xFF, opcode >> 8 };
+        uint8_t done = 0;
+
+        return hci_send_evt(c, 0x0F, st, 4) &&
+               hci_send_evt(c, 0x01, &done, 1);
+    }
+    if (opcode == 0x0405 || opcode == 0x0409 || opcode == 0x040A ||
+        opcode == 0x0419 || opcode == 0x200D) {
+        /* Create/Accept/Reject Connection、Remote Name Request、
+         * LE Create Connection：沒有射頻就誠實拒絕，不假裝連上。 */
+        uint8_t st[4] = { 0x0C, 1, opcode & 0xFF, opcode >> 8 };
+
+        return hci_send_evt(c, 0x0F, st, 4);
+    }
+    params[0] = 1;                      /* Num_HCI_Command_Packets */
+    params[1] = opcode & 0xFF;
+    params[2] = opcode >> 8;
+    params[3] = 0;                      /* status */
+    n = hci_reply_params(c, opcode, req, req_len, params + 4);
+    return hci_send_evt(c, 0x0E, params, 4 + n);
+}
+
+static void *hci_thread(void *arg)
+{
+    RbHciConn *c = arg;
+    uint8_t buf[8192];
+    int have = 0;
+
+    if (c->mode == RB_HCI_MCT_ACL) {
+        /* ACL 通道只排水：沒有對端，stack 寫什麼都丟棄，
+         * 不排水會在緩衝滿時把 stack 的寫入堵住。 */
+        while (read(c->fd, buf, sizeof(buf)) > 0) {
+        }
+        goto out;
+    }
+    for (;;) {
+        int total = -1, hdr = 0;
+        uint16_t opcode = 0;
+        const uint8_t *req = NULL;
+        int req_len = 0;
+
+        if (c->mode == RB_HCI_MCT_CMD) {
+            if (have >= 3) {
+                hdr = 3;
+                total = 3 + buf[2];
+                opcode = buf[0] | buf[1] << 8;
+                req = buf + 3;
+                req_len = buf[2];
+            }
+        } else if (have >= 1) {         /* H4 */
+            if (buf[0] == 0x01 && have >= 4) {
+                hdr = 4;
+                total = 4 + buf[3];
+                opcode = buf[1] | buf[2] << 8;
+                req = buf + 4;
+                req_len = buf[3];
+            } else if (buf[0] == 0x02 && have >= 5) {
+                total = 5 + (buf[3] | buf[4] << 8); /* ACL：丟棄 */
+            } else if (buf[0] == 0x03 && have >= 4) {
+                total = 4 + buf[3];                 /* SCO：丟棄 */
+            } else if (buf[0] != 0x01 && buf[0] != 0x02 && buf[0] != 0x03) {
+                total = 1;                          /* 對不齊：丟一位元組重同步 */
+            }
+        }
+        if (total > 0 && have >= total) {
+            bool ok = hdr == 0 ||
+                      hci_handle_cmd(c, opcode, req, req_len);
+
+            memmove(buf, buf + total, have - total);
+            have -= total;
+            if (!ok) {
+                break;
+            }
+            continue;
+        }
+        if (have == (int)sizeof(buf)) {
+            break;                      /* 不該發生：指令上限 258 位元組 */
+        }
+        {
+            ssize_t n = read(c->fd, buf + have, sizeof(buf) - have);
+
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                break;                  /* 客體關閉傳輸（關藍牙／行程結束） */
+            }
+            have += n;
+        }
+    }
+out:
+    close(c->fd);
+    free(c);
+    return NULL;
+}
+
+bool rb_bt_open(const char *path, int flags, int *ret)
+{
+    const char *on = getenv("GUEST_HCI");
+    RbHciMode mode;
+    RbHciConn *conn;
+    pthread_t th;
+    int sv[2];
+
+    if (!path || !on || *on != '1') {
+        return false;
+    }
+    if (!strcmp(path, "/dev/smd2")) {
+        mode = RB_HCI_MCT_CMD;
+    } else if (!strcmp(path, "/dev/smd3")) {
+        mode = RB_HCI_MCT_ACL;
+    } else if (!strcmp(path, "/dev/ttyHS0")) {
+        mode = RB_HCI_H4;
+    } else {
+        return false;
+    }
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
+        *ret = -TARGET_ENODEV;
+        return true;
+    }
+    conn = calloc(1, sizeof(*conn));
+    if (!conn) {
+        close(sv[0]);
+        close(sv[1]);
+        *ret = -TARGET_ENODEV;
+        return true;
+    }
+    conn->fd = sv[1];
+    conn->mode = mode;
+    memcpy(conn->name, "RetroBox", 9);
+    conn->cod[0] = 0x0C;
+    conn->cod[1] = 0x02;
+    conn->cod[2] = 0x5A;
+    if (pthread_create(&th, NULL, hci_thread, conn) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        free(conn);
+        *ret = -TARGET_ENODEV;
+        return true;
+    }
+    pthread_detach(th);
+    if (flags & O_NONBLOCK) {
+        fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+    }
+    if (!(flags & O_CLOEXEC)) {
+        fcntl(sv[0], F_SETFD, 0);
+    }
+    if (sv[0] < RB_BT_MAXFD) {
+        qatomic_or(&transport_fds.bits[sv[0] / 32], 1u << (sv[0] % 32));
+    }
+    *ret = sv[0];
     return true;
 }
 

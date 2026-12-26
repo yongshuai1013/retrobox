@@ -1,7 +1,9 @@
 # 藍牙啟動方式：Bluedroid（Android 4.2 起），客體 bluetooth.default HAL
-# 經 HCI socket 連引擎（GUEST_HCI，rb_net.c 已代答 hci0），不走 BlueZ／D-Bus。
-# 形狀照 2.3 的 bluetooth-bluez 對照移過來：模式標記＋init 種目錄，
-# 讓設定頁藍牙開關有 adapter 可綁、不閃退；VPN 目錄一併種好。
+# ＋原廠 libbt-vendor，HCI 傳輸由引擎代答（GUEST_HCI，rb_net.c 的假
+# HCI 控制器：/dev/smd2＋/dev/smd3 的 MCT 形狀、/dev/ttyHS0 的 H4
+# 形狀），不走 BlueZ／D-Bus。形狀照 2.3 的 bluetooth-bluez 對照移
+# 過來：模式標記＋init 種目錄，讓設定頁藍牙開關有 adapter 可綁、
+# 不閃退；VPN 目錄一併種好。
 
 [bluetooth]
 mode = bluedroid
@@ -11,6 +13,20 @@ on boot
     mkdir /data/misc/bluetooth 0770 bluetooth bluetooth
     mkdir /data/misc/vpn 0770 system system
     mkdir /data/misc/keystore 0770 keystore keystore
+
+# vendor lib（Qualcomm／Broadcom 世代皆然）開藍牙時 setprop
+# bluetooth.hciattach=true，原廠 init.<hardware>.rc 的觸發器會起
+# hciattach 服務下載韌體、完事 setprop bluetooth.status on，vendor
+# lib 輪詢這個屬性才肯回 fwcfg 成功。客體 ro.hardware=retrobox，
+# 原廠 rc 不會被 import，觸發器不存在：屬性設了沒人接，preload
+# 等滿 3 秒逾時，adapter 11->10 回到 OFF。假控制器不需要韌體
+# 下載，這裡直接代答 status；關閉時 vendor 設 hciattach=false，
+# 同步把 status 打回 off，下次開啟才不會讀到上一輪的 on。
+on property:bluetooth.hciattach=true
+    setprop bluetooth.status on
+
+on property:bluetooth.hciattach=false
+    setprop bluetooth.status off
 END
 
 [system]

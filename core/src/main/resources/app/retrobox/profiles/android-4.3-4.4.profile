@@ -1,5 +1,5 @@
 # Android 4.3–4.4（Jelly Bean、KitKat，API 18–20）
-# 4.2 起藍牙換成 Bluedroid（不走 BlueZ／D-Bus），走 HCI socket 代答。
+# 4.2 起藍牙換成 Bluedroid（不走 BlueZ／D-Bus），HCI 傳輸由引擎假控制器代答。
 include common
 include wifi-wpa-eth0
 include wifi-wpa-wlan0

@@ -11,7 +11,7 @@
 | `wifi-wpa-wlan0.profile` | Wi-Fi 介面 wlan0（4.2 起）：在 eth0 片段之後 include，蓋掉 socket 名稱並補 dhcpcd_wlan0 等服務 |
 | `telephony.profile` | 行動網路：radiod 扮演 rild、測試 SIM 與 APN |
 | `bluetooth-bluez.profile` | 藍牙：BlueZ（4.1 以前） |
-| `bluetooth-bluedroid.profile` | 藍牙：Bluedroid（4.2 起，HCI socket 代答） |
+| `bluetooth-bluedroid.profile` | 藍牙：Bluedroid（4.2 起，引擎假 HCI 控制器代答） |
 | `dalvik-heap.profile` | Dalvik／ART 堆大小預設值（2.0 起） |
 | `external-storage.profile` | `EXTERNAL_STORAGE` 環境變數（4.2 起 framework 直接讀它） |
 | `external-storage-vold.profile` | `/fstab.<ro.hardware>`：vold 的磁碟區清單（4.3–5.x） |

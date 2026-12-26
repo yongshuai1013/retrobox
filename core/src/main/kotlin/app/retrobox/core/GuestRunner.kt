@@ -169,6 +169,23 @@ class GuestRunner(
         pb.redirectErrorStream(true)
         pb.environment().clear()
         pb.environment().putAll(environment())
+        if (config.nativeMode && !config.recoveryMode && info.sdk in 26..27) {
+            // Android 8.0/8.1 init 的階段分流看環境變數、不是 argv：
+            // is_first_stage = (getenv("INIT_SECOND_STAGE") == nullptr)。
+            // 第一階段做完 mount/early_mount 後 setenv 再 execv(argv[0])
+            // 自我重執行進第二階段（--second-stage 是後來版本的形狀，
+            // 傳了 8.0 也不認）。原生路不給這個變數的話，init 會在被
+            // 看守的那個行程裡跑第一階段：early_mount 失敗走 panic()
+            // -> reboot syscall -> rbself exit_group(0)，或自我 execve
+            // 被 rbself fork-on-exec 換成子行程、父行程 exit(0)——兩種
+            // 死法在外面看都是「init 結束（0）」、服務零拉起（2026-12-27
+            // diag 0037）。第一階段的實事原生路都已模擬好：prepareRuntime
+            // 種 dev/socket 與 proc、rbself 假 mount/kmsg/selinuxfs 並種
+            // property area、/system 與 /vendor 本來就在樹裡，所以直接
+            // 以第二階段形狀啟動就是原生路的第一階段等價物；第二階段
+            // 自己會 unsetenv，不漏給服務。QEMU 路第一階段跑得通，不動。
+            pb.environment()["INIT_SECOND_STAGE"] = "true"
+        }
         val p = pb.start()
         p.outputStream.close()
         init = p
@@ -956,7 +973,9 @@ class GuestRunner(
 
     /** 結束這套客體的所有行程（其他正在執行的客體不受影響）。 */
     fun killAll() {
-        val names = setOfNotNull(config.qemu.name, config.qemu64?.name, config.binderd.name, config.radiod?.name, config.gpu?.renderer?.name)
+        // nativeRunner 也要列：原生客體行程全是 librbself.so，漏了它
+        // stop()/monitor 收尾時原生行程成孤兒繼續跑（還握著 init.out 管道）。
+        val names = setOfNotNull(config.qemu.name, config.qemu64?.name, config.binderd.name, config.radiod?.name, config.gpu?.renderer?.name, config.nativeRunner?.name)
         GuestProcesses.kill(sys, names, listOf(paths))
     }
 

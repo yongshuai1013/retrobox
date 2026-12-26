@@ -25,6 +25,12 @@ bool rb_net_ioctl(int cmd, abi_long arg, abi_long *ret);
  */
 int rb_bt_socket(int domain, int type, int protocol);
 bool rb_hci_ioctl(int fd, int cmd, abi_long arg, abi_long *ret);
+/*
+ * Bluedroid 的 HCI 傳輸節點（/dev/smd2、/dev/smd3、/dev/ttyHS0）：
+ * 改接引擎的假 HCI 控制器（rb_net.c）。*ret 是 fd 或負的 target errno。
+ * 回傳 true 表示已處理；沒設 GUEST_HCI 時回傳 false，照原本路徑走。
+ */
+bool rb_bt_open(const char *path, int flags, int *ret);
 /* 以下回傳 true 表示 fd 是替身，結果放在 *ret。 */
 bool rb_bt_bind(int fd, abi_long *ret);
 bool rb_bt_connect(int fd, abi_long *ret);

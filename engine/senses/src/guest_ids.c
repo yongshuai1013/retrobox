@@ -351,29 +351,37 @@ static void ids_init(void)
 static void creds_publish_locked(void)
 {
     const char *dir = getenv("GUEST_CREDS");
-    char path[PATH_MAX];
+    char path[PATH_MAX], tmp[PATH_MAX];
     char buf[64];
     int fd, n;
 
     if (!dir || !*dir) {
         return;
     }
-    if (snprintf(path, sizeof path, "%s/%d", dir, (int)getpid()) >= (int)sizeof path) {
+    if (snprintf(path, sizeof path, "%s/%d", dir, (int)getpid()) >= (int)sizeof path ||
+        snprintf(tmp, sizeof tmp, "%s/.%d.tmp", dir, (int)getpid()) >= (int)sizeof tmp) {
         return;
     }
     /*
-     * ⚠️ Пишем целиком и с нуля: файл читают другие процессы в любой момент,
-     * а запись короче прежней оставила бы хвост от старой личности.
+     * ⚠️ 先寫暫存檔再 rename 換上：檔案隨時被鄰居讀，O_TRUNC 直寫會讓讀者
+     * 看到空檔／半截（peercred 退回宿主 uid，見 guest_ids_child_env 的
+     * dhcp.* 案例），短寫還會留下舊身分的尾巴。rename 同目錄原子換檔，
+     * 讀者只會看到完整的舊檔或新檔。
      */
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         return;
     }
     n = snprintf(buf, sizeof buf, "%d %d\n", (int)C.euid, (int)C.egid);
     if (write(fd, buf, n) != n) {
-        /* Молча: это вспомогательные сведения, а не работа гостя. */
+        close(fd);
+        unlink(tmp);
+        return;
     }
-    close(fd);
+    if (close(fd) != 0 || rename(tmp, path) != 0) {
+        /* Молча: это вспомогательные сведения, а не работа гостя. */
+        unlink(tmp);
+    }
 }
 
 int guest_ids_peercred(int pid, int *uid, int *gid)
@@ -432,12 +440,22 @@ int guest_ids_child_env(const char *guest_path, char out[][GUEST_IDS_ENV_LEN], i
         return 0;
     }
     /*
-     * ⚠️ Только чтение модели: ENTER()/LEAVE() здесь не годятся — LEAVE()
-     * переписывает файл личности (O_TRUNC + write) на каждый execve, и сосед,
-     * читающий его в этот миг, увидел бы пустой файл. Берём замок без публикации.
+     * ★ execve 前先把身分按「本 pid」發布出去（creds_publish_locked）。
+     * fork 出來的子行程 pid 是新的，GUEST_CREDS 裡沒有它的檔案；execve 後
+     * 新 qemu 的 ids_init 是懶觸發的，短命程式可能從未呼叫 getuid 就先連上
+     * 鄰居——4.4 的 rb-dhcp.sh 就是這樣：sh fork+exec 的 setprop 直接連
+     * property_service，init 的 SO_PEERCRED 查不到檔案、退回宿主 app uid
+     * （真機 12778），dhcp.wlan0.* 八屬性被 check_perms 全拒（只放行
+     * uid 0／AID_SYSTEM／AID_DHCP），NetUtils 等不到 result 逾時。
+     * execve 不換 pid，此刻發布的身分正是新程式的身分（與下面送出的
+     * GUEST_EUID/GUEST_EGID 同一份模型）。發布走 rename 原子換檔，
+     * 鄰居同時讀也不會看到空檔，所以舊的「怕讀到半截而不發布」不再成立。
+     * ENTER()/LEAVE() 仍不用：LEAVE 會在每次 execve 重複發布同一份，
+     * 這裡持鎖發布一次即可。
      */
     ids_init();
     qemu_mutex_lock(&lock);
+    creds_publish_locked();
     groups[0] = '\0';
     for (i = 0; i < C.ngroups; i++) {
         int w = snprintf(groups + off, sizeof groups - off, "%s%u",

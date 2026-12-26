@@ -202,7 +202,7 @@ RetroBox: WiFi／行動數據／藍牙／VPN 需要的掛勾（實作在 engine/
      ie = ioctl_entries;
      for(;;) {
          if (ie->target_cmd == 0) {
-@@ -9596,6 +9683,15 @@
+@@ -9596,6 +9683,24 @@
       * виде: на телефоне он существует, и гостевой ProcessState начинал
       * говорить с ним 32-битными структурами.
       */
@@ -212,6 +212,15 @@ RetroBox: WiFi／行動數據／藍牙／VPN 需要的掛勾（實作在 engine/
 +
 +        if (rb_vpn_open(fname, flags, &vfd)) {
 +            return vfd;
++        }
++    }
++
++    /* Bluedroid 的 HCI 傳輸節點：改接假 HCI 控制器（engine/rb/rb_net.c）。 */
++    {
++        int bfd;
++
++        if (rb_bt_open(fname, flags, &bfd)) {
++            return bfd;
 +        }
 +    }
 +

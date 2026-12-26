@@ -2811,6 +2811,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_arena_next = ARENA_START;
             rb_stack_next = STACK_START;
             if (!rb_load_program(hpath, &img)) {
+                rb_log("execve %s: child load failed -> exit_group(127)", ag);
                 HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
                 _exit(127);
             }
@@ -2835,7 +2836,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             goto done;         /* sigreturn in the child */
         }
         if (pid > 0) {
-            /* parent thread: the child is the new program now */
+            /* parent thread: the child is the new program now.
+             * Log it: if this was the monitored /init self-exec
+             * (first->second stage), the host sees "init exit(0)"
+             * while the real init continues as the orphan child —
+             * indistinguishable from a clean return without this. */
+            rb_log("execve %s forked child pid=%ld; parent pid=%d exiting(0)",
+                   ag, pid, (int)getpid());
             HOST_CALL(__NR_exit, 0, 0, 0, 0, 0, 0);
             _exit(70);
         }
@@ -3556,6 +3563,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_reboot
     case __NR_reboot:
+        /* Guest panic()/security_failure()/poweroff all land here
+         * (android_reboot -> reboot syscall).  Log before dying:
+         * silently exit_group(0)-ing made an 8.0 first-stage
+         * early_mount panic look exactly like init returning 0. */
+        rb_log("reboot: cmd=%lx arg=%p -> exit_group(0) "
+               "(guest panic/security_failure/poweroff, not a clean return)",
+               (unsigned long)r[2], (void *)(uintptr_t)r[3]);
         HOST_CALL(__NR_exit_group, 0, 0, 0, 0, 0, 0);
         _exit(0);
         break;
@@ -4907,10 +4921,18 @@ int main(int argc, char **argv, char **envp)
             rb_log("rlimit: nofile cur=%lu max=%lu",
                    (unsigned long)rl.rlim_cur, (unsigned long)rl.rlim_max);
     }
-    rb_log("rbself: entering guest entry=%lx interp=%d sp=%lx argc=%d "
-           "host_tpidr=%lx guest_tpidr=0",
-           (unsigned long)img.entry, img.has_interp, (unsigned long)sp, guest_argc,
-           (unsigned long)rb_host_tpidr);
+    {
+        /* guest_envp is the host env verbatim, so getenv answers for
+         * the guest too.  8.0/8.1 init picks first vs second stage
+         * on this variable alone; log it so a diag shows which stage
+         * shape the guest was actually launched in. */
+        const char *iss = getenv("INIT_SECOND_STAGE");
+        rb_log("rbself: entering guest entry=%lx interp=%d sp=%lx argc=%d "
+               "INIT_SECOND_STAGE=%s host_tpidr=%lx guest_tpidr=0",
+               (unsigned long)img.entry, img.has_interp, (unsigned long)sp,
+               guest_argc, iss ? iss : "(null)",
+               (unsigned long)rb_host_tpidr);
+    }
     {
         uintptr_t entry = img.has_interp ? img.interp_entry : img.entry;
         void *argvp = (void *)(sp + sizeof(uintptr_t));
