@@ -29,7 +29,9 @@ BufferData::BufferData(GLsizeiptr size, void * data) : m_size(size)
 /**** ProgramData ****/
 ProgramData::ProgramData() : m_numIndexes(0),
                              m_initialized(false),
-                             m_locShiftWAR(false)
+                             m_locShiftWAR(false),
+                             m_activeAttribMask(0),
+                             m_activeAttribsKnown(false)
 {
     m_Indexes = NULL;
 }
@@ -41,6 +43,31 @@ void ProgramData::initProgramData(GLuint numIndexes)
     delete[] m_Indexes;
     m_Indexes = new IndexInfo[numIndexes];
     m_locShiftWAR = false;
+    // A (re)link invalidates the cached active attribs until the
+    // linker path re-queries them.
+    m_activeAttribMask = 0;
+    m_activeAttribsKnown = false;
+}
+
+void ProgramData::setActiveAttribs(unsigned long long mask)
+{
+    m_activeAttribMask = mask;
+    m_activeAttribsKnown = true;
+}
+
+void ProgramData::clearActiveAttribs()
+{
+    m_activeAttribMask = 0;
+    m_activeAttribsKnown = false;
+}
+
+bool ProgramData::getActiveAttribs(unsigned long long* mask) const
+{
+    if (!m_activeAttribsKnown)
+        return false;
+    if (mask)
+        *mask = m_activeAttribMask;
+    return true;
 }
 
 bool ProgramData::isInitialized()
@@ -169,9 +196,16 @@ GLint ProgramData::getNextSamplerUniform(GLint index, GLint* val, GLenum* target
 bool ProgramData::setSamplerUniform(GLint appLoc, GLint val, GLenum* target)
 {
     for (GLuint i = 0; i < m_numIndexes; i++) {
-        GLint elemIndex = appLoc - m_Indexes[i].appBase;
+        // appLoc is in app space: appBase only when the location
+        // WAR is shifting locations, host base otherwise.  The type
+        // check also compared against GL_TEXTURE_2D (0x0DE1) instead
+        // of GL_SAMPLER_2D (0x8B5E), so this never matched and a
+        // glUniform1i sampler-unit change never updated the host
+        // texture binding for the new unit.
+        GLint elemIndex = appLoc - (m_locShiftWAR
+                ? m_Indexes[i].appBase : m_Indexes[i].base);
         if (elemIndex >= 0 && elemIndex < m_Indexes[i].size) {
-            if (m_Indexes[i].type == GL_TEXTURE_2D) {
+            if (m_Indexes[i].type == GL_SAMPLER_2D) {
                 m_Indexes[i].samplerValue = val;
                 if (target) {
                     if (m_Indexes[i].flags & INDEX_FLAG_SAMPLER_EXTERNAL) {
@@ -420,6 +454,31 @@ bool GLSharedGroup::setSamplerUniform(GLuint program, GLint appLoc, GLint val, G
     android::AutoMutex _lock(m_lock);
     ProgramData* pData = m_programs.valueFor(program);
     return pData ? pData->setSamplerUniform(appLoc, val, target) : false;
+}
+
+void GLSharedGroup::setProgramActiveAttribs(GLuint program,
+        unsigned long long mask)
+{
+    android::AutoMutex _lock(m_lock);
+    ProgramData* pData = m_programs.valueFor(program);
+    if (pData)
+        pData->setActiveAttribs(mask);
+}
+
+void GLSharedGroup::clearProgramActiveAttribs(GLuint program)
+{
+    android::AutoMutex _lock(m_lock);
+    ProgramData* pData = m_programs.valueFor(program);
+    if (pData)
+        pData->clearActiveAttribs();
+}
+
+bool GLSharedGroup::getProgramActiveAttribs(GLuint program,
+        unsigned long long* mask) const
+{
+    android::AutoMutex _lock(m_lock);
+    ProgramData* pData = m_programs.valueFor(program);
+    return pData ? pData->getActiveAttribs(mask) : false;
 }
 
 bool GLSharedGroup::addShaderData(GLuint shader)

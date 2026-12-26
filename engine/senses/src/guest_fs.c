@@ -81,9 +81,15 @@ void guest_twrp_log(const char *fmt, ...)
         return;
     }
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    n = snprintf(line, sizeof line, "%lld.%03lld pid=%d ",
+    /*
+     * tid 一併入誌（宿主 tid，客體執行緒在 linux-user 各自一條宿主
+     * 執行緒）：TWRP 有分區掃描等背景執行緒，2026-12-26 diag 尾段
+     * 連續 8 次 close fd=5 分不清是主執行緒在載 splash 資源、還是
+     * 背景執行緒反覆 open/close 同一 fd 號。pid 分不出來，tid 可以。
+     */
+    n = snprintf(line, sizeof line, "%lld.%03lld pid=%d tid=%d ",
                  (long long)ts.tv_sec, (long long)(ts.tv_nsec / 1000000),
-                 (int)getpid());
+                 (int)getpid(), (int)syscall(SYS_gettid));
     if (n < 0 || n >= (int)sizeof line) {
         return;
     }
@@ -104,14 +110,19 @@ void guest_twrp_log(const char *fmt, ...)
     }
 }
 
-/* Пути, по которым видно загрузку темы TWRP по одному предмету за раз. */
-static void twrp_log_open(const char *gpath, int flags)
+/*
+ * RetroBox TWRP: 每一次客體 open 都入誌（只在 GUEST_TWRP_LOG 有設的
+ * recovery 場）。舊版只記 /twres、/sbin、/dev/graphics 等前綴，且
+ * 呼叫點在 guest_fs_try_open 裡——排在 ashmem/input/alarm 攔截之後，
+ * /dev/ashmem、/dev/input、/dev/socket、/sys、/proc、/tmp 的 open
+ * 全看不見，close fd=5 連續 8 次無法判是 fd 重用還是重複 close。
+ * 現在由 guest_binder_try_open 在所有攔截之前呼叫，路徑不篩選；
+ * 相對路徑不做 host stat（path() 對相對路徑的翻譯不可信），只記
+ * 客體路徑與 flags。open 結果 fd/errno 在 syscall.c 那層才知道，
+ * 這裡仍是「嘗試」紀錄，配合 close 的 tid 與先後順序判讀。
+ */
+void guest_twrp_log_open(const char *gpath, int flags)
 {
-    static const char *const pre[] = {
-        "/twres/", "/res/", "/sbin/", "/system/lib/", "/system/lib64/",
-        "/vendor/lib/", "/vendor/lib64/", "/dev/graphics/", "/dev/fb0",
-        "/dev/input/", "/dev/__properties__", "/etc/twrp", NULL
-    };
     char clean[512];
     const char *host;
     struct stat st;
@@ -121,19 +132,15 @@ static void twrp_log_open(const char *gpath, int flags)
     if (!gpath || !getenv("GUEST_TWRP_LOG")) {
         return;
     }
-    for (i = 0; pre[i]; i++) {
-        if (!strncmp(gpath, pre[i], strlen(pre[i]))) {
-            break;
-        }
-    }
-    if (!pre[i]) {
-        return;
-    }
     snprintf(clean, sizeof clean, "%s", gpath);
     for (i = 0; clean[i]; i++) {
         if ((unsigned char)clean[i] < 0x20 || clean[i] == 0x7f) {
             clean[i] = '?';
         }
+    }
+    if (gpath[0] != '/') {
+        guest_twrp_log("open %s flags=0x%x (relative)", clean, flags);
+        return;
     }
     host = path(gpath);
     if (!host || stat(host, &st) != 0) {
@@ -604,8 +611,8 @@ int guest_fs_try_open(const char *path, int flags, int *fd)
 {
     size_t n;
 
-    /* RetroBox TWRP: попытка открытия — до настоящего open, см. twrp_log_open. */
-    twrp_log_open(path, flags);
+    /* RetroBox TWRP open 入誌在 guest_binder_try_open 最前面（所有
+     * 裝置攔截之前），這裡不再記，避免同一 open 兩行。 */
 
     /* Раньше раннего выхода «не /proc»: узлы — в /sys. */
     if (path) {

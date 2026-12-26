@@ -2950,6 +2950,14 @@ static int binder_mmap(int fd, size_t len, abi_ulong *out) {
 /* Открытие: 1 — это наш путь, в *fd лежит результат. */
 int guest_binder_try_open(const char *path, int flags, int *fd)
 {
+    /*
+     * RetroBox TWRP: open 入誌必須在所有裝置攔截之前。舊呼叫點在
+     * guest_fs_try_open 裡，排在 ashmem/input/alarm 之後，/dev/ashmem
+     * 與 /dev/input 的 open 永遠不入誌，splash 死點尾段連續 close
+     * fd=5 分不清是未記路徑的 fd 重用還是重複 close。只在
+     * GUEST_TWRP_LOG 有設（recovery 場）時寫，系統客體零成本。
+     */
+    guest_twrp_log_open(path, flags);
     // Отметки atrace прошивки — в нашу трассу (см. guest_trace.c).
     if (guest_trace_try_open(path, fd)) {
         return 1;

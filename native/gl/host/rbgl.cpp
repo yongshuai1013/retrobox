@@ -330,6 +330,103 @@ struct Thread {
 
 thread_local Thread* t_thread = nullptr;
 
+// Texture-upload observability (pairs with the guest encoder's
+// rbgl gl1/gl2 tex lines by pid+dims+checksum): log what actually
+// arrives at the host -- bound texture, host UNPACK_ALIGNMENT and a
+// checksum over the received bytes -- then forward unchanged.
+// glGetError is deliberately not called here: draining it would
+// hide upload errors from the guest's own glGetError.
+size_t texPixelBytes(GLenum format, GLenum type, GLsizei w, GLsizei h,
+                     GLint alignment) {
+    int components = 0, compBits = 0, packedBits = 0;
+    switch (type) {
+        case GL_UNSIGNED_BYTE: case GL_BYTE: compBits = 8; break;
+        case GL_UNSIGNED_SHORT: case GL_SHORT: compBits = 16; break;
+        case 0x8D61 /* GL_HALF_FLOAT_OES */: compBits = 16; break;
+        case GL_FLOAT: case GL_FIXED: case GL_UNSIGNED_INT:
+        case GL_INT: compBits = 32; break;
+        case GL_UNSIGNED_SHORT_5_6_5: case GL_UNSIGNED_SHORT_4_4_4_4:
+        case GL_UNSIGNED_SHORT_5_5_5_1: packedBits = 16; break;
+        case 0x84FA /* GL_UNSIGNED_INT_24_8_OES */: packedBits = 32; break;
+        default: return 0;
+    }
+    switch (format) {
+        case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
+            components = 1; break;
+        case GL_LUMINANCE_ALPHA: components = 2; break;
+        case GL_RGB: components = 3; break;
+        case GL_RGBA: case 0x80E1 /* GL_BGRA_EXT */: components = 4; break;
+        default: return 0;
+    }
+    if (w <= 0 || h <= 0 || alignment <= 0) return 0;
+    size_t pixel = packedBits ? packedBits / 8
+                              : components * compBits / 8;
+    size_t line = pixel * (size_t)w;
+    size_t aligned = (line + alignment - 1) / alignment * alignment;
+    return aligned * (size_t)h;
+}
+
+void logTexUpload(const char* what, Gl& g, GLenum target, GLint level,
+                  GLint xoff, GLint yoff, GLsizei w, GLsizei h,
+                  GLenum format, GLenum type, const void* pixels) {
+    static std::mutex s_mu;
+    static std::map<pid_t, unsigned> s_counts;
+    pid_t pid = t_thread ? t_thread->pid : -1;
+    unsigned n;
+    {
+        std::lock_guard<std::mutex> l(s_mu);
+        n = s_counts[pid]++;
+    }
+    if (!(n < 96 || (n % 1024) == 0)) return;
+    GLint bound = 0, alignment = 0, activeUnit = 0;
+    if (g.glGetIntegerv) {
+        g.glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        g.glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+        g.glGetIntegerv(GL_ACTIVE_TEXTURE, &activeUnit);
+    }
+    size_t bytes = pixels
+        ? texPixelBytes(format, type, w, h, alignment) : 0;
+    unsigned sum = 2166136261u;
+    size_t hashed = bytes < (8u << 20) ? bytes : (8u << 20);
+    const unsigned char* p = (const unsigned char*)pixels;
+    size_t nz = 0;
+    if (p) {
+        for (size_t i = 0; i < hashed; i++) {
+            sum = (sum ^ p[i]) * 16777619u;
+            if (i < 4096 && p[i]) nz++;
+        }
+    }
+    logf("tex #%u pid=%d %s target=0x%x level=%d off=%d,%d %dx%d "
+         "fmt=0x%x type=0x%x align=%d unit=0x%x bound2d=%d "
+         "bytes=%zu sum=%08x nz4k=%zu",
+         n, pid, what, target, level, xoff, yoff, w, h, format,
+         type, alignment, activeUnit, bound, bytes,
+         pixels ? sum : 0, nz);
+}
+
+template <bool ES2>
+void hostTexImage2D(GLenum target, GLint level, GLint internal,
+                    GLsizei w, GLsizei h, GLint border, GLenum format,
+                    GLenum type, const void* pixels) {
+    Gl& g = ES2 ? gl2 : gl1;
+    logTexUpload("glTexImage2D", g, target, level, 0, 0, w, h,
+                 format, type, pixels);
+    (void)internal;
+    g.glTexImage2D(target, level, internal, w, h, border, format,
+                   type, pixels);
+}
+
+template <bool ES2>
+void hostTexSubImage2D(GLenum target, GLint level, GLint xoff,
+                       GLint yoff, GLsizei w, GLsizei h, GLenum format,
+                       GLenum type, const void* pixels) {
+    Gl& g = ES2 ? gl2 : gl1;
+    logTexUpload("glTexSubImage2D", g, target, level, xoff, yoff, w, h,
+                 format, type, pixels);
+    g.glTexSubImage2D(target, level, xoff, yoff, w, h, format, type,
+                      pixels);
+}
+
 // ---------------------------------------------------------------------------
 // 螢幕輸出：RGB565 寫進客體 framebuffer 檔的兩頁，再更新 flip 檔。
 
@@ -1121,6 +1218,10 @@ void serve(int fd) {
     t->pid = cred.pid;
     t->dec1.initGL(gl1Proc, nullptr);
     t->dec2.initGL(gl2Proc, nullptr);
+    t->dec1.set_glTexImage2D(hostTexImage2D<false>);
+    t->dec1.set_glTexSubImage2D(hostTexSubImage2D<false>);
+    t->dec2.set_glTexImage2D(hostTexImage2D<true>);
+    t->dec2.set_glTexSubImage2D(hostTexSubImage2D<true>);
     initRenderControl(t->rc);
     t_thread = t.get();
     {

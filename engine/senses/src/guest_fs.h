@@ -22,5 +22,9 @@ int guest_fs_try_open(const char *path, int flags, int *fd);
 /* RetroBox TWRP: построчный журнал в файл из GUEST_TWRP_LOG (нет переменной — тишина).
  * Пишется открытием на каждую строку: гость может abort() в любой момент, буфер терять нельзя. */
 void guest_twrp_log(const char *fmt, ...);
+/* RetroBox TWRP: 客體每一次 open 的嘗試紀錄（GUEST_TWRP_LOG 有設才寫）。
+ * 由 guest_binder_try_open 在 ashmem/input/alarm/fs 攔截之前呼叫，
+ * 路徑不篩選，免得 /dev/ashmem、/dev/socket 等 open 在日誌裡隱形。 */
+void guest_twrp_log_open(const char *gpath, int flags);
 
 #endif

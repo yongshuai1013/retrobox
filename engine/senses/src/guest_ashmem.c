@@ -67,6 +67,7 @@
 #include <sys/mman.h>
 
 #include "guest_ashmem.h"
+#include "guest_fs.h"   /* RetroBox TWRP: guest_twrp_log（recovery 場才寫） */
 
 #define ASHMEM_SET_NAME         0x41007701u
 #define ASHMEM_GET_NAME         0x81007702u
@@ -155,6 +156,25 @@ static void alog(const char *fmt, ...)
     va_end(ap);
     fputc('\n', g_alog);
     fflush(g_alog);
+}
+
+/*
+ * RetroBox TWRP: ashmem 活動進 twrp-open.log（只在 GUEST_TWRP_LOG
+ * 有設的 recovery 場）。splash 死點幀鏈是 libminuitwrp -> libcutils
+ * -> libc abort，libcutils 裡 minui 可能走的路之一是
+ * ashmem_create_region（surface 分配）；舊日誌看不見 /dev/ashmem
+ * 的 open（攔截排在入誌之前），這條路在不在場無從判。開關快取
+ * 一次，系統客體的 ashmem 熱路徑只多讀一個 static。
+ */
+static int twrp_log_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *log = getenv("GUEST_TWRP_LOG");
+        on = log && *log;
+    }
+    return on;
 }
 
 /*
@@ -269,8 +289,14 @@ int guest_ashmem_try_open(const char *path, int *fd)
         mfd = memfd_create(GUEST_ASHMEM_TAG, 0);
     }
     if (mfd < 0) {
+        if (twrp_log_on()) {
+            guest_twrp_log("ashmem open FAILED errno=%d", errno);
+        }
         *fd = -1;
         return 1;                      /* errno уже выставлен */
+    }
+    if (twrp_log_on()) {
+        guest_twrp_log("ashmem open fd=%d", mfd);
     }
     /*
      * Таблица нужна только ради имени области (оно чисто отладочное), поэтому
@@ -353,6 +379,12 @@ int guest_ashmem_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
         /* Описатель из чужого процесса или dup — отвечаем по нему самому. */
         alog("описатель %d не в таблице (запрос 0x%lx) — отвечаем по memfd",
              fd, req);
+    }
+    if (twrp_log_on()) {
+        /* SET_SIZE 的 arg 是大小值本身，其餘多為指標；原樣記下，
+         * 判讀時看 req 分。SET_NAME 的名字在下面另記一行。 */
+        guest_twrp_log("ashmem ioctl fd=%d req=0x%lx arg=0x%llx in_table=%d",
+                       fd, req, (unsigned long long)arg, r != NULL);
     }
 
     switch (req) {
@@ -565,6 +597,10 @@ int guest_ashmem_mmap_prep(int fd, int prot, int host_flags, int *rfd)
         return 0;
     }
     r = by_fd(fd);
+    if (twrp_log_on()) {
+        guest_twrp_log("ashmem mmap fd=%d prot=0x%x flags=0x%x in_table=%d",
+                       fd, prot, host_flags, r != NULL);
+    }
     seals = fcntl(fd, F_GET_SEALS);
     sealed = seals > 0 && (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE));
     sealed_w = seals > 0 && (seals & F_SEAL_WRITE);

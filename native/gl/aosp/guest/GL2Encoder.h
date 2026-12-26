@@ -62,6 +62,12 @@ private:
     void sendVertexAttributes(GLint first, GLsizei count,
                               bool vertexRangeKnown = true);
     bool updateHostTexture2DBinding(GLenum texUnit, GLenum newTarget);
+    // Active attrib mask of the current program (bit = location).
+    // Returns false when unknown (no shared group / query failed);
+    // callers then keep the old send-everything behaviour.  Program 0
+    // is known-empty: an ES2 draw with no program consumes nothing.
+    bool activeAttribMask(unsigned long long* mask);
+    bool queryActiveAttribs(GLuint program, unsigned long long* mask);
 
     glGetError_client_proc_t    m_glGetError_enc;
     static GLenum s_glGetError(void * self);
@@ -206,6 +212,13 @@ private:
     glTexParameterfv_client_proc_t m_glTexParameterfv_enc;
     glTexParameteri_client_proc_t m_glTexParameteri_enc;
     glTexParameteriv_client_proc_t m_glTexParameteriv_enc;
+    glTexImage2D_client_proc_t m_glTexImage2D_enc;
+    glTexSubImage2D_client_proc_t m_glTexSubImage2D_enc;
+    glCompressedTexImage2D_client_proc_t m_glCompressedTexImage2D_enc;
+    glCompressedTexSubImage2D_client_proc_t m_glCompressedTexSubImage2D_enc;
+    glCopyTexImage2D_client_proc_t m_glCopyTexImage2D_enc;
+    glCopyTexSubImage2D_client_proc_t m_glCopyTexSubImage2D_enc;
+    glGenerateMipmap_client_proc_t m_glGenerateMipmap_enc;
 
     static void s_glActiveTexture(void* self, GLenum texture);
     static void s_glBindTexture(void* self, GLenum target, GLuint texture);
@@ -216,5 +229,26 @@ private:
     static void s_glTexParameterfv(void* self, GLenum target, GLenum pname, const GLfloat* params);
     static void s_glTexParameteri(void* self, GLenum target, GLenum pname, GLint param);
     static void s_glTexParameteriv(void* self, GLenum target, GLenum pname, const GLint* params);
+    static void s_glTexImage2D(void* self, GLenum target, GLint level,
+            GLint internalformat, GLsizei width, GLsizei height,
+            GLint border, GLenum format, GLenum type, const GLvoid* pixels);
+    static void s_glTexSubImage2D(void* self, GLenum target, GLint level,
+            GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
+            GLenum format, GLenum type, const GLvoid* pixels);
+    static void s_glCompressedTexImage2D(void* self, GLenum target,
+            GLint level, GLenum internalformat, GLsizei width,
+            GLsizei height, GLint border, GLsizei imageSize,
+            const GLvoid* data);
+    static void s_glCompressedTexSubImage2D(void* self, GLenum target,
+            GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+            GLsizei height, GLenum format, GLsizei imageSize,
+            const GLvoid* data);
+    static void s_glCopyTexImage2D(void* self, GLenum target, GLint level,
+            GLenum internalformat, GLint x, GLint y, GLsizei width,
+            GLsizei height, GLint border);
+    static void s_glCopyTexSubImage2D(void* self, GLenum target,
+            GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y,
+            GLsizei width, GLsizei height);
+    static void s_glGenerateMipmap(void* self, GLenum target);
 };
 #endif

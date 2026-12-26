@@ -60,6 +60,12 @@ private:
     IndexInfo* m_Indexes;
     bool m_initialized;
     bool m_locShiftWAR;
+    // Active vertex attrib locations of the last successful link
+    // (bit i = location i, matrix attribs expanded to their columns).
+    // m_activeAttribsKnown=false until queried; a relink must refresh
+    // or clear it, glBindAttribLocation only takes effect at relink.
+    unsigned long long m_activeAttribMask;
+    bool m_activeAttribsKnown;
 
     android::Vector<GLuint> m_shaders;
 
@@ -84,6 +90,10 @@ public:
 
     GLint getNextSamplerUniform(GLint index, GLint* val, GLenum* target);
     bool setSamplerUniform(GLint appLoc, GLint val, GLenum* target);
+
+    void setActiveAttribs(unsigned long long mask);
+    void clearActiveAttribs();
+    bool getActiveAttribs(unsigned long long* mask) const;
 
     bool attachShader(GLuint shader);
     bool detachShader(GLuint shader);
@@ -131,6 +141,9 @@ public:
     bool    needUniformLocationWAR(GLuint program);
     GLint   getNextSamplerUniform(GLuint program, GLint index, GLint* val, GLenum* target) const;
     bool    setSamplerUniform(GLuint program, GLint appLoc, GLint val, GLenum* target);
+    void    setProgramActiveAttribs(GLuint program, unsigned long long mask);
+    void    clearProgramActiveAttribs(GLuint program);
+    bool    getProgramActiveAttribs(GLuint program, unsigned long long* mask) const;
 
     bool    addShaderData(GLuint shader);
     // caller must hold a reference to the shader as long as it holds the pointer

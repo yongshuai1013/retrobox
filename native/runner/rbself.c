@@ -79,6 +79,15 @@
 #ifndef __NR_set_tid_address
 #define __NR_set_tid_address 96
 #endif
+/* madvise is used directly by the arena munmap bookkeeping below;
+ * pin it for the same reason (a missing macro must not silently
+ * turn that path into a plain munmap). */
+#ifndef __NR_madvise
+#define __NR_madvise 233
+#endif
+#ifndef MADV_DONTNEED
+#define MADV_DONTNEED 4
+#endif
 
 #define GUEST_BASE   (0x20ULL << 32)
 #define GUEST_SPAN   (256UL << 20)            /* main + interp */
@@ -230,19 +239,132 @@ uid_t rbself_uid(void) { return v_uid; }
 gid_t rbself_gid(void) { return v_gid; }
 
 static int rb_arena_lock;
+
+/* End of the first mapping overlapping [hint, hint+len), or 0 if
+ * none is listed.  Ground truth from /proc/self/maps, same shape
+ * as rb_log_maps_range below; handler context (host TLS + private
+ * handler stack), so libc is usable. */
+static uintptr_t rb_maps_overlap_end(uintptr_t hint, size_t len)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[1024];
+    uintptr_t end = hint + len;
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+        if (hi <= hint) continue;
+        if (lo >= end) break;
+        fclose(f);
+        return (uintptr_t)hi;
+    }
+    fclose(f);
+    return 0;
+}
+
+/* Bump-allocate [rb_arena_next, +len) in the guest arena.
+ *
+ * The guest asked for no exact address (NULL/low hint, or an exact
+ * low address we slide into the arena), so a pre-existing mapping
+ * at the bump pointer must not surface as -EEXIST: a real kernel
+ * answering a NULL-hint mmap just picks another address.  The old
+ * code returned the MAP_FIXED_NOREPLACE -EEXIST verbatim, and on
+ * arena exhaustion it had already advanced rb_arena_next past
+ * ARENA_END, poisoning every later allocation.  Here the bump
+ * pointer only moves past ranges that are really mapped (the new
+ * allocation, or an occupied range skipped via the maps probe:
+ * explicit guest mappings inside the arena, leftovers of an
+ * in-place exec reload, host mappings), never on failure, and
+ * never backwards.  Holes left by munmap are still not reused —
+ * that is the pre-existing bump bound (512 MiB of VA per guest
+ * process image), not something this helper changes.
+ * Caller strips MAP_FIXED; MAP_FIXED_NOREPLACE is added here. */
+static long rb_arena_mmap_raw(size_t len, long prot, long flags,
+                              int fd, long off)
+{
+    size_t rounded;
+    long res;
+    if (!len) return -EINVAL;
+    rounded = (len + 0xfff) & ~(size_t)0xfff;
+    if (rounded < len) return -ENOMEM;
+    while (__sync_lock_test_and_set(&rb_arena_lock, 1)) { }
+    for (;;) {
+        uintptr_t hint = rb_arena_next;
+        uintptr_t skip, next;
+        if (hint < ARENA_START || hint >= ARENA_END ||
+            rounded > ARENA_END - hint) {
+            res = -ENOMEM;
+            break;
+        }
+        res = HOST_CALL(__NR_mmap, (long)hint, (long)len, prot,
+                        flags | MAP_FIXED_NOREPLACE, fd, off);
+        if (res == (long)hint) {
+            rb_arena_next = hint + rounded;
+            break;
+        }
+        if (res != -EEXIST) break;   /* real failure: bump unmoved */
+        skip = rb_maps_overlap_end(hint, rounded);
+        next = skip > hint ? (skip + 0xfff) & ~(uintptr_t)0xfff
+                           : hint + 0x1000;
+        rb_log("arena mmap: %lx+%zu occupied, bump %lx -> %lx",
+               (unsigned long)hint, rounded,
+               (unsigned long)hint, (unsigned long)next);
+        rb_arena_next = next;
+    }
+    __sync_lock_release(&rb_arena_lock);
+    return res;
+}
+
 void *rbself_map_anon(size_t len)
 {
-    void *res;
-    len = (len + 0xfff) & ~(size_t)0xfff;
-    if (!len) len = 0x1000;
-    while (__sync_lock_test_and_set(&rb_arena_lock, 1)) { }
-    uintptr_t a = rb_arena_next;
-    rb_arena_next += len;
-    __sync_lock_release(&rb_arena_lock);
-    if (rb_arena_next >= ARENA_END) return MAP_FAILED;
-    res = (void *)HOST_CALL(__NR_mmap, (long)a, (long)len, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    return res;
+    long r = rb_arena_mmap_raw(len, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    /* MAP_FAILED, not the raw -errno pointer: rb_binder's
+     * target_mmap caller tests g == -1, so handing back (void *)-17
+     * would be taken for a live mapping. */
+    return r < 0 ? MAP_FAILED : (void *)(uintptr_t)r;
+}
+
+/* What backs [addr, addr+len) right now, for the munmap
+ * bookkeeping in rb_sigsys_work: fully covered by private
+ * anonymous VMAs, or not.  File-backed and shared ranges must go
+ * through a real munmap (property area, linker segments, shm);
+ * a hole means the guest is unmapping something already gone and
+ * the kernel's own answer is the truth to return. */
+enum rb_range_class {
+    RB_RANGE_ANON, RB_RANGE_FILE, RB_RANGE_HOLE, RB_RANGE_UNKNOWN
+};
+static enum rb_range_class rb_classify_range(uintptr_t addr, size_t len)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[1024];
+    uintptr_t cur = addr, end = addr + len;
+    int saw = 0;
+    if (!f) return RB_RANGE_UNKNOWN;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        char perms[8];
+        int n = 0;
+        const char *path;
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n",
+                   &lo, &hi, perms, &n) != 3) continue;
+        if (hi <= cur) continue;
+        if (lo >= end) break;
+        if (lo > cur) { fclose(f); return RB_RANGE_HOLE; }
+        path = line + n;
+        while (*path == ' ') path++;
+        if ((perms[3] != 'p') ||
+            (path[0] && path[0] != '\n' &&
+             strncmp(path, "[anon", 5) != 0)) {
+            fclose(f);
+            return RB_RANGE_FILE;
+        }
+        saw = 1;
+        cur = (uintptr_t)hi;
+        if (cur >= end) break;
+    }
+    fclose(f);
+    return (saw && cur >= end) ? RB_RANGE_ANON : RB_RANGE_HOLE;
 }
 
 int rbself_unmap(void *addr, size_t len)
@@ -2792,32 +2914,66 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 res = -ENOMEM;
             }
         } else if (addr >= GUEST_BASE && addr < GUEST_END) {
+            /* Exact guest-window address (linker segment placement,
+             * MAP_FIXED remaps): kernel semantics verbatim.  The
+             * bump pointer is deliberately not advanced here — a
+             * segment map inside an earlier reservation is already
+             * accounted, and an explicit mapping above the bump
+             * pointer is skipped by rb_arena_mmap_raw when the
+             * bump reaches it, so the VA below it stays usable. */
             res = HOST_CALL(__NR_mmap, r[0], r[1], r[2], r[3], r[4], r[5]);
         } else if (flags & MAP_FIXED) {
             /* guest asked for an exact low address: slide into the arena */
-            uintptr_t hint = rb_arena_next;
-            rb_arena_next += (len + 0xfff) & ~0xfffULL;
-            if (rb_arena_next >= ARENA_END) { res = -ENOMEM; break; }
-            res = HOST_CALL(__NR_mmap, (long)hint, r[1], prot, flags & ~MAP_FIXED, fd, off);
-        } else {
-            /* A hint into the low exec range belongs to the static
-             * image's own layout; the kernel would hand back some
-             * unrelated high address.  Slide those into the arena
-             * like a NULL hint (mmap semantics allow any address). */
-            bool low_hint = addr >= RB_EXEC_LO && addr < RB_EXEC_HI;
-            uintptr_t hint = (addr && !low_hint) ? addr : rb_arena_next;
-            void *p = (void *)HOST_CALL(__NR_mmap, (long)hint, r[1], r[2],
-                                        flags | (addr && !low_hint ? 0 : MAP_FIXED_NOREPLACE), r[4], r[5]);
+            res = rb_arena_mmap_raw(len, prot,
+                                    flags & ~(MAP_FIXED | MAP_FIXED_NOREPLACE),
+                                    fd, off);
+        } else if (addr && !(addr >= RB_EXEC_LO && addr < RB_EXEC_HI)) {
+            /* Explicit hint outside the window: let the kernel
+             * choose, as it would natively.  If the result lands
+             * in the arena (hint was an arena extent jemalloc is
+             * reusing, or the kernel fell back into a hole), the
+             * bump pointer may only move forward past it.  The old
+             * code assigned rb_arena_next = p + len unconditionally,
+             * rewinding the bump into live allocations whenever a
+             * reused extent sat below it; the next NULL-hint mmap
+             * then hit MAP_FIXED_NOREPLACE over a live VMA and the
+             * guest saw -EEXIST from a call that cannot fail that
+             * way natively. */
+            void *p = (void *)HOST_CALL(__NR_mmap, r[0], r[1], r[2],
+                                        r[3], r[4], r[5]);
+            res = (long)p;
             if ((uintptr_t)p >= ARENA_START && (uintptr_t)p < ARENA_END) {
-                rb_arena_next = (uintptr_t)p + ((len + 0xfff) & ~0xfffULL);
-                res = (long)p;
-            } else if (p != MAP_FAILED && !(addr && !low_hint)) {
-                /* kernel gave us a low address anyway (arena full?) — accept */
-                res = (long)p;
-            } else {
-                res = (long)p;
+                uintptr_t end = (uintptr_t)p +
+                                ((len + 0xfff) & ~(uintptr_t)0xfff);
+                if (end > (uintptr_t)p && end <= ARENA_END &&
+                    end > rb_arena_next) {
+                    rb_arena_next = end;
+                } else if (end <= rb_arena_next) {
+                    rb_log("mmap: explicit %lx+%zu in arena below "
+                           "bump %lx, bump kept",
+                           (unsigned long)p, len,
+                           (unsigned long)rb_arena_next);
+                }
             }
+        } else {
+            /* NULL hint, or a hint into the low exec range (the
+             * static image's own layout; the kernel would hand
+             * back some unrelated high address): bump-allocate in
+             * the arena, skipping occupied ranges instead of
+             * failing the guest with -EEXIST. */
+            res = rb_arena_mmap_raw(len, prot, flags & ~MAP_FIXED,
+                                    fd, off);
         }
+        if (fd < 0 || res < 0)
+            rb_log("mmap addr=%lx len=%zu prot=%lx flags=%lx fd=%d "
+                   "off=%ld -> %lx errno=%ld arena_next=%lx pc=%lx lr=%lx",
+                   (unsigned long)addr, len, (unsigned long)prot,
+                   (unsigned long)flags, fd, off,
+                   (unsigned long)res,
+                   (res < 0 && res > -4096) ? -res : 0L,
+                   (unsigned long)rb_arena_next,
+                   (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)rb_trace[trace_slot].lr);
         if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_PROPS) {
             rb_log("props: mmap fd=%d addr=%lx len=%zu prot=%lx flags=%lx "
                    "off=%ld -> %lx", fd, (unsigned long)addr, len,
@@ -3718,20 +3874,95 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         break;
 #endif
 #ifdef __NR_munmap
-    case __NR_munmap:
-        /* Split out of the passthrough group for diagnosis only:
-         * Build 24 guest jemalloc logged "munmap Error Success"
-         * x4 -- the call failed but errno read 0, so which addr/len
-         * and what raw res came back is the missing evidence.
-         * Semantics unchanged: host kernel result returned as-is,
-         * never swallowed into a no-op success. */
-        res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
-        if (res != 0)
-            rb_log("munmap %lx+%lx -> %ld pc=%lx lr=%lx",
-                   (unsigned long)r[0], (unsigned long)r[1], res,
-                   (unsigned long)uc->uc_mcontext.pc,
-                   (unsigned long)rb_trace[trace_slot].lr);
+    case __NR_munmap: {
+        /* Build 24/25 guest jemalloc logged "Error in munmap():
+         * Success" x4 while the trap record showed munmap -> 0.
+         * Through a bionic syscall stub those two cannot describe
+         * the same call: raw 0 returns 0, raw in [-4095,-1] sets
+         * errno and returns -1, and errno 0 with a nonzero return
+         * means the stub saw a value outside both ranges (or the
+         * failing calls are not the trapped ones).  Static reading
+         * of the writeback (r[0] = res, pc += 4, sigreturn) shows
+         * no corruption, so this is a bisect, not a verdict:
+         *
+         * - Every munmap is logged with addr/len/raw res/errno
+         *   shape/path/pc/lr, success included, so the four
+         *   jemalloc cycles can be matched call by call against
+         *   the mmap lines above.
+         * - A page-aligned range fully inside the arena and
+         *   backed by private anonymous VMAs (jemalloc chunk
+         *   lead/trail trims and extent frees, pthread stacks,
+         *   TLS carves) is bookkeeping-unmapped: MADV_DONTNEED
+         *   drops the pages and the VMA is kept, instead of
+         *   punching a hole.  Return 0 only if the madvise really
+         *   succeeded; on failure fall through to a real munmap
+         *   and return its raw result.  This is not a fake
+         *   success: RSS is released, and the log path names
+         *   which road was taken.  If jemalloc still prints
+         *   "Error in munmap(): Success" while these lines show
+         *   path=arena-anon-dontneed -> 0, the host munmap
+         *   semantics are exonerated and the bug is in the
+         *   return-value/errno path between handler and guest
+         *   wrapper; if the error vanishes and the cycles move
+         *   on, hole-punching (or a real host munmap failure the
+         *   old failure-only log never showed) was the cause.
+         * - Everything else — file-backed/shared arena ranges
+         *   (property area, linker segments), ranges with holes,
+         *   unaligned ranges, anything outside the arena — goes
+         *   to a real host munmap and returns its raw result,
+         *   -errno included.  Invalid arguments stay invalid.
+         *
+         * Bounds of the bookkeeping road, acceptable for the
+         * bisect and early init, not a final allocator: the kept
+         * VMA means a stale guest pointer reads zeros instead of
+         * faulting, and the VA is not reused (the bump allocator
+         * never reused munmap holes either, so VA consumption is
+         * unchanged; DONTNEED keeps RSS from following VA).
+         * A guest mmap hinting at a kept range gets a different
+         * address from the kernel, which mmap semantics allow
+         * and jemalloc's extent reuse already handles; MAP_FIXED
+         * over a kept range replaces it as usual.  Once the
+         * verdict is in, either restore plain munmap or teach
+         * the bump allocator a free list of kept ranges. */
+        uintptr_t addr = (uintptr_t)r[0];
+        size_t len = (size_t)r[1];
+        const char *path;
+        bool in_arena = addr >= ARENA_START && addr < ARENA_END &&
+                        len > 0 && len <= ARENA_END - addr;
+        if (in_arena && !(addr & 0xfff)) {
+            enum rb_range_class cls = rb_classify_range(addr, len);
+            if (cls == RB_RANGE_ANON) {
+                res = HOST_CALL(__NR_madvise, r[0], r[1],
+                                MADV_DONTNEED, 0, 0, 0);
+                path = "arena-anon-dontneed";
+                if (res != 0) {
+                    long mres = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
+                    rb_log("munmap %lx+%lx dontneed -> %ld, "
+                           "real munmap -> %ld",
+                           (unsigned long)addr, len, res, mres);
+                    res = mres;
+                    path = "arena-anon-dontneed-failed-then-munmap";
+                }
+            } else {
+                res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
+                path = cls == RB_RANGE_FILE ? "arena-file-passthrough"
+                     : cls == RB_RANGE_HOLE ? "arena-hole-passthrough"
+                                            : "arena-unknown-passthrough";
+            }
+        } else {
+            res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
+            path = in_arena ? "arena-unaligned-passthrough"
+                            : "passthrough";
+        }
+        rb_log("munmap %lx+%lx -> %ld errno=%ld path=%s pc=%lx "
+               "lr=%lx arena_next=%lx",
+               (unsigned long)addr, len, res,
+               (res < 0 && res > -4096) ? -res : 0L, path,
+               (unsigned long)uc->uc_mcontext.pc,
+               (unsigned long)rb_trace[trace_slot].lr,
+               (unsigned long)rb_arena_next);
         break;
+    }
 #endif
 #if defined(__NR_getrandom) || defined(__NR_uname) || \
     defined(__NR_clock_gettime) || defined(__NR_gettimeofday) || \

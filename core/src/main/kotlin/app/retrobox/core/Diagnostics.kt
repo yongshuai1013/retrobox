@@ -144,9 +144,36 @@ object Diagnostics {
                     append(rel).append(": ")
                         .append(describe(File(paths.recovery, rel))).append('\n')
                 }
+                // minui 死點相關節點：ashmem／__properties__／input／
+                // fb0 在不在、是真檔還是連結，配合 twrp-open.log 的
+                // open 尾行判哪條 libcutils 路（ashmem／property／
+                // hashmap）在場。dev/log 四份大小也列：liblog 的
+                // fatal/assert 訊息寫在那裡，大小為 0 跟「有寫但
+                // 沒抓」要分得清（本體在下面 recovery/logcat-*.txt）。
+                for (rel in listOf(
+                    "dev/ashmem", "dev/__properties__", "dev/input/event0",
+                    "dev/graphics/fb0", "dev/log/main", "dev/log/events",
+                    "dev/log/radio", "dev/log/system",
+                )) {
+                    append(rel).append(": ")
+                        .append(describe(File(paths.recovery, rel))).append('\n')
+                }
             }.toByteArray())
             if (recoveryLog.isFile) put("recovery/tmp/recovery.log", tail(recoveryLog))
             if (twrpFstab.isFile) put("recovery/etc/twrp.fstab", tail(twrpFstab))
+            // recovery 樹的 /dev/log/*：直 exec 沒有 logd，liblog
+            // 把訊息寫進 prepareRuntime 種的普通檔。LOG_ALWAYS_FATAL／
+            // assert／fortify 的死因訊息只進這裡、不進 recovery.log，
+            // 舊 diag 只抓客體樹的 dev/log，recovery 這份一直遺失——
+            // splash abort 的訊息本體可能就在這裡。格式同客體
+            // /dev/log，decodeLog 直接解。
+            for (name in listOf("main", "events", "radio", "system")) {
+                val f = File(paths.recovery, "dev/log/$name")
+                if (!f.isFile || f.length() == 0L) continue
+                val text = StringBuilder()
+                decodeLog(tail(f), text)
+                put("recovery/logcat-$name.txt", text.toString().toByteArray())
+            }
         }
     }
 

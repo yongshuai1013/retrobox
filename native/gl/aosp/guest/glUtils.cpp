@@ -375,8 +375,16 @@ int glUtilsPixelBitSize(GLenum format, GLenum type)
     case GL_UNSIGNED_BYTE:
         componentsize = 8;
         break;
+    case GL_HALF_FLOAT_OES:
+        // Per-component type: RGBA half is 64 bits/pixel.  This used
+        // to fall through to size 0, so the encoder shipped zero
+        // pixel bytes and the host read past the packet.
+        componentsize = 16;
+        break;
     case GL_SHORT:
     case GL_UNSIGNED_SHORT:
+        componentsize = 16;
+        break;
     case GL_UNSIGNED_SHORT_5_6_5:
     case GL_UNSIGNED_SHORT_4_4_4_4:
     case GL_UNSIGNED_SHORT_5_5_5_1:
@@ -389,6 +397,10 @@ int glUtilsPixelBitSize(GLenum format, GLenum type)
     case GL_UNSIGNED_INT:
     case GL_FLOAT:
     case GL_FIXED:
+        // Per-component types (RGBA float is 128 bits/pixel), not
+        // packed 32-bit pixels.
+        componentsize = 32;
+        break;
     case GL_UNSIGNED_INT_24_8_OES:
         pixelsize = 32;
         break;

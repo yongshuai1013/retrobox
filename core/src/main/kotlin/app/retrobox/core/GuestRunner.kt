@@ -368,6 +368,12 @@ class GuestRunner(
             // 都開、不綁 verbose，diag 的 run/* 打包會帶上 twrp-open.log；
             // 最後一行就是 abort 當下在載的那件字型／PNG／函式庫。
             env["GUEST_TWRP_LOG"] = File(r, "twrp-open.log").path
+            // ashmem 攔截層自己的日誌（引擎 guest_ashmem.c 的 alog）：
+            // splash 死點幀鏈 libminuitwrp -> libcutils -> abort，
+            // libcutils 的 ashmem_create_region 是候選路之一，開了
+            // 才看得到它有沒有被走到、ioctl 有沒有被拒。run/* 會
+            // 被 diag 打包，跟 twrp-open.log 對照。
+            env["GUEST_ASHMEM_LOG"] = File(r, "ashmem.log").path
             env["PATH"] = "/sbin:/system/bin"
             // /system 只在它是 recovery ramdisk 自帶的真目錄時才進
             // LD_LIBRARY_PATH：prepareRuntime 把空的 recovery/system 連到
@@ -637,6 +643,18 @@ class GuestRunner(
                 }
             }
             File(dev, "pts").mkdirs()
+            // /dev/ashmem 節點本身也要在：引擎在 open 層攔截
+            // /dev/ashmem 換成 memfd（guest_ashmem.c），但以名字
+            // stat/access 的檢查（libcutils 或 minui 先探節點在不在）
+            // 走的是樹，節點缺席就 ENOENT，跟「裝置不存在」同形。
+            // 種空檔只供 stat/access，真正的 open 不會落到這個檔
+            // （攔截排在路徑翻譯之前）；攔截若失效，開到空檔 ioctl
+            // ENOTTY，跟缺節點一樣是誠實失敗、不假裝成功。
+            // dev 每場重建，不怕陳舊。/dev/ion、/dev/__properties__
+            // 不種：前者種了會讓 overlay 後端誤判裝置存在、後者
+            // 種空檔會讓 bionic 對空 property area 做 mmap，兩者
+            // 都比 ENOENT 更糟，維持缺席的誠實形狀。
+            File(dev, "ashmem").createNewFile()
             for (d in listOf("tmp", "sideload", "mnt")) File(tree, d).mkdirs()
             // 舊 recovery.log 不冒充本場（AE 同形）。
             runCatching {

@@ -370,6 +370,13 @@ GLClientState::TextureRec* GLClientState::addTextureRec(GLuint id,
     return tex;
 }
 
+bool GLClientState::isTextureUnitEnabled(int unit) const
+{
+    if (unit < 0 || unit >= MAX_TEXTURE_UNITS)
+        return false;
+    return m_tex.unit[unit].enables != 0;
+}
+
 GLuint GLClientState::getBoundTexture(GLenum target) const
 {
     switch (target) {

@@ -171,6 +171,10 @@ public:
     // Return the texture currently bound to GL_TEXTURE_(2D|EXTERNAL_OES).
     GLuint getBoundTexture(GLenum target) const;
 
+    // True when GL_TEXTURE_2D or GL_TEXTURE_EXTERNAL_OES is enabled
+    // on the given unit (GL1 fixed-function sampling gate).
+    bool isTextureUnitEnabled(int unit) const;
+
     // glDeleteTextures(...)
     // Remove references to the to-be-deleted textures.
     void deleteTextures(GLsizei n, const GLuint* textures);

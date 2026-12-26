@@ -577,6 +577,28 @@ void GLEncoder::sendVertexData(GLint first, GLsizei count,
             continue;
         }
 
+        // GL1 analogue of the GL2 non-active attrib residual: a
+        // texcoord array left enabled for a texture unit that is
+        // not sampling (TEXTURE_2D/EXTERNAL disabled) is never read
+        // by the host, but packing it with this draw's count can
+        // read far past a buffer sized for an earlier draw.  Skip
+        // and disable on the host; re-enabled every draw below when
+        // the unit samples again.  Vertex/color arrays are always
+        // consumed when enabled, so they are not filtered.
+        if (i >= GLClientState::TEXCOORD0_LOCATION &&
+                i <= GLClientState::TEXCOORD7_LOCATION &&
+                !m_state->isTextureUnitEnabled(
+                        i - GLClientState::TEXCOORD0_LOCATION)) {
+            static volatile int s_skipLog = 0;
+            if (__sync_fetch_and_add(&s_skipLog, 1) < 16)
+                ALOGE("rbgl gl1 sendVertexData: texcoord loc %d "
+                      "enabled but texture unit %d not sampling, "
+                      "skipping pack count=%d",
+                      i, i - GLClientState::TEXCOORD0_LOCATION, count);
+            m_glDisableClientState_enc(this, state->glConst);
+            continue;
+        }
+
         GLuint recorded = state->bufferObject;
         GLuint bufferObject = rbglEffectiveBufferObject(m_state, state);
         bool rescued = (recorded == 0 && bufferObject != 0);
@@ -746,7 +768,14 @@ void GLEncoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum 
     bool has_indirect_arrays = false;
     for (int i = 0; i < GLClientState::LAST_LOCATION; i++) {
         const GLClientState::VertexAttribState *state = ctx->m_state->getState(i);
-        if (state && state->enabled) {
+        // Residual texcoord arrays for non-sampling units do not
+        // count as usable (sendVertexData skips them too).
+        bool residualTexcoord =
+            i >= GLClientState::TEXCOORD0_LOCATION &&
+            i <= GLClientState::TEXCOORD7_LOCATION &&
+            !ctx->m_state->isTextureUnitEnabled(
+                    i - GLClientState::TEXCOORD0_LOCATION);
+        if (state && state->enabled && !residualTexcoord) {
             if (rbglEffectiveBufferObject(ctx->m_state, state) != 0) {
                 has_indirect_arrays = true;
             } else if (!rbglIsOffsetPointer(state->data)) {
@@ -1217,6 +1246,17 @@ GLEncoder::GLEncoder(IOStream *stream) : gl_encoder_context_t(stream)
     m_glTexParameterx_enc = set_glTexParameterx(s_glTexParameterx);
     m_glTexParameteriv_enc = set_glTexParameteriv(s_glTexParameteriv);
     m_glTexParameterxv_enc = set_glTexParameterxv(s_glTexParameterxv);
+    m_glTexImage2D_enc = set_glTexImage2D(s_glTexImage2D);
+    m_glTexSubImage2D_enc = set_glTexSubImage2D(s_glTexSubImage2D);
+    m_glCompressedTexImage2D_enc =
+        set_glCompressedTexImage2D(s_glCompressedTexImage2D);
+    m_glCompressedTexSubImage2D_enc =
+        set_glCompressedTexSubImage2D(s_glCompressedTexSubImage2D);
+    m_glCopyTexImage2D_enc = set_glCopyTexImage2D(s_glCopyTexImage2D);
+    m_glCopyTexSubImage2D_enc =
+        set_glCopyTexSubImage2D(s_glCopyTexSubImage2D);
+    m_glGenerateMipmapOES_enc =
+        set_glGenerateMipmapOES(s_glGenerateMipmapOES);
 }
 
 GLEncoder::~GLEncoder()
@@ -1234,4 +1274,190 @@ void GLEncoder::s_glFinish(void *self)
 {
     GLEncoder *ctx = (GLEncoder *)self;
     ctx->glFinishRoundTrip(self);
+}
+
+// Same shape as GL2Encoder: uploads bypassed override2DTextureTarget,
+// so with GL_TEXTURE_EXTERNAL_OES enabled on the active unit a
+// glBindTexture(GL_TEXTURE_2D, tex) never reached the host and the
+// upload landed in the external texture, leaving tex zero-filled.
+// Wrap the 2D upload/copy/mipmap entries; sampled log pairs with
+// the host tex-upload line by pid+dims+checksum.
+static void rbglGl1TexLog(GLEncoder* ctx, const char* what,
+        GLenum target, GLint level, GLint xoff, GLint yoff,
+        GLsizei width, GLsizei height, GLenum format, GLenum type,
+        const void* pixels, size_t bytes)
+{
+    static volatile int s_count = 0;
+    static volatile int s_mismatch = 0;
+    int n = __sync_fetch_and_add(&s_count, 1);
+    GLClientState* state =
+        const_cast<GLClientState*>(ctx->state());
+    GLenum priority = state
+        ? state->getPriorityEnabledTarget(GL_TEXTURE_2D) : 0;
+    bool mismatch = (target == GL_TEXTURE_2D &&
+                     priority != GL_TEXTURE_2D);
+    int m = mismatch ? __sync_fetch_and_add(&s_mismatch, 1) : 0;
+    if (!(n < 96 || (n % 1024) == 0 || (mismatch && m < 32)))
+        return;
+    unsigned int sum = 2166136261u;
+    size_t hashed = bytes < (8u << 20) ? bytes : (8u << 20);
+    const unsigned char* p = (const unsigned char*)pixels;
+    size_t nz = 0;
+    if (p) {
+        for (size_t i = 0; i < hashed; i++) {
+            sum = (sum ^ p[i]) * 16777619u;
+            if (i < 4096 && p[i])
+                nz++;
+        }
+    }
+    ALOGE("rbgl gl1 tex #%d pid=%d %s target=0x%x level=%d off=%d,%d "
+          "%dx%d fmt=0x%x type=0x%x align=%d unit=0x%x bound2d=%u "
+          "boundExt=%u priority=0x%x bytes=%u sum=%08x nz4k=%u",
+          n, (int)getpid(), what, target, level, xoff, yoff,
+          width, height, format, type,
+          state ? state->pixelStoreState()->unpack_alignment : -1,
+          state ? state->getActiveTextureUnit() : 0,
+          state ? state->getBoundTexture(GL_TEXTURE_2D) : 0,
+          state ? state->getBoundTexture(GL_TEXTURE_EXTERNAL_OES) : 0,
+          priority, (unsigned)bytes, pixels ? sum : 0,
+          (unsigned)nz);
+}
+
+void GLEncoder::s_glTexImage2D(void* self, GLenum target, GLint level,
+        GLint internalformat, GLsizei width, GLsizei height,
+        GLint border, GLenum format, GLenum type, const GLvoid* pixels)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    size_t bytes = pixels
+        ? ctx->m_state->pixelDataSize(width, height, format, type, 0)
+        : 0;
+    rbglGl1TexLog(ctx, "glTexImage2D", target, level, 0, 0, width,
+            height, format, type, pixels, bytes);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glTexImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                internalformat, width, height, border, format, type,
+                pixels);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glTexImage2D_enc(ctx, target, level, internalformat,
+                width, height, border, format, type, pixels);
+    }
+}
+
+void GLEncoder::s_glTexSubImage2D(void* self, GLenum target,
+        GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+        GLsizei height, GLenum format, GLenum type,
+        const GLvoid* pixels)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    size_t bytes = pixels
+        ? ctx->m_state->pixelDataSize(width, height, format, type, 0)
+        : 0;
+    rbglGl1TexLog(ctx, "glTexSubImage2D", target, level, xoffset,
+            yoffset, width, height, format, type, pixels, bytes);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glTexSubImage2D_enc(ctx, GL_TEXTURE_2D, level, xoffset,
+                yoffset, width, height, format, type, pixels);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glTexSubImage2D_enc(ctx, target, level, xoffset,
+                yoffset, width, height, format, type, pixels);
+    }
+}
+
+void GLEncoder::s_glCompressedTexImage2D(void* self, GLenum target,
+        GLint level, GLenum internalformat, GLsizei width,
+        GLsizei height, GLint border, GLsizei imageSize,
+        const GLvoid* data)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl1TexLog(ctx, "glCompressedTexImage2D", target, level, 0, 0,
+            width, height, internalformat, 0, data,
+            imageSize > 0 ? (size_t)imageSize : 0);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCompressedTexImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                internalformat, width, height, border, imageSize, data);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCompressedTexImage2D_enc(ctx, target, level,
+                internalformat, width, height, border, imageSize, data);
+    }
+}
+
+void GLEncoder::s_glCompressedTexSubImage2D(void* self, GLenum target,
+        GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+        GLsizei height, GLenum format, GLsizei imageSize,
+        const GLvoid* data)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl1TexLog(ctx, "glCompressedTexSubImage2D", target, level,
+            xoffset, yoffset, width, height, format, 0, data,
+            imageSize > 0 ? (size_t)imageSize : 0);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCompressedTexSubImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                xoffset, yoffset, width, height, format, imageSize,
+                data);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCompressedTexSubImage2D_enc(ctx, target, level,
+                xoffset, yoffset, width, height, format, imageSize,
+                data);
+    }
+}
+
+void GLEncoder::s_glCopyTexImage2D(void* self, GLenum target,
+        GLint level, GLenum internalformat, GLint x, GLint y,
+        GLsizei width, GLsizei height, GLint border)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl1TexLog(ctx, "glCopyTexImage2D", target, level, x, y, width,
+            height, internalformat, 0, NULL, 0);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCopyTexImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                internalformat, x, y, width, height, border);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCopyTexImage2D_enc(ctx, target, level, internalformat,
+                x, y, width, height, border);
+    }
+}
+
+void GLEncoder::s_glCopyTexSubImage2D(void* self, GLenum target,
+        GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y,
+        GLsizei width, GLsizei height)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCopyTexSubImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                xoffset, yoffset, x, y, width, height);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCopyTexSubImage2D_enc(ctx, target, level, xoffset,
+                yoffset, x, y, width, height);
+    }
+}
+
+void GLEncoder::s_glGenerateMipmapOES(void* self, GLenum target)
+{
+    GLEncoder* ctx = (GLEncoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glGenerateMipmapOES_enc(ctx, GL_TEXTURE_2D);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glGenerateMipmapOES_enc(ctx, target);
+    }
 }

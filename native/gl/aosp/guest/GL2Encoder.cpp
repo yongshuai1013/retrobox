@@ -158,6 +158,16 @@ GL2Encoder::GL2Encoder(IOStream *stream) : gl2_encoder_context_t(stream)
     m_glTexParameterfv_enc = set_glTexParameterfv(s_glTexParameterfv);
     m_glTexParameteri_enc = set_glTexParameteri(s_glTexParameteri);
     m_glTexParameteriv_enc = set_glTexParameteriv(s_glTexParameteriv);
+    m_glTexImage2D_enc = set_glTexImage2D(s_glTexImage2D);
+    m_glTexSubImage2D_enc = set_glTexSubImage2D(s_glTexSubImage2D);
+    m_glCompressedTexImage2D_enc =
+        set_glCompressedTexImage2D(s_glCompressedTexImage2D);
+    m_glCompressedTexSubImage2D_enc =
+        set_glCompressedTexSubImage2D(s_glCompressedTexSubImage2D);
+    m_glCopyTexImage2D_enc = set_glCopyTexImage2D(s_glCopyTexImage2D);
+    m_glCopyTexSubImage2D_enc =
+        set_glCopyTexSubImage2D(s_glCopyTexSubImage2D);
+    m_glGenerateMipmap_enc = set_glGenerateMipmap(s_glGenerateMipmap);
 }
 
 GL2Encoder::~GL2Encoder()
@@ -591,6 +601,20 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count,
     if (!m_state || first < 0 || count < 0)
         return;
 
+    // Only attribs the current program actually consumes may be
+    // packed.  An enabled array left over from a previous program
+    // (Galaxy: quad program's attrib4 client array, stride 8) is
+    // never read by the host for the new program, but packing it
+    // with the new draw's count reads count*stride bytes from a
+    // buffer sized for the old draw -- straight through the guest
+    // heap/stack into an unmapped page.  Real GL ignores enabled
+    // non-active arrays; mirror that: skip the pack and disable the
+    // array on the host (a later program that uses it re-enables
+    // below, every draw).  Generic attrib values are untouched and
+    // still apply, as in real GL.
+    unsigned long long activeMask = 0;
+    bool activeKnown = activeAttribMask(&activeMask);
+
     for (int i = 0; i < m_state->nLocations(); i++) {
         bool enableDirty;
         const GLClientState::VertexAttribState *state = m_state->getStateAndEnableDirty(i, &enableDirty);
@@ -599,6 +623,19 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count,
             continue;
         }
         if (!enableDirty && !state->enabled) {
+            continue;
+        }
+
+        if (state->enabled && activeKnown &&
+                i < 64 && !(activeMask & (1ULL << i))) {
+            static volatile int s_skipLog = 0;
+            if (__sync_fetch_and_add(&s_skipLog, 1) < 16)
+                ALOGE("rbgl gl2 sendVertexAttributes: attrib %d "
+                      "enabled but not active in program %d "
+                      "(mask=0x%llx), skipping pack count=%d",
+                      i, m_state->currentProgram(), activeMask,
+                      count);
+            m_glDisableVertexAttribArray_enc(this, i);
             continue;
         }
 
@@ -729,10 +766,16 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
     bool has_immediate_arrays = false;
     bool has_indirect_arrays = false;
     int nLocations = ctx->m_state->nLocations();
+    // Residual enabled arrays the program does not consume must not
+    // force the client-array path (or be packed) either.
+    unsigned long long activeMask = 0;
+    bool activeKnown = ctx->activeAttribMask(&activeMask);
 
     for (int i = 0; i < nLocations; i++) {
         const GLClientState::VertexAttribState *state = ctx->m_state->getState(i);
-        if (state && state->enabled) {
+        if (state && state->enabled &&
+                !(activeKnown && i < 64 &&
+                  !(activeMask & (1ULL << i)))) {
             if (rbglEffectiveBufferObject(ctx->m_state, state) != 0) {
                 has_indirect_arrays = true;
             } else if (!rbglIsOffsetPointer(state->data)) {
@@ -745,13 +788,12 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
     }
 
     if (!has_immediate_arrays && !has_indirect_arrays) {
-        // Only offset-like attribs with no buffer (or nothing
-        // enabled): sweep them disabled on the host so a stale
-        // enabled attrib cannot leak into the next draw, then skip.
-        ALOGE("rbgl gl2 glDrawElements: no usable arrays, ignoring draw");
-        ctx->sendVertexAttributes(0, 1, false);
-        ctx->setError(GL_INVALID_OPERATION);
-        return;
+        // Nothing enabled that the program consumes: a draw fed
+        // purely by generic attrib values is legal ES2, and residual
+        // / offset-like arrays are swept disabled by
+        // sendVertexAttributes.  Draw anyway instead of erroring;
+        // the index path below still validates its own range.
+        rbglGl2Trace("glDrawElements generic-only count=%d", count);
     }
 
     GLuint guestIndexVbo = ctx->m_state->currentIndexVbo();
@@ -986,8 +1028,12 @@ void GL2Encoder::s_glLinkProgram(void * self, GLuint program)
 
     GLint linkStatus = 0;
     ctx->glGetProgramiv(self,program,GL_LINK_STATUS,&linkStatus);
-    if (!linkStatus)
+    if (!linkStatus) {
+        // Failed (re)link: the program consumes nothing until a
+        // successful relink refreshes the cache below.
+        ctx->m_shared->setProgramActiveAttribs(program, 0);
         return;
+    }
 
     //get number of active uniforms in the program
     GLint numUniforms=0;
@@ -1013,6 +1059,11 @@ void GL2Encoder::s_glLinkProgram(void * self, GLuint program)
     ctx->m_shared->setupLocationShiftWAR(program);
 
     delete[] name;
+
+    // Refresh the active-attrib cache for this link (also covers
+    // glBindAttribLocation assignments, which apply at link time).
+    unsigned long long activeMask = 0;
+    ctx->queryActiveAttribs(program, &activeMask);
 }
 
 void GL2Encoder::s_glDeleteProgram(void *self, GLuint program)
@@ -1204,7 +1255,8 @@ void GL2Encoder::s_glUniform1i(void *self , GLint location, GLint x)
     ctx->m_glUniform1i_enc(self, hostLoc, x);
 
     GLenum target;
-    if (shared->setSamplerUniform(state->currentProgram(), location, x, &target)) {
+    if (x >= 0 && x < GLClientState::MAX_TEXTURE_UNITS &&
+            shared->setSamplerUniform(state->currentProgram(), location, x, &target)) {
         GLenum origActiveTexture = state->getActiveTextureUnit();
         if (ctx->updateHostTexture2DBinding(GL_TEXTURE0 + x, target)) {
             ctx->m_glActiveTexture_enc(self, origActiveTexture);
@@ -1551,4 +1603,275 @@ void GL2Encoder::restore2DTextureTarget()
     GLenum priorityTarget = m_state->getPriorityEnabledTarget(GL_TEXTURE_2D);
     m_glBindTexture_enc(this, GL_TEXTURE_2D,
             m_state->getBoundTexture(priorityTarget));
+}
+
+// Texture uploads used to bypass override2DTextureTarget entirely
+// (only glTexParameter* was wrapped).  When the active unit's
+// priority target is GL_TEXTURE_EXTERNAL_OES (a samplerExternalOES
+// program was used last on that unit), s_glBindTexture(GL_TEXTURE_2D,
+// atlas) is not forwarded to the host, so a following
+// glTexSubImage2D(GL_TEXTURE_2D, ...) uploaded into whatever the
+// host still had bound as 2D -- the external/EGLImage texture --
+// and the atlas texture stayed zero-filled: black icon/label
+// rectangles with correct geometry, no error the app checks.  Wrap
+// every 2D upload/copy/mipmap entry the same way TexParameter is
+// wrapped: bind the guest 2D texture on the host for the call, then
+// restore the priority binding.  EXTERNAL uploads stay invalid,
+// exactly as in real GL, so only GL_TEXTURE_2D is remapped.
+//
+// The sampled log line (guest side) pairs with the host renderer's
+// tex-upload line by pid+dims+checksum: equal checksum means the
+// bytes crossed intact and any remaining fault is binding /
+// completeness / sampling; a bound=0, priority=EXTERNAL, alignment
+// or byte-count mismatch names the desync directly.
+static void rbglGl2TexLog(GL2Encoder* ctx, const char* what,
+        GLenum target, GLint level, GLint xoff, GLint yoff,
+        GLsizei width, GLsizei height, GLenum format, GLenum type,
+        const void* pixels, size_t bytes)
+{
+    static volatile int s_count = 0;
+    static volatile int s_mismatch = 0;
+    int n = __sync_fetch_and_add(&s_count, 1);
+    GLenum priority = ctx->state()
+        ? const_cast<GLClientState*>(ctx->state())
+              ->getPriorityEnabledTarget(GL_TEXTURE_2D)
+        : 0;
+    bool mismatch = (target == GL_TEXTURE_2D &&
+                     priority != GL_TEXTURE_2D);
+    int m = mismatch ? __sync_fetch_and_add(&s_mismatch, 1) : 0;
+    if (!(n < 96 || (n % 1024) == 0 || (mismatch && m < 32)))
+        return;
+    unsigned int sum = 2166136261u;
+    size_t hashed = bytes < (8u << 20) ? bytes : (8u << 20);
+    const unsigned char* p = (const unsigned char*)pixels;
+    size_t nz = 0;
+    if (p) {
+        for (size_t i = 0; i < hashed; i++) {
+            sum = (sum ^ p[i]) * 16777619u;
+            if (i < 4096 && p[i])
+                nz++;
+        }
+    }
+    GLClientState* state = const_cast<GLClientState*>(ctx->state());
+    ALOGE("rbgl gl2 tex #%d pid=%d %s target=0x%x level=%d off=%d,%d "
+          "%dx%d fmt=0x%x type=0x%x align=%d unit=0x%x bound2d=%u "
+          "boundExt=%u priority=0x%x bytes=%u sum=%08x nz4k=%u "
+          "head=%02x%02x%02x%02x",
+          n, (int)getpid(), what, target, level, xoff, yoff,
+          width, height, format, type,
+          state ? state->pixelStoreState()->unpack_alignment : -1,
+          state ? state->getActiveTextureUnit() : 0,
+          state ? state->getBoundTexture(GL_TEXTURE_2D) : 0,
+          state ? state->getBoundTexture(GL_TEXTURE_EXTERNAL_OES) : 0,
+          priority, (unsigned)bytes, pixels ? sum : 0,
+          (unsigned)nz,
+          p && bytes > 0 ? p[0] : 0, p && bytes > 1 ? p[1] : 0,
+          p && bytes > 2 ? p[2] : 0, p && bytes > 3 ? p[3] : 0);
+}
+
+void GL2Encoder::s_glTexImage2D(void* self, GLenum target, GLint level,
+        GLint internalformat, GLsizei width, GLsizei height,
+        GLint border, GLenum format, GLenum type, const GLvoid* pixels)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    size_t bytes = pixels
+        ? ctx->m_state->pixelDataSize(width, height, format, type, 0)
+        : 0;
+    rbglGl2TexLog(ctx, "glTexImage2D", target, level, 0, 0, width,
+            height, format, type, pixels, bytes);
+    (void)internalformat;
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glTexImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                internalformat, width, height, border, format, type,
+                pixels);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glTexImage2D_enc(ctx, target, level, internalformat,
+                width, height, border, format, type, pixels);
+    }
+}
+
+void GL2Encoder::s_glTexSubImage2D(void* self, GLenum target,
+        GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+        GLsizei height, GLenum format, GLenum type,
+        const GLvoid* pixels)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    size_t bytes = pixels
+        ? ctx->m_state->pixelDataSize(width, height, format, type, 0)
+        : 0;
+    rbglGl2TexLog(ctx, "glTexSubImage2D", target, level, xoffset,
+            yoffset, width, height, format, type, pixels, bytes);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glTexSubImage2D_enc(ctx, GL_TEXTURE_2D, level, xoffset,
+                yoffset, width, height, format, type, pixels);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glTexSubImage2D_enc(ctx, target, level, xoffset,
+                yoffset, width, height, format, type, pixels);
+    }
+}
+
+void GL2Encoder::s_glCompressedTexImage2D(void* self, GLenum target,
+        GLint level, GLenum internalformat, GLsizei width,
+        GLsizei height, GLint border, GLsizei imageSize,
+        const GLvoid* data)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl2TexLog(ctx, "glCompressedTexImage2D", target, level, 0, 0,
+            width, height, internalformat, 0, data,
+            imageSize > 0 ? (size_t)imageSize : 0);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCompressedTexImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                internalformat, width, height, border, imageSize, data);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCompressedTexImage2D_enc(ctx, target, level,
+                internalformat, width, height, border, imageSize, data);
+    }
+}
+
+void GL2Encoder::s_glCompressedTexSubImage2D(void* self, GLenum target,
+        GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+        GLsizei height, GLenum format, GLsizei imageSize,
+        const GLvoid* data)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl2TexLog(ctx, "glCompressedTexSubImage2D", target, level,
+            xoffset, yoffset, width, height, format, 0, data,
+            imageSize > 0 ? (size_t)imageSize : 0);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCompressedTexSubImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                xoffset, yoffset, width, height, format, imageSize,
+                data);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCompressedTexSubImage2D_enc(ctx, target, level,
+                xoffset, yoffset, width, height, format, imageSize,
+                data);
+    }
+}
+
+void GL2Encoder::s_glCopyTexImage2D(void* self, GLenum target,
+        GLint level, GLenum internalformat, GLint x, GLint y,
+        GLsizei width, GLsizei height, GLint border)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    rbglGl2TexLog(ctx, "glCopyTexImage2D", target, level, x, y, width,
+            height, internalformat, 0, NULL, 0);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCopyTexImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                internalformat, x, y, width, height, border);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCopyTexImage2D_enc(ctx, target, level, internalformat,
+                x, y, width, height, border);
+    }
+}
+
+void GL2Encoder::s_glCopyTexSubImage2D(void* self, GLenum target,
+        GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y,
+        GLsizei width, GLsizei height)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glCopyTexSubImage2D_enc(ctx, GL_TEXTURE_2D, level,
+                xoffset, yoffset, x, y, width, height);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glCopyTexSubImage2D_enc(ctx, target, level, xoffset,
+                yoffset, x, y, width, height);
+    }
+}
+
+void GL2Encoder::s_glGenerateMipmap(void* self, GLenum target)
+{
+    GL2Encoder* ctx = (GL2Encoder*)self;
+    RBGL_REQUIRE_STATE_VOID(ctx);
+    if (target == GL_TEXTURE_2D) {
+        ctx->override2DTextureTarget(target);
+        ctx->m_glGenerateMipmap_enc(ctx, GL_TEXTURE_2D);
+        ctx->restore2DTextureTarget();
+    } else {
+        ctx->m_glGenerateMipmap_enc(ctx, target);
+    }
+}
+
+// Query the program's active attrib locations from the host and
+// cache them in the shared group.  Called at link time and lazily
+// at draw time for programs whose link we did not see (linked in a
+// context sharing the group before this cache existed, etc.).
+// Matrix attribs occupy one location per column.
+bool GL2Encoder::queryActiveAttribs(GLuint program,
+        unsigned long long* mask)
+{
+    if (!program || !m_shared.Ptr())
+        return false;
+    GLint count = 0, maxLength = 0;
+    glGetProgramiv(this, program, GL_ACTIVE_ATTRIBUTES, &count);
+    glGetProgramiv(this, program, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH,
+            &maxLength);
+    if (count < 0)
+        return false;
+    if (maxLength < 64)
+        maxLength = 64;
+    char* name = new char[maxLength + 1];
+    unsigned long long result = 0;
+    for (GLint i = 0; i < count; i++) {
+        GLsizei length = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        name[0] = '\0';
+        glGetActiveAttrib(this, program, i, maxLength, &length,
+                &size, &type, name);
+        if (!name[0])
+            continue;
+        GLint loc = glGetAttribLocation(this, program, name);
+        if (loc < 0)
+            continue;
+        int columns = 1;
+        if (type == GL_FLOAT_MAT2)
+            columns = 2;
+        else if (type == GL_FLOAT_MAT3)
+            columns = 3;
+        else if (type == GL_FLOAT_MAT4)
+            columns = 4;
+        int span = columns * (size > 0 ? size : 1);
+        for (int k = 0; k < span && loc + k < 64; k++)
+            result |= 1ULL << (loc + k);
+    }
+    delete[] name;
+    m_shared->setProgramActiveAttribs(program, result);
+    if (mask)
+        *mask = result;
+    rbglGl2Trace("activeAttribs program=%u count=%d mask=0x%llx",
+            program, count, result);
+    return true;
+}
+
+bool GL2Encoder::activeAttribMask(unsigned long long* mask)
+{
+    if (!m_state || !mask)
+        return false;
+    GLuint program = (GLuint)m_state->currentProgram();
+    if (program == 0) {
+        *mask = 0;
+        return true;
+    }
+    if (m_shared.Ptr() &&
+            m_shared->getProgramActiveAttribs(program, mask))
+        return true;
+    return queryActiveAttribs(program, mask);
 }
