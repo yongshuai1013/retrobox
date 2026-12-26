@@ -12,6 +12,11 @@ keep-hal = gralloc.default
 # App 的金鑰存取壞掉。模組檔名世代不同（keymaster.* 與 keystore.*、
 # 平台變體如 keymaster.msm8974.so），兩個前綴都要留；gatekeeper 是
 # 6.0 起的鎖屏憑證模組，同理。1.x–2.x 沒有這些 HAL，多留前綴無作用。
+# 注意保留不等於能用：平台變體多半是 TEE 模組（Nexus 4 的
+# keystore.msm8960.so 開 /dev/qseecom），客體沒有 TEE，留著照樣
+# exit 1 迴圈。4.2–4.4 由 keystore-software 裝自家軟體 keymaster
+# 並停用非 default／retrobox 變體（KeystoreHal.kt）；其他世代的
+# keymaster 介面不同，暫時維持保留原廠模組。
 keep-hal += keystore. keymaster. gatekeeper.
 expose-hal += keystore. keymaster. gatekeeper.
 # 沒有 adb，也刪掉原廠的 GPU 函式庫。

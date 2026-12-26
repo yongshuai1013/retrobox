@@ -18,6 +18,30 @@
 #include "GL2Encoder.h"
 #include <assert.h>
 #include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <unistd.h>
+
+// First-frame trace: the 2.3 RS wallpapers (Fall/Galaxy) die with
+// SIGSEGV before/at their first swap and guest debuggerd cannot
+// ptrace, so there is no tombstone. Log the first GL2 ops that can
+// dereference guest pointers (draw/attrib/buffer/shader/program) with
+// their arguments; the last line in logcat before death localizes the
+// fault, and the EGL crash handler adds pc/lr/fault-addr. Capped so
+// steady-state rendering (Grass, SF) stays quiet after startup.
+static void rbglGl2Trace(const char *fmt, ...)
+{
+    static volatile int s_count = 0;
+    int n = __sync_fetch_and_add(&s_count, 1);
+    if (n >= 256)
+        return;
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    ALOGE("rbgl gl2 #%d pid=%d %s", n, (int)getpid(), buf);
+}
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -171,6 +195,7 @@ void GL2Encoder::s_glPixelStorei(void *self, GLenum param, GLint value)
 void GL2Encoder::s_glBindBuffer(void *self, GLenum target, GLuint id)
 {
     GL2Encoder *ctx = (GL2Encoder *) self;
+    rbglGl2Trace("glBindBuffer target=0x%x id=%u", target, id);
     assert(ctx->m_state != NULL);
     ctx->m_state->bindBuffer(target, id);
     // TODO set error state if needed;
@@ -180,6 +205,8 @@ void GL2Encoder::s_glBindBuffer(void *self, GLenum target, GLuint id)
 void GL2Encoder::s_glBufferData(void * self, GLenum target, GLsizeiptr size, const GLvoid * data, GLenum usage)
 {
     GL2Encoder *ctx = (GL2Encoder *) self;
+    rbglGl2Trace("glBufferData target=0x%x size=%d data=%p usage=0x%x",
+            target, (int)size, data, usage);
     GLuint bufferId = ctx->m_state->getBuffer(target);
     SET_ERROR_IF(bufferId==0, GL_INVALID_OPERATION);
     SET_ERROR_IF(size<0, GL_INVALID_VALUE);
@@ -213,6 +240,9 @@ void GL2Encoder::s_glDeleteBuffers(void * self, GLsizei n, const GLuint * buffer
 void GL2Encoder::s_glVertexAtrribPointer(void *self, GLuint indx, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid * ptr)
 {
     GL2Encoder *ctx = (GL2Encoder *)self;
+    rbglGl2Trace("glVertexAttribPointer indx=%u size=%d type=0x%x stride=%d ptr=%p arrayVbo=%u",
+            indx, size, type, stride, ptr,
+            ctx->m_state ? ctx->m_state->currentArrayVbo() : 0);
     assert(ctx->m_state != NULL);
     ctx->m_state->setState(indx, size, type, normalized, stride, ptr);
 }
@@ -419,6 +449,13 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
 
 
         if (state->enabled) {
+            if (state->bufferObject == 0 && state->data == NULL) {
+                // Enabled client array with no pointer: the encoder
+                // would memcpy datalen bytes from NULL+firstIndex.
+                ALOGE("rbgl gl2 sendVertexAttributes: attrib %d enabled "
+                      "with NULL data, skipping", i);
+                continue;
+            }
             m_glEnableVertexAttribArray_enc(this, i);
 
             unsigned int datalen = state->elementSize * count;
@@ -443,6 +480,13 @@ void GL2Encoder::sendVertexAttributes(GLint first, GLsizei count)
 void GL2Encoder::s_glDrawArrays(void *self, GLenum mode, GLint first, GLsizei count)
 {
     GL2Encoder *ctx = (GL2Encoder *)self;
+    rbglGl2Trace("glDrawArrays mode=0x%x first=%d count=%d", mode, first, count);
+    if (!ctx->m_state) {
+        ALOGE("rbgl gl2 glDrawArrays with no client state (no current context?)");
+        ctx->setError(GL_INVALID_OPERATION);
+        return;
+    }
+    SET_ERROR_IF(count < 0 || first < 0, GL_INVALID_VALUE);
     ctx->sendVertexAttributes(first, count);
     ctx->m_glDrawArrays_enc(ctx, mode, 0, count);
 }
@@ -452,7 +496,14 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
 {
 
     GL2Encoder *ctx = (GL2Encoder *)self;
-    assert(ctx->m_state != NULL);
+    rbglGl2Trace("glDrawElements mode=0x%x count=%d type=0x%x indices=%p idxVbo=%u",
+            mode, count, type, indices,
+            ctx->m_state ? ctx->m_state->currentIndexVbo() : 0);
+    if (!ctx->m_state) {
+        ALOGE("rbgl gl2 glDrawElements with no client state (no current context?)");
+        ctx->setError(GL_INVALID_OPERATION);
+        return;
+    }
     SET_ERROR_IF(count<0, GL_INVALID_VALUE);
 
     bool has_immediate_arrays = false;
@@ -484,11 +535,30 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
             adjustIndices = false;
         } else {
             BufferData * buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
+            if (!buf || !buf->m_fixedBuffer.ptr()) {
+                // Index VBO bound but never filled (or deleted):
+                // getBufferData returns NULL and the old code
+                // dereferenced it here -- a guest SIGSEGV with no
+                // tombstone. Report a GL error instead.
+                ALOGE("rbgl gl2 glDrawElements: index VBO %u has no "
+                      "BufferData, ignoring draw",
+                        ctx->m_state->currentIndexVbo());
+                ctx->setError(GL_INVALID_OPERATION);
+                return;
+            }
             ctx->m_glBindBuffer_enc(self, GL_ELEMENT_ARRAY_BUFFER, 0);
             indices = (void*)((GLintptr)buf->m_fixedBuffer.ptr() + (GLintptr)indices);
         }
-    } 
+    }
     if (adjustIndices) {
+        if (!indices && count > 0) {
+            // Client index array is NULL: minmax below would read
+            // through it.
+            ALOGE("rbgl gl2 glDrawElements: NULL client indices count=%d, "
+                  "ignoring draw", count);
+            ctx->setError(GL_INVALID_OPERATION);
+            return;
+        }
         void *adjustedIndices = (void*)indices;
         int minIndex = 0, maxIndex = 0;
 
@@ -637,6 +707,7 @@ static bool replaceSamplerExternalWith2D(char* const str, ShaderData* const data
 void GL2Encoder::s_glShaderSource(void *self, GLuint shader, GLsizei count, const GLchar **string, const GLint *length)
 {
     GL2Encoder* ctx = (GL2Encoder*)self;
+    rbglGl2Trace("glShaderSource shader=%u count=%d", shader, count);
     ShaderData* shaderData = ctx->m_shared->getShaderData(shader);
     SET_ERROR_IF(!shaderData, GL_INVALID_VALUE);
 
@@ -648,13 +719,13 @@ void GL2Encoder::s_glShaderSource(void *self, GLuint shader, GLsizei count, cons
     // Perhaps we can borrow Mesa's pre-processor?
 
     if (!replaceSamplerExternalWith2D(str, shaderData)) {
-        delete str;
+        delete[] str;
         ctx->setError(GL_OUT_OF_MEMORY);
         return;
     }
 
     ctx->glShaderString(ctx, shader, str, len + 1);
-    delete str;
+    delete[] str;
 }
 
 void GL2Encoder::s_glFinish(void *self)
@@ -666,6 +737,7 @@ void GL2Encoder::s_glFinish(void *self)
 void GL2Encoder::s_glLinkProgram(void * self, GLuint program)
 {
     GL2Encoder *ctx = (GL2Encoder *)self;
+    rbglGl2Trace("glLinkProgram program=%u", program);
     ctx->m_glLinkProgram_enc(self, program);
 
     GLint linkStatus = 0;

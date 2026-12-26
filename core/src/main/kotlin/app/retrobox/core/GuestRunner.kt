@@ -29,6 +29,8 @@ data class RunConfig(
     val extraEnv: Map<String, String> = emptyMap(),
     /** GPU 加速（null = 軟體繪圖）。只用在支援的韌體版本。 */
     val gpu: GpuConfig? = null,
+    /** 放進客體的函式庫目錄（assets 解出來的，與 GPU 客體函式庫同一包）。 */
+    val guestLibs: File? = null,
     /** 原生模式執行檔（librbself.so）；null 表示此建置沒有。 */
     val nativeRunner: File? = null,
     /** 原生模式（arm64 客體在 arm64 主機直接執行，不經 QEMU）。實驗功能。 */
@@ -120,6 +122,9 @@ class GuestRunner(
         if (!config.recoveryMode) {
             startGpu()
             Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)
+            if (profile.softwareKeystore) {
+                KeystoreHal.install(paths.tree, sys, config.guestLibs, info.abi)
+            }
             startRadio()
         }
 
@@ -335,6 +340,11 @@ class GuestRunner(
         }
         env.putAll(profile.engineEnv)
         env.putAll(config.extraEnv)
+        // fb 格式必須與畫面端（GuestView）與 fb0 檔案大小（prepareRuntime）
+        // 三邊一致：recovery 的 TWRP/minui 只在 32bpp 活（AE 形狀），系統路
+        // 固定 RGB565。profile／extraEnv 若帶了 GUEST_FB_BPP 會把這格蓋掉、
+        // 三邊對不上，所以最後強制寫回，不接受覆蓋。
+        env["GUEST_FB_BPP"] = if (config.recoveryMode) "32" else "16"
         return env
     }
 
@@ -364,9 +374,65 @@ class GuestRunner(
             val fb = File(dev, "graphics/fb0")
             if (fb.exists() || sys.isSymlink(fb)) sys.deleteTree(fb)
             sys.symlink("../../../tree/dev/graphics/fb0", fb)
-            // 掛載點先備好空目錄；映射回客體樹是段 1。
-            for (d in listOf("system", "data", "cache", "sdcard", "external_sd", "recovery")) {
-                File(tree, d).mkdirs()
+            // minui 若開得到 /dev/tty0 卻 KDSETMODE 失敗會放棄 graphics；
+            // 沒有 tty0 它就跳過這步（AE 對照形狀）。dev 每場重建本來就
+            // 沒有，這裡明刪防 ramdisk／fwinit 日後種回來。
+            File(dev, "tty0").delete()
+            // 分區掛載點連回客體樹的真分區（AE 形狀）：引擎的假
+            // /proc/mounts 已宣稱 /system、/data、/cache 掛著，目錄卻是
+            // 空的話 TWRP 找 /data/media 的主題／設定、/sdcard 的檔案
+            // 全落空。只換「空的真目錄」：ramdisk 自帶檔案的（如
+            // system/lib64 的 recovery 函式庫）與既有連結（如
+            // sdcard -> /data/media/0）一律不動。相對連結宿主／客體
+            // 兩邊都通（同 fb0 的形狀）。
+            File(paths.tree, "data").mkdirs()
+            File(paths.tree, "cache").mkdirs()
+            paths.sdcard.mkdirs()
+            for ((name, target) in listOf(
+                "system" to "../tree/system",
+                "data" to "../tree/data",
+                "cache" to "../tree/cache",
+                "sdcard" to "../sdcard",
+                "external_sd" to "../sdcard",
+            )) {
+                val link = File(tree, name)
+                val targetFile = File(tree, target).canonicalFile
+                if (!targetFile.isDirectory) {
+                    link.mkdirs()
+                } else if (!sys.isSymlink(link) && link.isDirectory && !hasFiles(link)) {
+                    sys.deleteTree(link)
+                    sys.symlink(target, link)
+                } else if (!link.exists() && !sys.isSymlink(link)) {
+                    sys.symlink(target, link)
+                }
+            }
+            File(tree, "recovery").mkdirs()
+            // fstab 指的 block 節點先種空檔：沒有節點時 init 報
+            // "error opening block device .../recovery"、TWRP 分區掃描
+            // 對每個分區 wait_for_file 輪詢（AE stubBlockDevices 形狀）。
+            // by-name 與 bootdevice/by-name 兩種寫法都種（原廠
+            // recovery.fstab 多半用後者、我們種的表用前者）。
+            for (dir in listOf("block/by-name", "block/bootdevice/by-name")) {
+                val d = File(dev, dir).apply { mkdirs() }
+                for (part in listOf("system", "userdata", "cache", "recovery", "boot")) {
+                    File(d, part).createNewFile()
+                }
+            }
+            // TWRP 主題密度與 recovery 旗標（AE 形狀）：ramdisk 的
+            // default.prop 缺 ro.sf.lcd_density 時主題／字型縮放拿到
+            // 0；只補缺的鍵、不覆蓋 ramdisk 自帶值，連結檔不穿過去寫。
+            val defProp = File(tree, "default.prop")
+            if (!sys.isSymlink(defProp)) {
+                val existing = if (defProp.isFile) defProp.readText() else ""
+                val sb = StringBuilder(existing)
+                if (existing.isNotEmpty() && !existing.endsWith("\n")) sb.append('\n')
+                if (!existing.contains("ro.sf.lcd_density=")) {
+                    val density = if (info.density > 0) info.density else profile.density
+                    sb.append("ro.sf.lcd_density=").append(density).append('\n')
+                }
+                if (!existing.contains("ro.twrp.boot=")) sb.append("ro.twrp.boot=1\n")
+                if (!existing.contains("ro.boot.recovery=")) sb.append("ro.boot.recovery=1\n")
+                if (sb.toString() != existing) defProp.writeText(sb.toString())
             }
             // ro.hardware=retrobox 使 init import init.recovery.retrobox.rc、
             // 讀 fstab.retrobox，TWRP 的 set_permissive 服務跑 /sbin/permissive.sh；
@@ -459,6 +525,19 @@ class GuestRunner(
                     "/recovery emmc /dev/block/by-name/recovery\n"
                 )
             }
+            // etc/twrp.flags 缺件時種一份與上面 fstab 對齊的最小表：
+            // TWRP 讀 flags 決定各分區的 display／backup／storage 屬性，
+            // 缺檔時 /data 不被當儲存空間、主題與設定路徑跟著落空。
+            // 只在缺件時種，不覆蓋 ramdisk 自帶的 flags。
+            val twrpFlags = File(etc, "twrp.flags")
+            if (!twrpFlags.isFile && !sys.isSymlink(twrpFlags)) {
+                twrpFlags.writeText(
+                    "/system ext4 /dev/block/by-name/system flags=display=\"System\";backup=1\n" +
+                    "/data ext4 /dev/block/by-name/userdata flags=display=\"Data\";backup=1;storage;wipeingui\n" +
+                    "/cache ext4 /dev/block/by-name/cache flags=display=\"Cache\";wipeingui\n" +
+                    "/recovery emmc /dev/block/by-name/recovery flags=display=\"Recovery\";backup=1\n"
+                )
+            }
             seedTwresResources(tree)
         }
         paths.flip.writeBytes(ByteArray(16))
@@ -468,6 +547,14 @@ class GuestRunner(
             Tweaks.apply(paths.tree, sys, info, profile)
             Tweaks.writeSysNodes(paths.tree, config.cpus)
             writeDefaultProps()
+        }
+    }
+
+    /** 目錄裡有沒有真檔案（連結也算內容）；不跟隨連結，防連結環。 */
+    private fun hasFiles(dir: File, depth: Int = 0): Boolean {
+        if (depth > 8) return true
+        return dir.listFiles().orEmpty().any { f ->
+            sys.isSymlink(f) || !f.isDirectory || hasFiles(f, depth + 1)
         }
     }
 

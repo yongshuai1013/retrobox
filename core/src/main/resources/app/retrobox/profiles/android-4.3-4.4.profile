@@ -13,6 +13,13 @@ include external-storage-vold
 screen-wait = false
 gpu = true
 
+[system]
+# keystore 守護行程的 keymaster 介面是 0.x 世代：裝自家軟體
+# keymaster（keystore.retrobox.so）並停用原廠 TEE 變體
+# （如 Nexus 4 的 keystore.msm8960.so 開 /dev/qseecom 失敗、
+# 守護行程 exit 1 被 init 每 5 秒重拉）。見 KeystoreHal.kt。
+keystore-software = true
+
 [profile]
 tested = true
 name = Jelly Bean／KitKat

@@ -12,6 +12,11 @@ include external-storage
 [display]
 screen-wait = false
 
+[system]
+# 同 4.3–4.4：keymaster 0.x 世代，裝自家軟體 keymaster 並
+# 停用原廠 TEE 變體，避免 keystore 守護行程 exit 1 迴圈。
+keystore-software = true
+
 [profile]
 tested = true
 name = Jelly Bean

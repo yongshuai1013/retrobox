@@ -57,6 +57,15 @@ class BootProfile private constructor(
      * 到 system 的 hw 目錄（那裡已有同前綴檔案時不動）。
      */
     val exposeHal: List<String> get() = list("system.expose-hal")
+
+    /**
+     * 裝自家軟體 keymaster（`keystore.retrobox.so`，keymaster 0.x 介面，
+     * 4.2–4.4 的 keystore 守護行程用）並停用原廠 TEE 變體模組：
+     * 平台變體（如 `keystore.msm8960.so`）開 `/dev/qseecom` 失敗，
+     * 守護行程 exit 1 被 init 反覆重拉，`android.security.keystore`
+     * 永遠不註冊。見 KeystoreHal。
+     */
+    val softwareKeystore: Boolean get() = flag("system.keystore-software")
     val deletePaths: List<String> get() = list("system.delete")
     val launcher2d: Boolean get() = flag("system.launcher-2d")
     val staticWallpaper: Boolean get() = flag("system.static-wallpaper")

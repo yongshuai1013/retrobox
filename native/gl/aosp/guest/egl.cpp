@@ -36,7 +36,12 @@
 #include <errno.h>
 #include <pthread.h>
 #include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 template<typename T>
@@ -136,6 +141,89 @@ const char *  eglStrError(EGLint err)
             setErrorReturn(EGL_BAD_DISPLAY, EGL_FALSE);    \
     }
 
+
+// ----------------------------------------------------------------------------
+// Crash breadcrumb: guest debuggerd cannot ptrace here ("ptrace attach
+// failed: Function not implemented"), so a SIGSEGV in the RS wallpaper
+// process left no tombstone/pc at all. Record the last EGL step and, on
+// SIGSEGV/SIGBUS, log pc/lr/sp/fault-addr plus that step, then chain to
+// the previous handler (Dalvik's implicit-check handler must still get
+// faults it can handle; if it returns, so do we). Only when the previous
+// disposition is default/ignore do we re-raise, preserving the exit
+// signal. The GL2 encoder separately logs its first ops (see
+// GL2Encoder.cpp), so logcat shows the last GL call before the fault.
+static char s_lastEglOp[128] = "none";
+static struct sigaction s_oldSegv, s_oldBus;
+static volatile int s_crashHandlerInstalled = 0;
+
+static void eglBreadcrumb(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s_lastEglOp, sizeof(s_lastEglOp), fmt, ap);
+    va_end(ap);
+}
+
+static void rbglCrashHandler(int sig, siginfo_t *info, void *uc_)
+{
+    static volatile int logged = 0;
+    if (logged < 64) {
+        logged++;
+        unsigned long pc = 0, lr = 0, sp = 0;
+#if defined(__arm__)
+        ucontext_t *uc = (ucontext_t *)uc_;
+        pc = (unsigned long)uc->uc_mcontext.arm_pc;
+        lr = (unsigned long)uc->uc_mcontext.arm_lr;
+        sp = (unsigned long)uc->uc_mcontext.arm_sp;
+#elif defined(__aarch64__)
+        ucontext_t *uc = (ucontext_t *)uc_;
+        pc = (unsigned long)uc->uc_mcontext.pc;
+        lr = (unsigned long)uc->uc_mcontext.regs[30];
+        sp = (unsigned long)uc->uc_mcontext.sp;
+#else
+        (void)uc_;
+#endif
+        char buf[320];
+        int n = snprintf(buf, sizeof(buf),
+                "rbgl crash sig=%d fault=%p pc=0x%lx lr=0x%lx sp=0x%lx pid=%d lastEgl=%s",
+                sig, info ? info->si_addr : NULL, pc, lr, sp,
+                (int)getpid(), s_lastEglOp);
+        if (n > 0) {
+            ssize_t w = write(2, buf, (size_t)n);
+            (void)w;
+            w = write(2, "\n", 1);
+            (void)w;
+        }
+        __android_log_write(ANDROID_LOG_ERROR, "EGL_emulation", buf);
+    }
+    struct sigaction *old = (sig == SIGBUS) ? &s_oldBus : &s_oldSegv;
+    if (old->sa_flags & SA_SIGINFO) {
+        if (old->sa_sigaction) {
+            old->sa_sigaction(sig, info, uc_);
+            return;
+        }
+    } else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN &&
+            old->sa_handler != NULL) {
+        old->sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void rbglInstallCrashHandler()
+{
+    if (__sync_lock_test_and_set(&s_crashHandlerInstalled, 1))
+        return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = rbglCrashHandler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &s_oldSegv);
+    sigaction(SIGBUS, &sa, &s_oldBus);
+    ALOGE("rbgl crash handler installed pid=%d", (int)getpid());
+}
 
 EGLContext_t::EGLContext_t(EGLDisplay dpy, EGLConfig config, EGLContext_t* shareCtx) :
     dpy(dpy),
@@ -531,10 +619,13 @@ EGLBoolean egl_window_surface_t::swapBuffers()
     }
     DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
 
+    eglBreadcrumb("swap flush rcSurface=%u", rcSurface);
     rcEnc->rcFlushWindowColorBuffer(rcEnc, rcSurface);
 
+    eglBreadcrumb("swap queue rcSurface=%u buf=%p", rcSurface, (void*)buffer);
     queueWindowBuffer(nativeWindow, buffer);
     buffer = NULL;
+    eglBreadcrumb("swap dequeue rcSurface=%u", rcSurface);
     int dq = dequeueWindowBuffer(nativeWindow, &buffer);
     if (dq != NO_ERROR || !buffer) {
         /* Preview surfaces can be abandoned mid-swap; the old code
@@ -552,6 +643,14 @@ EGLBoolean egl_window_surface_t::swapBuffers()
     rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface,
             buffer->handle ? ((cb_handle_t *)(buffer->handle))->hostHandle : 0);
 
+    // Completion line for the first swaps: distinguishes "died inside
+    // swapBuffers" from "died drawing the next frame" (Fall logged
+    // swap #1 entry and then died; without this the two look alike).
+    if (mSwapLog <= 3)
+        ALOGE("rbgl win swap #%d done rcSurface=%u nextBuf=%p %dx%d pid=%d",
+                mSwapLog, rcSurface, (void*)buffer,
+                (int)buffer->width, (int)buffer->height, (int)getpid());
+    eglBreadcrumb("swap done rcSurface=%u", rcSurface);
     return EGL_TRUE;
 }
 
@@ -1044,13 +1143,23 @@ EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface eglSurface, EGLint attribu
             ret = s_display.getConfigAttrib(surface->config, EGL_CONFIG_ID, value);
             break;
         case EGL_WIDTH:
+        case EGL_HEIGHT: {
             surface->refreshSize();
-            *value = surface->getWidth();
+            *value = (attribute == EGL_WIDTH) ? surface->getWidth()
+                                              : surface->getHeight();
+            // Preview windows query 1x1 before layout while the buffer
+            // is already full-size; log what RS is told, first queries
+            // only, so a size-mismatch death is visible in logcat.
+            static volatile int s_queryLog = 0;
+            if (__sync_fetch_and_add(&s_queryLog, 1) < 8)
+                ALOGE("rbgl querySurface %s=%d (surf %dx%d) pid=%d",
+                        attribute == EGL_WIDTH ? "EGL_WIDTH" : "EGL_HEIGHT",
+                        *value, (int)surface->getWidth(),
+                        (int)surface->getHeight(), (int)getpid());
+            eglBreadcrumb("eglQuerySurface %s=%d",
+                    attribute == EGL_WIDTH ? "W" : "H", *value);
             break;
-        case EGL_HEIGHT:
-            surface->refreshSize();
-            *value = surface->getHeight();
-            break;
+        }
         case EGL_TEXTURE_FORMAT:
             *value = surface->getTextureFormat();
             break;
@@ -1184,6 +1293,8 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_c
         attrib_list+=2;
     }
 
+    rbglInstallCrashHandler();
+    eglBreadcrumb("eglCreateContext version=%d", version);
     setEGLThreadExitFn(&eglThreadExit);
     uint32_t rcShareCtx = 0;
     EGLContext_t * shareCtx = NULL;
@@ -1240,6 +1351,8 @@ EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
 
 EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx)
 {
+    rbglInstallCrashHandler();
+    eglBreadcrumb("eglMakeCurrent draw=%p read=%p ctx=%p", draw, read, ctx);
     VALIDATE_DISPLAY_INIT(dpy, EGL_FALSE);
     VALIDATE_SURFACE_RETURN(draw, EGL_FALSE);
     VALIDATE_SURFACE_RETURN(read, EGL_FALSE);

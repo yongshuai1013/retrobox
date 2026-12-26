@@ -78,6 +78,16 @@ emul "$OUT/libEGL_emulation.so" "-DLOG_TAG=\"EGL_emulation\" -DEGL_EGLEXT_PROTOT
 emul "$OUT/libGLESv1_CM_emulation.so" "-DLOG_TAG=\"GLES_emulation\" -DGL_GLEXT_PROTOTYPES" "$A/gl.cpp"
 emul "$OUT/libGLESv2_emulation.so" "-DLOG_TAG=\"GLESv2_emulation\" -DGL_GLEXT_PROTOTYPES" "$A/gl2.cpp"
 emul "$OUT/gralloc.retrobox.so" "-DLOG_TAG=\"gralloc_rbgl\"" "$A/gralloc.cpp"
+# 軟體 keymaster（4.2–4.4 的 keystore 用，見 native/keystore/）：
+# 密碼運算用客體韌體自己的 libcrypto.so，連結時對 stub 連、
+# 未解析符號執行時由客體的 libcrypto 解析。
+echo 'void rb_crypto_stub(void) {}' | $CC -shared -fPIC -x c - \
+    -Wl,-soname,libcrypto.so -o "$O/libcrypto.so"
+$CC -O2 -fPIC -shared -Wall \
+    -Wl,--hash-style=sysv -Wl,--allow-shlib-undefined \
+    -Wl,-z,max-page-size=4096 -Wl,-soname,keystore.retrobox.so \
+    -o "$OUT/keystore.retrobox.so" \
+    "$PROJ/native/keystore/keystore_retrobox.c" "$O/libcrypto.so"
 for f in "$OUT"/*.so; do "$BIN/llvm-strip" --strip-unneeded "$f"; done
 
 echo "== 3/3 主機渲染器（arm64）"

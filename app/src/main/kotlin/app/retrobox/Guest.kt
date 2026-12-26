@@ -115,6 +115,8 @@ class Guest internal constructor(private val app: Context, val id: String) {
                 cpus = Runtime.getRuntime().availableProcessors().coerceIn(1, 8),
                 verbose = Guests.verboseLogging(app),
                 gpu = gpu,
+                // 軟體 keymaster 也在這包裡，GPU 關著也要給（4.2–4.4 用）。
+                guestLibs = GpuAssets.directory(app),
                 nativeRunner = File(lib, "librbself.so").takeIf { it.isFile },
                 nativeMode = info.nativeMode && Build.SUPPORTED_64_BIT_ABIS.contains("arm64-v8a"),
                 recoveryMode = recovery,

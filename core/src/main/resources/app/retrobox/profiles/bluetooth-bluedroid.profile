@@ -14,14 +14,42 @@ on boot
 END
 
 [system]
+# 藍牙 binder 為 null 的根因不是 HAL 被刪：引擎以模擬器模式開機
+# （ro.kernel.qemu=1），4.2–4.4 的 SystemServer 因此不註冊
+# bluetooth_manager（logcat-system 印「No Bluetooh Service
+# (emulator)」），BluetoothAdapter 拿到的 binder 永遠是 null，
+# HAL 留得再齊也沒人去載。跟 BlueZ 世代一樣改 services 的 dex
+# 把那個判斷拿掉（DexPatch 認得 4.x 的訊息字串），
+# BluetoothManagerService 才會起來、去綁 com.android.bluetooth。
+patch += bluetooth-service
 # common 只留 gralloc 與 keystore 系模組，會把 bluetooth HAL 刪掉：
-# 藍牙 binder 因此為 null（設定頁印不支援）。保留下來（HCI 走引擎代答）。
-# 前綴只寫到「bluetooth.」：HAL 檔名不一定是 .default，
-# 寫死 .default 會讓平台變體檔在重新匯入時照樣被 keep-hal 清掉，
-# 看起來像設定沒生效。keystore.／keymaster. 前綴在 common 統一保留，
-# 不分藍牙世代（理由見 common.profile）。
+# 服務起來後 AdapterService 載不到 HAL 一樣開不了藍牙，保留下來
+# （HCI 走引擎代答）。前綴只寫到「bluetooth.」：HAL 檔名不一定是
+# .default，寫死 .default 會讓平台變體檔在重新匯入時照樣被
+# keep-hal 清掉，看起來像設定沒生效。keystore.／keymaster. 前綴
+# 在 common 統一保留，不分藍牙世代（理由見 common.profile）。
 # HAL 也可能住在 system/vendor/lib/hw（/vendor 的實體位置）：Tweaks 的
 # delete 與 keep-hal 都要認得那裡，見 Tweaks.kt。
-# 注意：已被舊版刪掉的客體樹要重新匯入韌體才拿得回來。
+# 注意：已被舊版刪掉的客體樹要重新匯入韌體才拿得回來；
+# dex patch 則是每次開機前套用，舊樹不用重新匯入。
 keep-hal += bluetooth.
 expose-hal += bluetooth.
+
+[files]
+# SystemServer 註冊 bluetooth_manager 的第二道門是
+# PackageManager.FEATURE_BLUETOOTH：韌體沒宣告就印
+# 「Bluetooth Hardware Not Present」同樣不註冊。原廠映像通常
+# 自帶這兩份，種一份標準內容保證宣告在（內容與 AOSP 相同，
+# 覆寫無副作用）；LE 那份給 BluetoothManagerService 判 BLE 用。
+system/etc/permissions/android.hardware.bluetooth.xml <<END
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.bluetooth" />
+</permissions>
+END
+system/etc/permissions/android.hardware.bluetooth_le.xml <<END
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.bluetooth_le" />
+</permissions>
+END

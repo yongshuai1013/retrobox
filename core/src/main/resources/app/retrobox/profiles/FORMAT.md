@@ -53,6 +53,8 @@ END
 | `[prop]` | 屬性名稱 | 加到 `default.prop` |
 | `[system]` | `egl = software` | `egl.cfg` 只用軟體實作 |
 | | `keep-hal` | `system/lib/hw` 只留這些開頭的檔案 |
+| | `expose-hal` | 只住在 vendor hw 目錄的 HAL 前綴，複製一份進 `system/lib/hw` 讓 libhardware 找得到 |
+| | `keystore-software` | 裝自家軟體 keymaster（4.2–4.4）並停用原廠 TEE 變體，避免 keystore exit 1 迴圈 |
 | | `delete` | 要刪掉的路徑（相對於客體根目錄） |
 | | `launcher-2d` | Launcher2 的 3D 版面換成 2D |
 | | `static-wallpaper` | 預設靜態桌布 |
@@ -68,7 +70,7 @@ END
 | | `plmn` | 測試 SIM 的 MCC+MNC（預設 `00101`） |
 | | `apn` | 加進 `apns-conf.xml` 的 APN |
 | | `init` | 行動網路相關的 init 內容 |
-| `[bluetooth]` | `mode` | `bluez` 或 `none` |
+| `[bluetooth]` | `mode` | `bluez`、`bluedroid` 或 `none` |
 | | `init` | 藍牙相關的 init 內容 |
 | `[files]` | 路徑 | 開機前寫進客體樹的檔案（`system/bin/` 下的會加上執行權限） |
 

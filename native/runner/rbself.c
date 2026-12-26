@@ -1800,6 +1800,184 @@ static int rb_ids_get(int pid, uid_t *u, gid_t *g)
     return sscanf(buf, "%u %u", (unsigned *)u, (unsigned *)g) == 2;
 }
 
+/* ---- virtual sigaltstack / set_tid_address ----
+ * Both used to pass through to the host kernel.  That is fatal for
+ * sigaltstack: main() installs a 1 MiB host alternate stack and the
+ * SIGSYS + fault handlers run SA_ONSTACK on it, but the guest
+ * bionic's main-thread init installs its own (small) alternate
+ * stack, replacing the host one for that thread; the old-ss query
+ * also leaked the host stack to the guest.  The next trap or fault
+ * then builds its kernel sigframe on the guest stack instead --
+ * and if the trap fires while already on that stack (a guest
+ * SA_ONSTACK handler making a trapped call), the frame plus the
+ * trampoline pushes overrun it and delivery itself faults: exit
+ * 139 with the fault logger on the same exhausted stack.  A guest
+ * SS_DISABLE likewise removed the host stack outright.  (AE-Plus's
+ * native supervisor avoids this differently: it never traps
+ * sigaltstack, installs no host altstack and runs its lean,
+ * buffer-pool SIGSYS handler without SA_ONSTACK on whatever stack
+ * the guest thread has.  Our handler is heavy host libc code that
+ * needs its private stack, so we keep the host altstack and
+ * virtualise the guest's instead.)
+ * set_tid_address passthrough likewise overwrote the host main
+ * thread's clear_child_tid with a guest TCB address that the
+ * execve emulation then unmaps/remaps under it.
+ * So both are recorded per guest thread and answered from the
+ * record; the host kernel state is never touched.  The record is
+ * a tid-keyed table, not __thread: the handler runs with the host
+ * main thread's TPIDR swapped in, so C TLS would alias every
+ * guest thread onto the main thread's slot.  Handler entry is
+ * serialised by the rb_hstk lock, so the table needs no lock.
+ * Limits of the fiction: guest SA_ONSTACK handlers are delivered
+ * on the host altstack (main thread) or the normal stack (cloned
+ * threads, which have no host altstack), not on the recorded
+ * guest stack, and SS_AUTODISARM is recorded but not acted on.
+ * pthread_join still works: clone's CLONE_CHILD_CLEARTID (not
+ * trapped) keeps the kernel clear+wake on the same tid address
+ * bionic re-registers via set_tid_address. */
+#ifndef SS_ONSTACK
+#define SS_ONSTACK 1
+#endif
+#ifndef SS_DISABLE
+#define SS_DISABLE 2
+#endif
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM (1U << 31)
+#endif
+#ifndef AT_MINSIGSTKSZ
+#define AT_MINSIGSTKSZ 51
+#endif
+#define RB_VTHREAD_MAX 512
+struct rb_vthread {
+    int tid;                 /* 0 = free slot */
+    int pid;
+    uintptr_t tpidr;         /* guest TPIDR_EL0 at registration */
+    void *ss_sp;
+    int ss_flags;            /* SS_DISABLE, or 0 / SS_AUTODISARM */
+    size_t ss_size;
+    int *tid_addr;
+};
+static struct rb_vthread rb_vthreads[RB_VTHREAD_MAX];
+static int rb_vthread_rr;
+
+static void rb_vthreads_reset(void)
+{
+    memset(rb_vthreads, 0, sizeof(rb_vthreads));
+    rb_vthread_rr = 0;
+}
+
+/* This thread's record, created disabled (the kernel-exec / fresh
+ * clone state) on first use.  A guest fork is not trapped, so the
+ * child inherits the table copy with the forking thread's record
+ * under its old tid/pid: adopt it by guest TPIDR (unique per
+ * thread, carried across fork) when the pid differs, which is
+ * exactly the kernel's fork-inherits-altstack rule.  Same-pid
+ * TPIDR reuse by a later thread must not adopt, hence the pid
+ * check.  A recycled tid whose TPIDR changed is a new thread:
+ * reset its record rather than resurrect the dead one's. */
+static struct rb_vthread *rb_vthread_self(uintptr_t guest_tpidr)
+{
+    long tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    long pid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    struct rb_vthread *free_ent = NULL, *adopt = NULL;
+    int i;
+    for (i = 0; i < RB_VTHREAD_MAX; i++) {
+        struct rb_vthread *e = &rb_vthreads[i];
+        if (!e->tid) {
+            if (!free_ent) free_ent = e;
+            continue;
+        }
+        if (e->tid == (int)tid && e->pid == (int)pid) {
+            if (e->tpidr && guest_tpidr && e->tpidr != guest_tpidr) {
+                memset(e, 0, sizeof(*e));
+                e->tid = (int)tid;
+                e->pid = (int)pid;
+                e->ss_flags = SS_DISABLE;
+            }
+            if (!e->tpidr) e->tpidr = guest_tpidr;
+            return e;
+        }
+        if (!adopt && guest_tpidr && e->tpidr == guest_tpidr &&
+            e->pid != (int)pid)
+            adopt = e;
+    }
+    if (adopt) {
+        adopt->tid = (int)tid;
+        adopt->pid = (int)pid;
+        return adopt;
+    }
+    if (!free_ent) {
+        /* Full: evict a record from another process image (fork
+         * leftovers) or a dead thread, else round-robin. */
+        for (i = 0; i < RB_VTHREAD_MAX && !free_ent; i++) {
+            struct rb_vthread *e = &rb_vthreads[i];
+            if (e->pid != (int)pid ||
+                HOST_CALL(__NR_tgkill, e->pid, e->tid, 0, 0, 0, 0) < 0)
+                free_ent = e;
+        }
+        if (!free_ent)
+            free_ent = &rb_vthreads[rb_vthread_rr++ % RB_VTHREAD_MAX];
+    }
+    memset(free_ent, 0, sizeof(*free_ent));
+    free_ent->tid = (int)tid;
+    free_ent->pid = (int)pid;
+    free_ent->tpidr = guest_tpidr;
+    free_ent->ss_flags = SS_DISABLE;
+    return free_ent;
+}
+
+/* Kernel sigaltstack semantics against the record: old stack is
+ * reported first (even when the new one is then rejected), a
+ * NULL ss is a pure query, SS_DISABLE clears, unknown flag bits
+ * are EINVAL, a too-small stack is ENOMEM, and changing the
+ * stack while running on it is EPERM. */
+static long rb_do_sigaltstack(long ss_arg, long oss_arg,
+                              uintptr_t sp, uintptr_t guest_tpidr)
+{
+    const stack_t *ss = (const stack_t *)(uintptr_t)ss_arg;
+    stack_t *oss = (stack_t *)(uintptr_t)oss_arg;
+    struct rb_vthread *vt = rb_vthread_self(guest_tpidr);
+    int onstack = vt->ss_sp && sp >= (uintptr_t)vt->ss_sp &&
+                  sp - (uintptr_t)vt->ss_sp < vt->ss_size;
+    if (oss) {
+        oss->ss_sp = vt->ss_sp;
+        oss->ss_size = vt->ss_size;
+        oss->ss_flags = vt->ss_flags == SS_DISABLE
+                            ? SS_DISABLE
+                            : vt->ss_flags | (onstack ? SS_ONSTACK : 0);
+    }
+    if (!ss) return 0;
+    if (ss->ss_flags == SS_DISABLE) {
+        if (onstack) return -EPERM;
+        vt->ss_sp = NULL;
+        vt->ss_size = 0;
+        vt->ss_flags = SS_DISABLE;
+        return 0;
+    }
+    if (ss->ss_flags & ~(int)SS_AUTODISARM) return -EINVAL;
+    {
+        unsigned long minsz = getauxval(AT_MINSIGSTKSZ);
+        if (!minsz) minsz = 5120;   /* arm64 kernel MINSIGSTKSZ */
+        if (ss->ss_size < minsz) return -ENOMEM;
+    }
+    if (onstack) return -EPERM;
+    vt->ss_sp = ss->ss_sp;
+    vt->ss_size = ss->ss_size;
+    vt->ss_flags = ss->ss_flags & (int)SS_AUTODISARM;
+    return 0;
+}
+
+/* Record only, return the tid exactly as the kernel does.  The
+ * kernel clear+wake on thread exit still happens for pthread
+ * threads via clone's CLONE_CHILD_CLEARTID (see above); a guest
+ * relying on set_tid_address alone for that wake would hang. */
+static long rb_do_set_tid_address(long addr, uintptr_t guest_tpidr)
+{
+    struct rb_vthread *vt = rb_vthread_self(guest_tpidr);
+    vt->tid_addr = (int *)(uintptr_t)addr;
+    return HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+}
+
 static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -2416,6 +2594,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             /* child: new guest process */
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */
+            rb_vthreads_reset(); /* exec: altstack/tid_addr do not survive */
             memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
             memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
             HOST_CALL(__NR_munmap, (long)GUEST_BASE, (long)(GUEST_END - GUEST_BASE), 0, 0, 0, 0);
@@ -2458,6 +2637,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_ids_put();
         memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
         memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
+        /* In-place exec fallback: kernel exec would kill the other
+         * threads and clear altstack/tid_addr; reset the records
+         * to match (surviving threads re-register on next use). */
+        rb_vthreads_reset();
         stack_top = rb_new_stack();
         sp = rb_setup_stack(stack_top, &img, argc, hargv, henvp, envc, ag);
         /* rewrite the trapped context into a fresh program entry */
@@ -3418,25 +3601,31 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         break;
     }
 #endif
+    /* Virtualised per-thread state (see rb_vthread above): never
+     * let these reach the host kernel, whose altstack and
+     * clear_child_tid belong to the supervisor. */
+#ifdef __NR_sigaltstack
+    case __NR_sigaltstack:
+        res = rb_do_sigaltstack(r[0], r[1],
+                                (uintptr_t)uc->uc_mcontext.sp, saved_tpidr);
+        break;
+#endif
+#ifdef __NR_set_tid_address
+    case __NR_set_tid_address:
+        res = rb_do_set_tid_address(r[0], saved_tpidr);
+        break;
+#endif
     /* Early-init passthroughs: trapped only so the trace ring shows
-     * how far bionic static init got (main-thread late installs the
-     * alternate signal stack and tid address; malloc/ifunc/RELRO do
+     * how far bionic static init got (malloc/ifunc/RELRO do
      * mprotect+munmap; arc4random does getrandom; clock_gettime only
      * reaches a svc when the vdso path is broken).  Semantics are
      * the host kernel's, unchanged.  futex is deliberately absent:
      * a waiting futex in here would hold the handler stack lock. */
-#if defined(__NR_sigaltstack) || defined(__NR_set_tid_address) || \
-    defined(__NR_mprotect) || defined(__NR_munmap) || \
+#if defined(__NR_mprotect) || defined(__NR_munmap) || \
     defined(__NR_getrandom) || defined(__NR_uname) || \
     defined(__NR_clock_gettime) || defined(__NR_gettimeofday) || \
     defined(__NR_sched_getaffinity) || defined(__NR_sysinfo) || \
     defined(__NR_getrlimit) || defined(__NR_madvise)
-#ifdef __NR_sigaltstack
-    case __NR_sigaltstack:
-#endif
-#ifdef __NR_set_tid_address
-    case __NR_set_tid_address:
-#endif
 #ifdef __NR_mprotect
     case __NR_mprotect:
 #endif
@@ -3779,7 +3968,7 @@ static const int rb_trapped[] = {
 #ifdef __NR_fremovexattr
     __NR_fremovexattr,
 #endif
-    /* early-init passthrough trace set (see handler) */
+    /* virtualised altstack/tid_addr + early-init passthroughs */
 #ifdef __NR_sigaltstack
     __NR_sigaltstack,
 #endif
