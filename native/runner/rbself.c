@@ -110,7 +110,7 @@ static uintptr_t rb_arena_next = ARENA_START;
 static uintptr_t rb_heap_cur;
 static uintptr_t rb_stack_next = STACK_START;
 
-enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3 };
+enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4 };
 static unsigned char rb_fd_kind[4096];
 
 /* Guest-world state for trapped syscalls (see handler): the host app uid
@@ -157,6 +157,24 @@ static long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long 
  * guest's; swapping in this value (and restoring the guest's on the
  * way out) keeps host TLS (errno, malloc arenas) intact. */
 static uintptr_t rb_host_tpidr;
+
+/* Last guest TPIDR_EL0 seen at a trap, for change logging: the first
+ * traps of a fresh program should show 0 (kernel exec state) flipping
+ * to the guest TCB once bionic sets TLS; a trap arriving with the
+ * host value, or still 0 long after entry, is the smoking gun for a
+ * TLS/canary abort.  Capped: many guest threads alternate TPIDRs. */
+static uintptr_t rb_last_tpidr;
+static int rb_last_tpidr_pid;
+static int rb_tls_log_count;
+
+static const char *rb_tpidr_class(uintptr_t t)
+{
+    if (!t) return "zero";
+    if (t == rb_host_tpidr) return "HOST";
+    if ((t >= GUEST_BASE && t < GUEST_END) ||
+        (t >= RB_EXEC_LO && t < RB_EXEC_HI)) return "guest";
+    return "other";
+}
 
 uid_t rbself_uid(void) { return v_uid; }
 gid_t rbself_gid(void) { return v_gid; }
@@ -381,6 +399,16 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
             }
             continue;
         }
+        if (p->p_type == PT_TLS) {
+            /* Guest TLS template: bionic's static-TLS layout reads this
+             * from AT_PHDR; log it so a TLS/canary abort can be checked
+             * against what the loader actually presented. */
+            rb_log("load %s PT_TLS vaddr=%lx filesz=%lx memsz=%lx align=%lx",
+                   host_path, (unsigned long)(load_bias + p->p_vaddr),
+                   (unsigned long)p->p_filesz, (unsigned long)p->p_memsz,
+                   (unsigned long)p->p_align);
+            continue;
+        }
         if (p->p_type != PT_LOAD) continue;
         addr = load_bias + (p->p_vaddr & ~0xfffULL);
         end = load_bias + ((p->p_vaddr + p->p_memsz + 0xfff) & ~0xfffULL);
@@ -547,10 +575,37 @@ static uintptr_t rb_setup_stack(uintptr_t top, const struct rb_loaded *img,
         memcpy((void *)cur, argv[i], len);
         tmp_argv[i] = cur;
     }
-    cur -= 16;
+    /* AT_RANDOM: 16 bytes the kernel would have drawn from its RNG.
+     * Bionic seeds __stack_chk_guard from the first 8, so these must
+     * be real entropy (the old pid-derived pattern made the guest
+     * canary predictable) and 8-aligned for that uintptr_t load. */
+    cur = (cur - 16) & ~7ULL;
     random_addr = cur;
-    for (i = 0; i < 16; i++)
-        ((unsigned char *)cur)[i] = (unsigned char)(i * 31 + (int)getpid());
+    {
+        size_t got = 0;
+        while (got < 16) {
+            long n = HOST_CALL(278 /* __NR_getrandom */,
+                               (long)(cur + got), (long)(16 - got), 0, 0, 0, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        if (got < 16) {
+            rb_log("auxv: getrandom short (%zu/16), padding AT_RANDOM", got);
+            for (i = (int)got; i < 16; i++)
+                ((unsigned char *)cur)[i] =
+                    (unsigned char)(i * 31 + (int)getpid() + (int)(cur >> 4));
+        }
+    }
+    rb_log("auxv: sp-block phdr=%lx phnum=%u entry=%lx base=%lx "
+           "hwcap=%lx hwcap2=%lx AT_RANDOM=%lx seed=%016lx %016lx",
+           (unsigned long)img->phdr, img->phnum,
+           (unsigned long)img->entry,
+           (unsigned long)(img->has_interp ? img->interp_base : 0),
+           (unsigned long)getauxval(AT_HWCAP),
+           (unsigned long)getauxval(26 /* AT_HWCAP2 */),
+           (unsigned long)random_addr,
+           (unsigned long)*(uintptr_t *)random_addr,
+           (unsigned long)*(uintptr_t *)(random_addr + 8));
 
     /* contiguous block: [argc][argv..][NULL][envp..][NULL][auxv..] */
     {
@@ -577,6 +632,7 @@ static uintptr_t rb_setup_stack(uintptr_t top, const struct rb_loaded *img,
     AUX(AT_GID, v_gid);
     AUX(AT_EGID, v_egid);
     AUX(AT_HWCAP, getauxval(AT_HWCAP));
+    AUX(26 /* AT_HWCAP2 */, getauxval(26));
     AUX(AT_CLKTCK, 100);
     AUX(AT_SECURE, 0);
     AUX(AT_RANDOM, random_addr);
@@ -712,16 +768,73 @@ static int rb_is_props_path(const char *ag)
                   !strncmp(ag, "/dev/__properties__/", 20));
 }
 
-/* open() of the property area creates the backing file (O_CREAT) and
- * main() pre-creates it; make stat/access see the same existence. */
-static void rb_props_ensure(void)
+/* Property-area backing shape (bionic prop_area, Android 8.0):
+ * PA_SIZE file, 128-byte header {bytes_used, serial, magic, version,
+ * reserved[28]}, then data_: root prop_bt (20 bytes) plus the
+ * PROP_VALUE_MAX dirty-backup block, so a fresh area reports
+ * bytes_used = 20 + 92 = 112, serial = 0.  The old backing was a
+ * 0-byte file: a reader mmap'ing it before init's area_init ran got
+ * a valid mapping over an empty file (SIGBUS on the magic check, or
+ * a magic/version mismatch), and a previous boot's area survived
+ * untouched because openat strips O_TRUNC.  Seed the real shape:
+ * main() resets it (fresh-boot tmpfs semantics; rbself is launched
+ * once per boot for /init), and ensure() only repairs a short file
+ * so it never races init's own memset/header rewrite of a full-size
+ * area. */
+#define RB_PA_SIZE  (128 * 1024)
+#define RB_PA_MAGIC 0x504f5250u
+#define RB_PA_VERSION 0xfc6ed0abu
+#define RB_PA_HDR   128
+#define RB_PA_BYTES_USED_INIT 112
+
+static void rb_props_log_header(const char *when, long fd)
+{
+    /* fstat+pread only: never lseek a guest fd, its offset is the
+     * guest's state, not ours to move for a log line. */
+    unsigned int hdr[4] = {0, 0, 0, 0};
+    struct stat st;
+    long size = HOST_CALL(__NR_fstat, fd, (long)&st, 0, 0, 0, 0) == 0
+                    ? (long)st.st_size : -1;
+    long n = HOST_CALL(__NR_pread64, fd, (long)hdr, sizeof(hdr), 0, 0, 0);
+    rb_log("props: %s size=%ld hdr_read=%ld bytes_used=%u serial=%u "
+           "magic=%08x version=%08x", when, size, n,
+           hdr[0], hdr[1], hdr[2], hdr[3]);
+}
+
+static void rb_props_seed(int reset)
 {
     long fd;
     if (!rb_props_host[0]) return;
     fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
-                   O_WRONLY | O_CREAT | O_APPEND, 0644, 0, 0);
-    if (fd >= 0)
-        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+                   O_RDWR | O_CREAT, 0644, 0, 0);
+    if (fd < 0) {
+        rb_log("props: seed open failed res=%ld", fd);
+        return;
+    }
+    long size = HOST_CALL(__NR_lseek, fd, 0, SEEK_END, 0, 0, 0);
+    if (reset || size < RB_PA_SIZE) {
+        unsigned char buf[RB_PA_HDR + RB_PA_BYTES_USED_INIT];
+        memset(buf, 0, sizeof(buf));
+        ((unsigned int *)buf)[0] = RB_PA_BYTES_USED_INIT;
+        ((unsigned int *)buf)[2] = RB_PA_MAGIC;
+        ((unsigned int *)buf)[3] = RB_PA_VERSION;
+        /* Truncate to 0 first: ftruncate to the same size would keep
+         * a previous area's trie bytes beyond the seeded header. */
+        HOST_CALL(__NR_ftruncate, fd, 0, 0, 0, 0, 0);
+        HOST_CALL(__NR_ftruncate, fd, RB_PA_SIZE, 0, 0, 0, 0);
+        HOST_CALL(__NR_pwrite64, fd, (long)buf, sizeof(buf), 0, 0, 0);
+        rb_log("props: seeded fresh area (reset=%d old_size=%ld)", reset, size);
+    }
+    if (reset)
+        rb_props_log_header("after seed", fd);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+}
+
+/* stat/access/open of the property area must see the same seeded
+ * file main() prepared, not a nonexistent tree path. */
+static void rb_props_ensure(void)
+{
+    rb_props_seed(0);
 }
 
 /* ---------- syscall handler ---------- */
@@ -1092,6 +1205,19 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     rb_trace[trace_slot].pc = (uintptr_t)uc->uc_mcontext.pc;
     rb_trace[trace_slot].lr = (uintptr_t)r[30];
     rb_trace[trace_slot].path[0] = 0;
+    if ((saved_tpidr != rb_last_tpidr ||
+         rb_trace[trace_slot].pid != rb_last_tpidr_pid) &&
+        rb_tls_log_count < 64) {
+        rb_tls_log_count++;
+        rb_log("tls: pid=%d nr=%ld pc=%lx tpidr %lx(%s) -> %lx(%s)%s",
+               rb_trace[trace_slot].pid, nr,
+               (unsigned long)uc->uc_mcontext.pc,
+               (unsigned long)rb_last_tpidr, rb_tpidr_class(rb_last_tpidr),
+               (unsigned long)saved_tpidr, rb_tpidr_class(saved_tpidr),
+               rb_tls_log_count == 64 ? " [tls log capped]" : "");
+        rb_last_tpidr = saved_tpidr;
+        rb_last_tpidr_pid = rb_trace[trace_slot].pid;
+    }
     {
         const char *tp = NULL;
         switch (nr) {
@@ -1187,8 +1313,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * SELinux contexts; a single backing file keeps every guest
          * process coherent on 8.0 bionic. */
         if (rb_is_props_path(ag)) {
+            rb_props_ensure();
             res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
                             (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_PROPS;
+            rb_log("props: open %s flags=%lx -> fd=%ld", ag,
+                   (unsigned long)flags, res);
+            if (res >= 0) rb_props_log_header("at open", res);
             break;
         }
         if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
@@ -1207,6 +1338,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         {
             const struct { unsigned long flags, mode, resolve; } *how = (const void *)r[2];
             char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+            int is_props = 0;
             const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
             if (ag && rb_is_fake_path(ag)) {
                 char fbuf[1024];
@@ -1216,14 +1348,21 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 res = HOST_CALL(__NR_openat, AT_FDCWD, (long)ag,
                                 (long)how->flags, (long)how->mode, 0, 0);
             } else if (rb_is_props_path(ag)) {
+                rb_props_ensure();
                 res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
                                 ((long)how->flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+                is_props = 1;
+                if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_PROPS;
+                rb_log("props: openat2 %s flags=%lx -> fd=%ld", ag,
+                       (unsigned long)how->flags, res);
+                if (res >= 0) rb_props_log_header("at openat2", res);
             } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
                 res = HOST_CALL(__NR_openat, AT_FDCWD, (long)hpath,
                                 (long)how->flags, (long)how->mode, 0, 0);
             else
                 res = -ENOSYS;
-            if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+            if (res >= 0 && res < 4096 && !is_props)
+                rb_fd_kind[res] = FD_NONE;
         }
         break;
 #endif
@@ -1610,6 +1749,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_log("execve %s -> entry %lx (interp %d) [forked pid %d]",
                    ag, (unsigned long)uc->uc_mcontext.pc, img.has_interp, (int)getpid());
             saved_tpidr = 0;   /* fresh program: kernel would give 0 */
+            rb_last_tpidr = 0;
+            rb_last_tpidr_pid = 0;
+            rb_tls_log_count = 0;
             goto done;         /* sigreturn in the child */
         }
         if (pid > 0) {
@@ -1634,6 +1776,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         r[1] = (greg_t)(sp + sizeof(uintptr_t));
         r[2] = (greg_t)(sp + sizeof(uintptr_t) + (argc + 1) * sizeof(uintptr_t));
         rb_log("execve %s -> entry %lx (interp %d)", ag, (unsigned long)uc->uc_mcontext.pc, img.has_interp);
+        /* Same fresh-program TLS state as the fork path: without this
+         * the new image starts on the old program's TCB (which the
+         * reload may have unmapped) instead of kernel-given 0. */
+        saved_tpidr = 0;
+        rb_last_tpidr = 0;
+        rb_last_tpidr_pid = 0;
+        rb_tls_log_count = 0;
         goto done;   /* sigreturn with rewritten regs */
     }
 #endif
@@ -1705,6 +1854,27 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             } else {
                 res = (long)p;
             }
+        }
+        if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_PROPS) {
+            rb_log("props: mmap fd=%d addr=%lx len=%zu prot=%lx flags=%lx "
+                   "off=%ld -> %lx", fd, (unsigned long)addr, len,
+                   (unsigned long)prot, (unsigned long)flags, off,
+                   (unsigned long)res);
+            rb_props_log_header("at mmap", fd);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_ftruncate
+    case __NR_ftruncate: {
+        /* Trapped only so property-area sizing is visible: bionic's
+         * map_prop_area_rw ftruncates to PA_SIZE before mmap; if that
+         * call never appears, area_init took another path.  Semantics
+         * are plain pass-through. */
+        res = HOST_CALL(__NR_ftruncate, r[0], r[1], 0, 0, 0, 0);
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_PROPS) {
+            rb_log("props: ftruncate fd=%ld len=%ld -> %ld", r[0], r[1], res);
+            rb_props_log_header("after ftruncate", r[0]);
         }
         break;
     }
@@ -1879,6 +2049,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (res == 0) {
             struct stat *st = (struct stat *)(uintptr_t)r[1];
             rb_fix_owner(&st->st_uid, &st->st_gid, NULL, (int)r[0]);
+            if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_PROPS)
+                rb_log("props: fstat fd=%ld size=%lld mode=%o", r[0],
+                       (long long)st->st_size, (unsigned)st->st_mode);
         }
         break;
     }
@@ -2494,6 +2667,9 @@ static const int rb_trapped[] = {
 #ifdef __NR_mmap
     __NR_mmap,
 #endif
+#ifdef __NR_ftruncate
+    __NR_ftruncate,
+#endif
 #ifdef __NR_getuid
     __NR_getuid,
 #endif
@@ -2678,7 +2854,11 @@ static int rb_install_filter(void)
 
 /* Deterministic jump to the guest entry: AAPCS args x0=entry, x1=sp,
  * x2=argc, x3=argv, x4=envp.  On exit x0=argc, x1=argv, x2=envp, sp and
- * pc set — exactly what a guest _start / linker entry expects. */
+ * pc set — exactly what a guest _start / linker entry expects.
+ * TPIDR_EL0 is cleared last: a kernel exec gives the new program 0,
+ * and guest early-init code that touches TLS before bionic installs
+ * its own TCB must not silently read/write the host's TLS block
+ * (errno, stack-guard slot, pthread self) instead. */
 __asm__(".text\n"
         ".globl rb_jump\n"
         ".type rb_jump, %function\n"
@@ -2688,6 +2868,7 @@ __asm__(".text\n"
         "  mov x0, x2\n"
         "  mov x1, x3\n"
         "  mov x2, x4\n"
+        "  msr tpidr_el0, xzr\n"
         "  br x16\n"
         ".size rb_jump, .-rb_jump\n");
 extern void rb_jump(uintptr_t entry, uintptr_t sp, long argc, void *argv, void *envp);
@@ -2721,6 +2902,23 @@ static void rb_puthex(uintptr_t v)
         HOST_CALL(__NR_write, 2, (long)&c, 1, 0, 0, 0);
     }
 }
+/* Safe peek at guest memory from the fault handler: pread on
+ * /proc/self/mem returns -EIO for unmapped pages (zeros for mapped
+ * PROT_NONE) instead of faulting again inside the handler (and unlike
+ * process_vm_readv it is not on the host app seccomp blocklist,
+ * where a SIGSYS here would truncate the fault log).  Returns
+ * bytes read. */
+static long rb_peek(uintptr_t addr, void *buf, size_t len)
+{
+    long fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)"/proc/self/mem",
+                        O_RDONLY, 0, 0, 0);
+    long n;
+    if (fd < 0) return fd;
+    n = HOST_CALL(__NR_pread64, fd, (long)buf, (long)len, (long)addr, 0, 0);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    return n;
+}
+
 static void rb_fault(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -2741,7 +2939,71 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
     rb_puts2(" x1="); rb_puthex((uintptr_t)r[1]);
     rb_puts2(" x2="); rb_puthex((uintptr_t)r[2]);
     rb_puts2(" x8="); rb_puthex((uintptr_t)r[8]);
-    rb_puts2("\nrbself: last traps:\n");
+    rb_puts2(" x29="); rb_puthex((uintptr_t)r[29]);
+    {
+        /* TLS state at fault time: whose TCB is installed, and what
+         * its first slots hold (slot0=self, 1=thread id, 2=errno,
+         * 5=stack-guard slot on bionic layouts that reserve it). */
+        uintptr_t tpidr;
+        uintptr_t slots[8];
+        long n;
+        int i;
+        __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+        rb_puts2("\nrbself: tpidr=0x"); rb_puthex(tpidr);
+        rb_puts2(" ("); rb_puts2(rb_tpidr_class(tpidr)); rb_puts2(")");
+        rb_puts2(" host_tpidr=0x"); rb_puthex(rb_host_tpidr);
+        n = tpidr ? rb_peek(tpidr, slots, sizeof(slots)) : -1;
+        rb_puts2(" tls_slots_read="); rb_puthex((uintptr_t)n);
+        if (n == (long)sizeof(slots)) {
+            for (i = 0; i < 8; i++) {
+                rb_puts2(" ["); rb_puthex((uintptr_t)i);
+                rb_puts2("]=0x"); rb_puthex(slots[i]);
+            }
+        }
+        rb_puts2("\n");
+    }
+    {
+        /* Frame-pointer chain (x29 -> {prev x29, lr}), peeked safely:
+         * names the abort/__stack_chk_fail caller chain beyond lr. */
+        uintptr_t fp = (uintptr_t)r[29];
+        int i;
+        rb_puts2("rbself: fp-chain:");
+        for (i = 0; i < 8 && fp; i++) {
+            uintptr_t pair[2];
+            if (rb_peek(fp, pair, sizeof(pair)) != (long)sizeof(pair)) {
+                rb_puts2(" [unreadable fp=0x"); rb_puthex(fp); rb_puts2("]");
+                break;
+            }
+            rb_puts2(" lr=0x"); rb_puthex(pair[1]);
+            if (pair[0] <= fp) break;   /* chain must ascend the stack */
+            fp = pair[0];
+        }
+        rb_puts2("\n");
+    }
+    {
+        /* Property-area header at fault time, read raw from the
+         * backing file (no libc: TPIDR may be the guest's). */
+        long fd = rb_props_host[0]
+            ? HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+                        O_RDONLY, 0, 0, 0)
+            : -1;
+        rb_puts2("rbself: props fd="); rb_puthex((uintptr_t)fd);
+        if (fd >= 0) {
+            unsigned int hdr[4] = {0, 0, 0, 0};
+            long size = HOST_CALL(__NR_lseek, fd, 0, SEEK_END, 0, 0, 0);
+            long n = HOST_CALL(__NR_pread64, fd, (long)hdr, sizeof(hdr),
+                               0, 0, 0);
+            rb_puts2(" size="); rb_puthex((uintptr_t)size);
+            rb_puts2(" hdr_read="); rb_puthex((uintptr_t)n);
+            rb_puts2(" bytes_used="); rb_puthex(hdr[0]);
+            rb_puts2(" serial="); rb_puthex(hdr[1]);
+            rb_puts2(" magic="); rb_puthex(hdr[2]);
+            rb_puts2(" version="); rb_puthex(hdr[3]);
+            HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+        }
+        rb_puts2("\n");
+    }
+    rb_puts2("rbself: last traps:\n");
     {
         int ti, ttot = rb_trace_pos, tstart = ttot > 64 ? ttot - 64 : 0;
         for (ti = tstart; ti < ttot; ti++) {
@@ -2818,11 +3080,11 @@ int main(int argc, char **argv, char **envp)
             rb_socks_dir[0] = 0;
         }
     }
-    {
-        int pfd = open(rb_props_host, O_CREAT | O_APPEND | O_WRONLY, 0644);
-        if (pfd >= 0)
-            close(pfd);
-    }
+    /* Fresh boot: /dev is tmpfs, so the property area is born empty
+     * every boot.  Reset+seed it here (once per rbself launch, i.e.
+     * once per guest boot) instead of letting a previous boot's
+     * contents leak into this one. */
+    rb_props_seed(1);
     guest_argv = argv + 3;
     guest_argc = argc - 3;
     while (envp[envc]) envc++;
@@ -2890,8 +3152,10 @@ int main(int argc, char **argv, char **envp)
     rb_trace_on = getenv("RBSELF_TRACE") != NULL;
     rb_ids_put();
     rb_binder_init();
-    rb_log("rbself: entering guest entry=%lx interp=%d sp=%lx argc=%d",
-           (unsigned long)img.entry, img.has_interp, (unsigned long)sp, guest_argc);
+    rb_log("rbself: entering guest entry=%lx interp=%d sp=%lx argc=%d "
+           "host_tpidr=%lx guest_tpidr=0",
+           (unsigned long)img.entry, img.has_interp, (unsigned long)sp, guest_argc,
+           (unsigned long)rb_host_tpidr);
     {
         uintptr_t entry = img.has_interp ? img.interp_entry : img.entry;
         void *argvp = (void *)(sp + sizeof(uintptr_t));

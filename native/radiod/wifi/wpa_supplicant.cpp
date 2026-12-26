@@ -53,6 +53,29 @@ std::string clean(std::string s) {
         if (c == '\t' || c == '\n' || c == '\r' || c == '"') c = '_';
     return s.substr(0, 32);
 }
+
+/** ctrl socket 名 → 介面名（wpa_eth0 → eth0、wpa_wlan0 → wlan0）。 */
+std::string ifaceName(const std::string& socket) {
+    return socket.rfind("wpa_", 0) == 0 ? socket.substr(4) : socket;
+}
+
+/**
+ * 4.2 起框架共用一條 supplicant socket，命令帶「IFNAME=wlan0 」前綴指定
+ * 介面（WifiNative.mInterfacePrefix）。不剝掉的話第一詞是 IFNAME=wlan0、
+ * verb 全對不上，SCAN／STATUS／DRIVER／BSS 一律掉進最後的回 OK，設定頁
+ * 就永遠卡在搜尋。舊客體（eth0）不帶前綴，剝不到就原樣回傳，兩邊都通。
+ * 只有前綴、沒有 verb 的命令回空字串，呼叫端回 FAIL。
+ */
+std::string stripIfname(std::string cmd) {
+    while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r')) cmd.pop_back();
+    while (cmd.rfind("IFNAME=", 0) == 0) {
+        size_t space = cmd.find(' ');
+        if (space == std::string::npos) return "";
+        cmd = cmd.substr(space + 1);
+        while (!cmd.empty() && cmd.front() == ' ') cmd.erase(cmd.begin());
+    }
+    return cmd;
+}
 }  // namespace
 
 std::string Wpa::quotedSsid() const { return "\"" + clean(r_.host.ssid) + "\""; }
@@ -92,7 +115,13 @@ void Wpa::onPacket() {
 }
 
 void Wpa::event(const std::string& text) {
-    std::string msg = "<3>" + text;
+    // wlan0 客體的事件要帶 IFNAME= 前綴：WifiMonitor 靠它分派到 wlan0 的
+    // monitor，沒前綴的事件它當 p2p0 的，掃描／連線事件就被丟掉。原生層
+    // （wifi_wait_on_socket）認的形狀是「IFNAME=wlan0 <3>CTRL-…」，它剝掉
+    // <3> 後 WifiMonitor 再以空格切出介面名。eth0 舊客體的 WifiMonitor
+    // 不認前綴，維持原樣。
+    std::string msg = ifaceName(r_.cfg.wpaSocket) == "wlan0" ? "IFNAME=wlan0 <3>" : "<3>";
+    msg += text;
     for (auto it = monitors_.begin(); it != monitors_.end();) {
         sockaddr_un a{};
         a.sun_family = AF_UNIX;
@@ -180,7 +209,9 @@ void Wpa::disconnect(bool announce) {
     state_ = DISCONNECTED;
 }
 
-std::string Wpa::command(const std::string& cmd, const std::string& from) {
+std::string Wpa::command(const std::string& raw, const std::string& from) {
+    std::string cmd = stripIfname(raw);
+    if (cmd.empty()) return "FAIL\n";
     std::string verb = word(cmd, 0);
     if (verb == "ATTACH") {
         if (std::find(monitors_.begin(), monitors_.end(), from) == monitors_.end()) monitors_.push_back(from);
@@ -349,6 +380,21 @@ std::string Wpa::command(const std::string& cmd, const std::string& from) {
             snprintf(line, sizeof line, "%s rssi %d\n", clean(r_.host.ssid).c_str(), r_.host.rssi);
             return line;
         }
+        if (sub == "WLS_BATCHING") {
+            // 批次掃描結果查詢（WifiNative.getBatchedScanResults）。這是查詢
+            // 不是設定，回裸 OK 會被 WifiStateMachine 當異常結果丟掉
+            // （Unexpected BatchedScanResults :OK）。照它解析的格式回一筆：
+            // scancount／一台 AP（==== 收尾）／#### 收一批／---- 全部結束；
+            // 離線或驅動未啟動就回空的一批，不捏造 AP。SET／STOP 是設定
+            // 指令，維持回 OK。
+            if (word(cmd, 2) != "GET") return "OK\n";
+            if (!r_.host.online || !driver_) return "scancount=1\n####\n----\n";
+            char buf[512];
+            snprintf(buf, sizeof buf,
+                     "scancount=1\nbssid=%s\nssid=%s\nfreq=%d\nlevel=%d\nage=0\n====\n####\n----\n",
+                     r_.host.bssid.c_str(), clean(r_.host.ssid).c_str(), r_.host.freq, r_.host.rssi);
+            return buf;
+        }
         if (sub == "GETPOWER") return "powermode = 0\n";
         // 4.2 起框架的 DriverStarting／DriverStopping 狀態等
         // CTRL-EVENT-DRIVER-STATE 事件才往下走（掃描、連線、DHCP 都在
@@ -462,9 +508,7 @@ void Wpa::save() {
         logf("無法寫入 %s：%s", tmp.c_str(), strerror(errno));
         return;
     }
-    // ctrl_interface 是介面名（wpa_eth0 → eth0、wpa_wlan0 → wlan0）。
-    std::string iface = r_.cfg.wpaSocket;
-    if (iface.rfind("wpa_", 0) == 0) iface = iface.substr(4);
+    std::string iface = ifaceName(r_.cfg.wpaSocket);
     fprintf(f, "ctrl_interface=%s\nupdate_config=1\n", iface.c_str());
     for (auto& n : networks_) {
         fputs("network={\n", f);

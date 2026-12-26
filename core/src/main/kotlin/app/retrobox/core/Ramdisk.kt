@@ -33,6 +33,49 @@ object Ramdisk {
     fun extract(ramdisk: ByteArray, dest: File, sys: Sys) {
         val input: InputStream = GZIPInputStream(ByteArrayInputStream(ramdisk))
         val header = ByteArray(110)
+        // cpio newc 的 hardlink：同 (dev, ino) 且 nlink > 1 的條目只有
+        // 一份帶資料（GNU cpio 放最後一份），其餘 filesize 為 0。
+        // 不處理的話先出現的連結全解成空檔（twres 字型／圖片若是
+        // hardlink 就中招）。記住帶資料的那份與等資料的空檔，
+        // 資料到齊後互相複製補齊。
+        val hardlinkData = HashMap<String, File>()
+        val hardlinkPending = HashMap<String, MutableList<File>>()
+
+        /**
+         * 解析條目的父目錄，逐段跟隨符號連結但以客體語意落回 dest 內：
+         * 絕對連結指回樹根（etc -> /system/etc 落到 dest/system/etc），
+         * 相對連結以所在目錄為準，.. 逃出 dest 就回 null 跳過該條目。
+         * 直接穿過連結寫檔會指到主機路徑，舊版因此整批跳過連結下的
+         * 條目（etc/twrp.fstab 之類就這樣不見）。
+         */
+        fun resolveParent(parts: List<String>): File? {
+            var cur = dest
+            var queue = parts
+            var depth = 0
+            while (queue.isNotEmpty()) {
+                if (++depth > 80) return null
+                val head = queue.first()
+                queue = queue.drop(1)
+                if (head == "..") {
+                    if (cur == dest) return null
+                    cur = cur.parentFile ?: return null
+                    continue
+                }
+                val next = File(cur, head)
+                val target = sys.readlink(next.path)
+                if (target == null) {
+                    if (!next.isDirectory) {
+                        if (next.exists()) return null
+                        next.mkdirs()
+                    }
+                    cur = next
+                } else {
+                    if (target.startsWith("/")) cur = dest
+                    queue = target.split('/').filter { it.isNotEmpty() && it != "." } + queue
+                }
+            }
+            return cur
+        }
         while (true) {
             input.readFully(header)
             val magic = String(header, 0, 6, Charsets.ISO_8859_1)
@@ -54,15 +97,7 @@ object Ramdisk {
 
             val parts = name.split('/').filter { it.isNotEmpty() && it != "." }
             if (parts.isEmpty() || parts.any { it == ".." }) continue
-            // 不可穿過符號連結寫檔（例如 etc -> /system/etc 會指到主機）。
-            var parent = dest
-            var unsafe = false
-            for (p in parts.dropLast(1)) {
-                parent = File(parent, p)
-                if (sys.isSymlink(parent)) unsafe = true
-                else if (!parent.isDirectory) parent.mkdirs()
-            }
-            if (unsafe) continue
+            val parent = resolveParent(parts.dropLast(1)) ?: continue
             val target = File(parent, parts.last())
             when (mode and 0xF000) {
                 0x4000 -> if (!target.isDirectory && !sys.isSymlink(target)) {
@@ -70,9 +105,40 @@ object Ramdisk {
                     sys.chmod(target, (mode and 511) or 448)
                 }
                 0x8000 -> {
-                    if (sys.isSymlink(target) || target.isFile) sys.deleteTree(target)
-                    target.writeBytes(data)
-                    sys.chmod(target, (mode and 511) or 128)
+                    // 同路徑先有目錄（子條目先到）時保留目錄、跳過本檔，
+                    // 不讓 writeBytes 丟例外拖垮整包解包。
+                    if (!target.isDirectory || sys.isSymlink(target)) {
+                        if (sys.isSymlink(target) || target.isFile) sys.deleteTree(target)
+                        val ino = field(0)
+                        val key = if (field(4) > 1 && ino != 0L) {
+                            "${field(7)}:${field(8)}:$ino"
+                        } else {
+                            null
+                        }
+                        val donor = key?.let { hardlinkData[it] }
+                        when {
+                            data.isNotEmpty() -> {
+                                target.writeBytes(data)
+                                if (key != null) {
+                                    hardlinkData[key] = target
+                                    hardlinkPending.remove(key)?.forEach { pending ->
+                                        if (pending != target) {
+                                            runCatching { target.copyTo(pending, overwrite = true) }
+                                        }
+                                    }
+                                }
+                            }
+                            donor != null && donor.isFile && donor.length() > 0 ->
+                                donor.copyTo(target, overwrite = true)
+                            else -> {
+                                target.writeBytes(data)
+                                if (key != null) {
+                                    hardlinkPending.getOrPut(key) { mutableListOf() } += target
+                                }
+                            }
+                        }
+                        sys.chmod(target, (mode and 511) or 128)
+                    }
                 }
                 0xA000 -> if (!target.exists() && !sys.isSymlink(target)) {
                     sys.symlink(String(data, Charsets.UTF_8), target)

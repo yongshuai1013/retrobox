@@ -10,6 +10,7 @@ include external-storage-vold
 
 [display]
 screen-wait = false
+gpu = true
 
 [profile]
 tested = true

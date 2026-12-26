@@ -343,6 +343,7 @@ class GuestRunner(
         paths.creds.mkdirs()
         paths.sdcard.mkdirs()
         File(paths.run, "tmp").mkdirs()
+        if (config.recoveryMode) rebuildRecoveryTreeIfTwresBroken()
         val tree = guestTree
         val dev = File(tree, "dev")
         if (dev.exists()) sys.deleteTree(dev)
@@ -446,6 +447,7 @@ class GuestRunner(
                 }
             }
             if (permissive.isFile) permissive.setExecutable(true, false)
+            seedTwresResources(tree)
         }
         paths.flip.writeBytes(ByteArray(16))
         paths.owners.createNewFile()
@@ -455,6 +457,94 @@ class GuestRunner(
             Tweaks.writeSysNodes(paths.tree, config.cpus)
             writeDefaultProps()
         }
+    }
+
+    /**
+     * 舊版解包可能漏掉 twres 資源（cpio hardlink 只剩空檔、symlink 父目錄
+     * 下的條目被跳過），splash.xml 在、字型／圖片不在，TWRP 就在
+     * "Loading resources..." 後 abort。樹裡有 twres 但 splash 資源缺件時，
+     * 用保存的 recovery.img 以現行解包器重建一次（install 先解到
+     * recovery.new、成功才取代，失敗保留舊樹）。同一份映像只重建一次：
+     * 映像本身就缺資源時不每場重解、也不洗掉 recovery.log 現場；
+     * 用戶換上載新映像（長度／mtime 變）才再試。原廠 recovery 沒有
+     * twres，不觸發。
+     */
+    private fun rebuildRecoveryTreeIfTwresBroken() {
+        val image = paths.recoveryImage
+        val twres = File(paths.recovery, "twres")
+        if (!image.isFile || (!twres.exists() && !sys.isSymlink(twres))) return
+        val splash = Recovery.resolveGuest(paths.recovery, "twres/splash.xml", sys)
+        val broken = !splash.isFile ||
+            Recovery.missingTwresResources(paths.recovery, sys, listOf("splash.xml")).isNotEmpty()
+        if (!broken) return
+        val marker = File(paths.root, "recovery-twres-rebuilt")
+        val stamp = "${image.length()}:${image.lastModified()}"
+        if (runCatching { marker.readText() }.getOrNull() == stamp) return
+        runCatching { marker.writeText(stamp) }
+        runCatching { Recovery.install(paths, sys, image.readBytes(), info.is64Bit) }
+    }
+
+    /**
+     * 種齊 TWRP 主題缺的 twres 資源：splash／ui 宣告的字型與圖片若在
+     * twres/fonts、twres/images 缺件或為空檔，從 recovery 樹其他位置
+     * （res/、system/twres/ 等別名佈局）找同名檔複製進來；字型再找不到
+     * 就用客體 system/fonts 的同名或 Roboto 字型頂上（FreeType 只認
+     * TTF 本體，檔名照主題宣告）。到處都沒有的不捏造，留給 diag 清單
+     * 明說缺哪件。另補 res -> twres 別名：舊 minui 路徑讀 /res，
+     * ramdisk 只有 twres 時讓兩邊指向同一份。
+     */
+    private fun seedTwresResources(tree: File) {
+        val twres = File(tree, "twres")
+        val res = File(tree, "res")
+        if (twres.isDirectory && !sys.isSymlink(twres) && !res.exists() && !sys.isSymlink(res)) {
+            runCatching { sys.symlink("twres", res) }
+        }
+        for (rel in Recovery.missingTwresResources(tree, sys)) {
+            val donor = findTwresDonor(tree, rel) ?: continue
+            // 目的地父目錄先以客體語意解析連結（twres -> res 之類的
+            // 別名佈局寫回它指的真目錄），不穿過連結寫到主機路徑，
+            // 也不拆掉別名本身。
+            val parent = Recovery.resolveGuest(tree, rel.substringBeforeLast('/'), sys)
+            if (sys.isSymlink(parent)) continue
+            parent.mkdirs()
+            val dest = File(parent, rel.substringAfterLast('/'))
+            if (sys.isSymlink(dest) || dest.exists()) sys.deleteTree(dest)
+            runCatching { donor.copyTo(dest) }
+        }
+    }
+
+    /** 在 recovery 樹（及客體 system 字型）找同名非空檔當 twres 缺件的來源。 */
+    private fun findTwresDonor(tree: File, rel: String): File? {
+        val base = rel.substringAfterLast('/')
+        val candidates = listOf(
+            "twres/fonts/$base", "twres/images/$base",
+            "res/fonts/$base", "res/images/$base",
+            "system/twres/fonts/$base", "system/twres/images/$base",
+            "system/res/fonts/$base", "system/res/images/$base",
+            "fonts/$base", "images/$base",
+        )
+        for (candidate in candidates) {
+            if (candidate == rel) continue
+            val f = Recovery.resolveGuest(tree, candidate, sys)
+            if (f.isFile && f.length() > 0) return f
+        }
+        val skip = setOf("dev", "proc", "sys", "tmp", "data", "cache", "sdcard", "external_sd")
+        tree.walkTopDown()
+            .onEnter { dir -> dir == tree || (dir.name !in skip && !sys.isSymlink(dir)) }
+            .forEach { f ->
+                if (f.isFile && f.name == base && f.length() > 0 && !sys.isSymlink(f)) return f
+            }
+        if (rel.startsWith("twres/fonts/")) {
+            val fonts = File(paths.tree, "system/fonts")
+            val exact = File(fonts, base)
+            if (exact.isFile && exact.length() > 0) return exact
+            fonts.listFiles()
+                ?.filter { it.isFile && it.length() > 0 && it.name.endsWith(".ttf") }
+                ?.sortedBy { it.name }
+                ?.firstOrNull { it.name.startsWith("Roboto") }
+                ?.let { return it }
+        }
+        return null
     }
 
     /** 依韌體 ABI 選引擎：64 位元客體用 libqemu64.so，其餘用 libqemu.so。 */

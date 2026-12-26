@@ -90,6 +90,40 @@ object Diagnostics {
                     .append(describe(File(paths.recovery, "sbin/sh"))).append('\n')
                 append("sbin/permissive.sh: ")
                     .append(describe(File(paths.recovery, "sbin/permissive.sh"))).append('\n')
+                append("sbin/recovery: ")
+                    .append(describe(File(paths.recovery, "sbin/recovery"))).append('\n')
+                // twrp.fstab 缺席不一定是壞事（v2 佈局用 recovery.fstab），
+                // 兩個都列才分得清。
+                append("etc/recovery.fstab: ")
+                    .append(describe(File(paths.recovery, "etc/recovery.fstab"))).append('\n')
+                append("etc/twrp.flags: ")
+                    .append(describe(File(paths.recovery, "etc/twrp.flags"))).append('\n')
+                // twres 齊全性：TWRP 死在 splash "Loading resources..."
+                // 時，splash／ui 宣告的字型與圖片逐件列存在性與大小，
+                // 連同 fonts／images／languages 目錄的件數，
+                // 缺件、空檔與「資源齊全、死因在 minui 本體」當場分得清。
+                append("twres/splash.xml: ")
+                    .append(describe(File(paths.recovery, "twres/splash.xml"))).append('\n')
+                append("twres/ui.xml: ")
+                    .append(describe(File(paths.recovery, "twres/ui.xml"))).append('\n')
+                for (dir in listOf("twres/fonts", "twres/images", "twres/languages")) {
+                    val d = File(paths.recovery, dir)
+                    // 絕對連結指去主機路徑時不列主機目錄，只報連結本身。
+                    val inside = runCatching {
+                        d.canonicalPath.startsWith(paths.recovery.canonicalPath)
+                    }.getOrDefault(false)
+                    val files = if (inside) d.listFiles()?.filter { it.isFile } else null
+                    if (files == null) {
+                        append(dir).append(": ").append(describe(d)).append('\n')
+                    } else {
+                        append(dir).append(": ").append(files.size).append(" files, ")
+                            .append(files.sumOf { it.length() }).append(" bytes\n")
+                    }
+                }
+                for (rel in Recovery.twresResourcePaths(paths.recovery)) {
+                    append(rel).append(": ")
+                        .append(describe(File(paths.recovery, rel))).append('\n')
+                }
             }.toByteArray())
             if (recoveryLog.isFile) put("recovery/tmp/recovery.log", tail(recoveryLog))
             if (twrpFstab.isFile) put("recovery/etc/twrp.fstab", tail(twrpFstab))

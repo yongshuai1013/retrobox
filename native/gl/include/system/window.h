@@ -378,10 +378,19 @@ struct ANativeWindow
      * Holding a reference to a buffer after queueing or canceling it is only
      * allowed if a specific buffer count has been set.
      *
+     * Android 4.2+ form: *fenceFd receives the acquire fence (or -1 if
+     * there is none). The caller owns it: it must wait for it to signal
+     * before writing to the buffer, then close it. Pre-4.2 windows have
+     * the same struct layout but this hook without the fenceFd argument,
+     * so a client serving both must pick the arity by guest version
+     * (see egl.cpp); calling the 4.2+ form on a pre-4.2 window would
+     * leave the fence unwritten, and the reverse would let the window
+     * write the fence through a garbage pointer.
+     *
      * Returns 0 on success or -errno on error.
      */
     int     (*dequeueBuffer)(struct ANativeWindow* window,
-                struct ANativeWindowBuffer** buffer);
+                struct ANativeWindowBuffer** buffer, int* fenceFd);
 
     /*
      * hook called by EGL to lock a buffer. This MUST be called before modifying
@@ -404,10 +413,15 @@ struct ANativeWindow
      *
      * Buffers MUST be queued in the same order than they were dequeued.
      *
+     * Android 4.2+ form: fenceFd is the release fence signalling when
+     * the producer is done writing (-1 if already done). Ownership
+     * passes to the window, which closes it. Pre-4.2 windows lack
+     * this argument (see dequeueBuffer above).
+     *
      * Returns 0 on success or -errno on error.
      */
     int     (*queueBuffer)(struct ANativeWindow* window,
-                struct ANativeWindowBuffer* buffer);
+                struct ANativeWindowBuffer* buffer, int fenceFd);
 
     /*
      * hook used to retrieve information about the native window.
@@ -463,9 +477,12 @@ struct ANativeWindow
      * reference if they might use the buffer after queueing or canceling it.
      * Holding a reference to a buffer after queueing or canceling it is only
      * allowed if a specific buffer count has been set.
+     *
+     * Android 4.2+ form: fenceFd as in queueBuffer. Pre-4.2 windows
+     * lack this argument (see dequeueBuffer above).
      */
     int     (*cancelBuffer)(struct ANativeWindow* window,
-                struct ANativeWindowBuffer* buffer);
+                struct ANativeWindowBuffer* buffer, int fenceFd);
 
 
     void* reserved_proc[2];

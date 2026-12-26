@@ -46,6 +46,17 @@ class BootProfile private constructor(
     // ---- system/ 與 ramdisk 的調整 ----
     val softwareEgl: Boolean get() = values["system.egl"] == "software"
     val keepHal: List<String> get() = list("system.keep-hal")
+
+    /**
+     * 要補進 `system/lib/hw`（64 位元 `system/lib64/hw`）的 HAL 前綴。
+     * HAL 可能只住在 `system/vendor/lib/hw`：keep-hal 把它留在原地，
+     * 但 libhardware 只搜尋 `/system/lib/hw` 與 `/vendor/lib/hw`，
+     * 客體的 `/vendor` 連結不保證指到 `system/vendor`（ramdisk 已有
+     * vendor 目錄／連結時 init 的 symlink 會失敗），框架眼裡 HAL
+     * 還是缺的。列在這裡的前綴，Tweaks 會把 vendor 那份複製一份
+     * 到 system 的 hw 目錄（那裡已有同前綴檔案時不動）。
+     */
+    val exposeHal: List<String> get() = list("system.expose-hal")
     val deletePaths: List<String> get() = list("system.delete")
     val launcher2d: Boolean get() = flag("system.launcher-2d")
     val staticWallpaper: Boolean get() = flag("system.static-wallpaper")

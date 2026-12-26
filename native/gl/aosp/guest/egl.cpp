@@ -32,6 +32,11 @@
 
 #include <system/window.h>
 #include <hardware/gralloc.h>
+#include <cutils/properties.h>
+#include <errno.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 template<typename T>
 static T setErrorFunc(GLint error, T returnValue) {
@@ -225,6 +230,105 @@ egl_surface_t::~egl_surface_t()
 }
 
 // ----------------------------------------------------------------------------
+// ANativeWindow dequeue/queue/cancel: fence (4.2+) vs pre-fence (<=4.1)
+//
+// One guest libEGL serves 2.3-4.4. The ANativeWindow layout is identical
+// across that range; only these three hooks gained a fence fd argument
+// in 4.2 (API 17). Calling the pre-fence arity on a 4.2+ window leaves
+// the fenceFd pointer register as garbage for the window to write
+// through, so pick the arity from the guest SDK level. If the property
+// cannot be read, fall back to the pre-fence form (the behaviour every
+// guest had before 4.2 support); supported firmwares all carry
+// ro.build.version.sdk in build.prop.
+static bool windowHasFence()
+{
+    // Benign race: concurrent first callers compute and store the same
+    // value; the lib is built with -fno-threadsafe-statics.
+    static int hasFence = -1;
+    if (hasFence < 0) {
+        char value[PROPERTY_VALUE_MAX];
+        int sdk = 0;
+        if (property_get("ro.build.version.sdk", value, "") > 0)
+            sdk = atoi(value);
+        hasFence = (sdk >= 17) ? 1 : 0;
+        ALOGE("rbgl win: guest sdk=%d fence=%d pid=%d",
+                sdk, hasFence, (int)getpid());
+    }
+    return hasFence != 0;
+}
+
+typedef int (*dequeueBufferPreFence_t)(ANativeWindow*,
+        struct ANativeWindowBuffer**);
+typedef int (*queueBufferPreFence_t)(ANativeWindow*,
+        struct ANativeWindowBuffer*);
+typedef int (*cancelBufferPreFence_t)(ANativeWindow*,
+        struct ANativeWindowBuffer*);
+
+/* Wait for the acquire fence from a 4.2+ dequeue, then close it: the
+ * previous consumer (SurfaceFlinger) may still be reading this buffer
+ * until it signals. A sync fence fd polls readable when signalled.
+ * Cap the wait so a consumer that never signals cannot hang EGL
+ * forever; proceeding early only risks a torn frame. */
+static void waitAcquireFence(int fenceFd)
+{
+    struct pollfd pfd;
+    pfd.fd = fenceFd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r;
+    do {
+        r = poll(&pfd, 1, 1000);
+    } while (r < 0 && errno == EINTR);
+    if (r == 0)
+        ALOGE("rbgl win: acquire fence wait timeout fd=%d pid=%d",
+                fenceFd, (int)getpid());
+    else if (r < 0)
+        ALOGE("rbgl win: acquire fence wait failed fd=%d errno=%d pid=%d",
+                fenceFd, errno, (int)getpid());
+    close(fenceFd);
+}
+
+static int dequeueWindowBuffer(ANativeWindow* window,
+        android_native_buffer_t** buffer)
+{
+    if (!windowHasFence())
+        return ((dequeueBufferPreFence_t)window->dequeueBuffer)(
+                window, buffer);
+    int fenceFd = -1;
+    int err = window->dequeueBuffer(window, buffer, &fenceFd);
+    if (fenceFd >= 0) {
+        // Ours to close either way; on error there is no buffer to
+        // protect, so just drop it instead of leaking one fd per try.
+        if (err == NO_ERROR)
+            waitAcquireFence(fenceFd);
+        else
+            close(fenceFd);
+    }
+    return err;
+}
+
+/* Release fence -1: rendering is already finished by the time we
+ * queue/cancel -- rcFlushWindowColorBuffer is a synchronous RPC (it
+ * returns a value), so the host has completed the frame before
+ * queueBuffer, and a cancelled buffer was never rendered into. */
+static int queueWindowBuffer(ANativeWindow* window,
+        android_native_buffer_t* buffer)
+{
+    if (!windowHasFence())
+        return ((queueBufferPreFence_t)window->queueBuffer)(window, buffer);
+    return window->queueBuffer(window, buffer, -1);
+}
+
+static int cancelWindowBuffer(ANativeWindow* window,
+        android_native_buffer_t* buffer)
+{
+    if (!windowHasFence())
+        return ((cancelBufferPreFence_t)window->cancelBuffer)(
+                window, buffer);
+    return window->cancelBuffer(window, buffer, -1);
+}
+
+// ----------------------------------------------------------------------------
 // egl_window_surface_t
 
 struct egl_window_surface_t : public egl_surface_t {
@@ -298,11 +402,11 @@ void egl_window_surface_t::refreshSize()
 
 EGLBoolean egl_window_surface_t::init()
 {
-    /* Pre-fence (<=4.1) 32-bit windows: GB libagl sets the window usage
-     * explicitly before dequeue (its connect()); the firmware default
-     * usage can mix SW+H/W bits our gralloc rejects with -EINVAL, which
-     * fails dequeue.  Force the HW usage the host colorbuffer path
-     * needs.  FramebufferNativeWindow has common.version larger than
+    /* 32-bit app windows: GB libagl sets the window usage explicitly
+     * before dequeue (its connect()); the firmware default usage can
+     * mix SW+H/W bits our gralloc rejects with -EINVAL, which fails
+     * dequeue.  Force the HW usage the host colorbuffer path needs.
+     * FramebufferNativeWindow has common.version larger than
      * sizeof(ANativeWindow), so SurfaceFlinger's fb window is excluded. */
     if (sizeof(void*) == 4 &&
             nativeWindow->common.version <= (int)sizeof(ANativeWindow)) {
@@ -311,7 +415,7 @@ EGLBoolean egl_window_surface_t::init()
         ALOGE("rbgl win init: set_usage(HW_TEXTURE|HW_RENDER)=%d ver=%d",
                 urc, nativeWindow->common.version);
     }
-    int dq = nativeWindow->dequeueBuffer(nativeWindow, &buffer);
+    int dq = dequeueWindowBuffer(nativeWindow, &buffer);
     ALOGE("rbgl win init: dequeue=%d buf=%p %dx%d fmt=%d usage=0x%x handle=%p pid=%d",
             dq, (void*)buffer,
             buffer ? (int)buffer->width : -1,
@@ -365,7 +469,7 @@ egl_window_surface_t::~egl_window_surface_t() {
         rcEnc->rcDestroyWindowSurface(rcEnc, rcSurface);
     }
     if (buffer) {
-        nativeWindow->cancelBuffer(nativeWindow, buffer);
+        cancelWindowBuffer(nativeWindow, buffer);
     }
     nativeWindow->common.decRef(&nativeWindow->common);
 }
@@ -391,9 +495,9 @@ EGLBoolean egl_window_surface_t::swapBuffers()
 
     rcEnc->rcFlushWindowColorBuffer(rcEnc, rcSurface);
 
-    nativeWindow->queueBuffer(nativeWindow, buffer);
+    queueWindowBuffer(nativeWindow, buffer);
     buffer = NULL;
-    int dq = nativeWindow->dequeueBuffer(nativeWindow, &buffer);
+    int dq = dequeueWindowBuffer(nativeWindow, &buffer);
     if (dq != NO_ERROR || !buffer) {
         /* Preview surfaces can be abandoned mid-swap; the old code
          * dereferenced the NULL buffer here (lockBuffer + handle),

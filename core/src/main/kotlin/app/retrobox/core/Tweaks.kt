@@ -21,27 +21,36 @@ object Tweaks {
                 if (cfg?.parentFile?.isDirectory == true) cfg.writeText("0 0 android\n")
             }
         }
+        // keep-hal 先跑、delete 後跑：保留清單是 delete 的例外，不是
+        // delete 清完再看還剩什麼。delete 清單裡有整個 hw 目錄
+        // （common 的 system/vendor/lib/hw，那是 /vendor/lib/hw 的實體
+        // 位置，bluetooth／keystore HAL 可能住在那裡），整目錄刪掉會
+        // 繞過 keep-hal，重新匯入後 HAL 照樣不見。
+        keepHal(tree, sys, profile.keepHal)
         for (path in profile.deletePaths) {
             val f = safeChild(tree, path, sys) ?: continue
             if (!f.exists() && !sys.isSymlink(f)) continue
-            // delete 清單裡有整個 hw 目錄（common 的 system/vendor/lib/hw，
-            // 那是 /vendor/lib/hw 的實體位置，bluetooth／keystore HAL 可能
-            // 住在那裡）。整目錄刪掉會繞過 keep-hal：重新匯入後 HAL 照樣
-            // 不見，看起來像 keep-hal 沒生效。目錄裡有要保留的 HAL 時只
-            // 清掉其餘檔案，保留的留給下面的 keepHal 統一處理。
-            val kept = if (f.isDirectory && !sys.isSymlink(f)) {
-                f.listFiles()?.filter { c -> profile.keepHal.any { c.name.startsWith(it) } }
-                    ?.map { it.name }?.toSet() ?: emptySet()
-            } else {
-                emptySet()
+            // delete 目標是目錄、或指向目錄的連結時，裡面有要保留的
+            // HAL 就不能整包刪：真目錄只清其餘檔案，連結則連連結一起
+            // 留著（刪掉連結等於把 HAL 的客體路徑拿掉，檔案還在也
+            // 等於缺件）。
+            val dir = when {
+                f.isDirectory && !sys.isSymlink(f) -> f
+                sys.isSymlink(f) -> resolveGuestLink(tree, f, sys)
+                    ?.takeIf { it.isDirectory && !sys.isSymlink(it) }
+                else -> null
             }
-            if (kept.isEmpty()) {
-                sys.deleteTree(f)
-            } else {
-                f.listFiles()?.filter { it.name !in kept }?.forEach { sys.deleteTree(it) }
+            val kept = dir?.listFiles()
+                ?.filter { c -> profile.keepHal.any { c.name.startsWith(it) } }
+                ?.map { it.name }?.toSet() ?: emptySet()
+            when {
+                kept.isEmpty() -> sys.deleteTree(f)
+                dir != null && dir == f -> dir.listFiles()?.filter { it.name !in kept }
+                    ?.forEach { sys.deleteTree(it) }
+                else -> Unit // 連結指向含保留 HAL 的目錄：連結與目標都不動
             }
         }
-        keepHal(tree, sys, profile.keepHal)
+        exposeHal(tree, sys, profile.exposeHal)
         if (profile.launcher2d) {
             val launcher = safeChild(tree, "system/app/Launcher2.apk", sys)
             if (launcher?.isFile == true) ZipSwap.swap(launcher, LAUNCHER_3D, LAUNCHER_2D)
@@ -90,9 +99,9 @@ object Tweaks {
         if (keep.isEmpty()) return
         // 32 位元在 system/lib/hw、64 位元在 system/lib64/hw；Treble 映像的
         // gralloc 在 vendor/lib64/hw（SDK 的 ranchu/goldfish 就在那裡），也要掃。
-        // Treble 以前 /vendor 是連到 system/vendor 的連結，HAL 的實體位置是
-        // system/vendor/lib/hw，libhardware 經 /vendor/lib/hw 找到它；那裡
-        // 也要掃，否則 keep-hal 保護不到、delete 又整目錄清掉。
+        // Treble 以前 HAL 的實體位置常在 system/vendor/lib/hw；那裡也要
+        // 掃，否則 keep-hal 保護不到、delete 又整目錄清掉。留在原地還
+        // 不保證 libhardware 找得到，補進 system 路徑是 exposeHal 的事。
         for (p in listOf(
             "system/lib/hw", "system/lib64/hw",
             "system/vendor/lib/hw", "system/vendor/lib64/hw",
@@ -102,6 +111,66 @@ object Tweaks {
             if (sys.isSymlink(hw)) continue
             hw.listFiles()?.filter { f -> keep.none { f.name.startsWith(it) } }?.forEach { sys.deleteTree(it) }
         }
+    }
+
+    /**
+     * 把只住在 vendor hw 目錄的保留 HAL 補一份進 `system/lib/hw`。
+     * keep-hal 只保證檔案不被刪，不保證框架找得到：libhardware 的
+     * 搜尋路徑是 `/system/lib/hw` 與 `/vendor/lib/hw`，而客體的
+     * `/vendor` 不保證指到 `system/vendor`（ramdisk 已有 vendor
+     * 目錄／連結時，init 的 `symlink /system/vendor /vendor` 失敗）。
+     * HAL 留在 `system/vendor/lib/hw` 原地，binder 照樣是 null。
+     * system 那邊已有同前綴檔案時不覆蓋、不補（原廠變體優先）。
+     */
+    private fun exposeHal(tree: File, sys: Sys, expose: List<String>) {
+        if (expose.isEmpty()) return
+        for (lib in listOf("lib", "lib64")) {
+            val dest = safeChild(tree, "system/$lib/hw", sys) ?: continue
+            if (sys.isSymlink(dest)) continue // 連結已把 system 路徑接到別處
+            for (srcPath in listOf("system/vendor/$lib/hw", "vendor/$lib/hw")) {
+                val src = safeChild(tree, srcPath, sys) ?: continue
+                if (sys.isSymlink(src) || !src.isDirectory) continue
+                for (f in src.listFiles() ?: continue) {
+                    val prefix = expose.firstOrNull { f.name.startsWith(it) } ?: continue
+                    if (dest.listFiles()?.any { it.name.startsWith(prefix) } == true) continue
+                    val real = if (sys.isSymlink(f)) resolveGuestLink(tree, f, sys) else f
+                    if (real == null || sys.isSymlink(real) || !real.isFile) continue
+                    dest.mkdirs()
+                    val out = File(dest, f.name)
+                    real.inputStream().use { input ->
+                        out.outputStream().use { input.copyTo(it) }
+                    }
+                    out.setReadable(true, false)
+                }
+            }
+        }
+    }
+
+    /**
+     * 符號連結在客體樹裡的目標（絕對路徑以客體根目錄為準，不跟到
+     * 主機的同名路徑）。目標逃出客體樹或讀不到連結時回傳 null。
+     */
+    private fun resolveGuestLink(tree: File, link: File, sys: Sys): File? {
+        val target = sys.readlink(link.path) ?: return null
+        val parts = ArrayList<String>()
+        if (!target.startsWith("/")) {
+            val parent = link.parentFile ?: return null
+            val rel = parent.path.removePrefix(tree.path).trim('/')
+            if (rel.isNotEmpty()) parts.addAll(rel.split('/'))
+        }
+        for (part in target.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> {
+                    if (parts.isEmpty()) return null
+                    parts.removeAt(parts.lastIndex)
+                }
+                else -> parts.add(part)
+            }
+        }
+        var f = tree
+        for (part in parts) f = File(f, part)
+        return f
     }
 
     private fun staticWallpaper(tree: File, sys: Sys, info: FirmwareInfo) {

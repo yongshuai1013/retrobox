@@ -23,6 +23,11 @@ END
 # 依 ro.board.platform 先找它、找不到才找 .default）；寫死 .default
 # 會讓變體檔在重新匯入時照樣被 keep-hal 清掉，看起來像設定沒生效。
 # HAL 也可能住在 system/vendor/lib/hw（/vendor 的實體位置）：Tweaks 的
-# delete 與 keep-hal 都要認得那裡，見 Tweaks.kt。
+# delete 與 keep-hal 都要認得那裡，見 Tweaks.kt。但只留在原地不夠：
+# libhardware 只搜尋 /system/lib/hw 與 /vendor/lib/hw，客體的 /vendor
+# 連結不保證指到 system/vendor，框架眼裡 HAL 還是缺的（#16 重新匯入
+# 後 binder 仍為 null）。expose-hal 把保留下來的這兩支補一份進
+# system/lib/hw，搜尋路徑第一站就找得到。
 # 注意：已被舊版刪掉的客體樹要重新匯入韌體才拿得回來。
 keep-hal += bluetooth. keystore.
+expose-hal += bluetooth. keystore.
