@@ -246,6 +246,7 @@ private:
 
     ANativeWindow*              nativeWindow;
     android_native_buffer_t*    buffer;
+    int                         mSwapLog;
 };
 
 egl_window_surface_t::egl_window_surface_t (
@@ -253,7 +254,8 @@ egl_window_surface_t::egl_window_surface_t (
         ANativeWindow* window)
 :   egl_surface_t(dpy, config, surfType),
     nativeWindow(window),
-    buffer(NULL)
+    buffer(NULL),
+    mSwapLog(0)
 {
     // keep a reference on the window
     nativeWindow->common.incRef(&nativeWindow->common);
@@ -317,8 +319,11 @@ EGLBoolean egl_window_surface_t::init()
             buffer ? (int)buffer->format : -1,
             buffer ? (unsigned)buffer->usage : 0u,
             buffer ? (void*)buffer->handle : NULL, (int)getpid());
-    if (dq != NO_ERROR) {
+    if (dq != NO_ERROR || !buffer) {
+        ALOGE("rbgl win init: dequeue failed dq=%d pid=%d", dq, (int)getpid());
+        buffer = NULL;
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
+        return EGL_FALSE;
     }
     refreshSize();
     ALOGE("rbgl win init: surface %dx%d", (int)getWidth(), (int)getHeight());
@@ -372,26 +377,38 @@ void egl_window_surface_t::setSwapInterval(int interval)
 
 EGLBoolean egl_window_surface_t::swapBuffers()
 {
-    static int s_swapLog = 0;
-    if (s_swapLog < 3) {
-        s_swapLog++;
-        ALOGE("rbgl win swap #%d rcSurface=%u buf=%p pid=%d", s_swapLog,
+    if (mSwapLog < 3) {
+        mSwapLog++;
+        ALOGE("rbgl win swap #%d rcSurface=%u buf=%p pid=%d", mSwapLog,
                 rcSurface, (void*)buffer, (int)getpid());
+    }
+    if (!buffer) {
+        ALOGE("rbgl win swap: no buffer rcSurface=%u pid=%d", rcSurface, (int)getpid());
+        setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
+        return EGL_FALSE;
     }
     DEFINE_AND_VALIDATE_HOST_CONNECTION(EGL_FALSE);
 
     rcEnc->rcFlushWindowColorBuffer(rcEnc, rcSurface);
 
     nativeWindow->queueBuffer(nativeWindow, buffer);
-    if (nativeWindow->dequeueBuffer(nativeWindow, &buffer)) {
+    buffer = NULL;
+    int dq = nativeWindow->dequeueBuffer(nativeWindow, &buffer);
+    if (dq != NO_ERROR || !buffer) {
+        /* Preview surfaces can be abandoned mid-swap; the old code
+         * dereferenced the NULL buffer here (lockBuffer + handle),
+         * segfaulting the wallpaper process before its first frame. */
+        ALOGE("rbgl win swap: dequeue failed dq=%d rcSurface=%u pid=%d",
+                dq, rcSurface, (int)getpid());
         buffer = NULL;
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
+        return EGL_FALSE;
     }
     refreshSize();
     nativeWindow->lockBuffer(nativeWindow, buffer);
 
     rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface,
-            ((cb_handle_t *)(buffer->handle))->hostHandle);
+            buffer->handle ? ((cb_handle_t *)(buffer->handle))->hostHandle : 0);
 
     return EGL_TRUE;
 }
