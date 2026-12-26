@@ -18,6 +18,7 @@ data class FirmwareInfo(
     val height: Int = defaultHeight(density),
     /** 原生模式（arm64 主機原生執行，不經 QEMU 翻譯）。每套客體各自的設定。 */
     val nativeMode: Boolean = false,
+    val proxy: Boolean = false,
 ) {
     /** 64 位元 ARM 客體（Android 8.0 起的原廠／SDK 映像）。 */
     val is64Bit: Boolean get() = abi == "arm64-v8a"
@@ -49,6 +50,7 @@ data class FirmwareInfo(
         p.setProperty("width", width.toString())
         p.setProperty("height", height.toString())
         p.setProperty("native", nativeMode.toString())
+        p.setProperty("proxy", proxy.toString())
         file.outputStream().use { p.store(it, "RetroBox firmware") }
     }
 

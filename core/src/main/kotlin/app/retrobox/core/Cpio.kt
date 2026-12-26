@@ -15,8 +15,8 @@ internal fun devMinor(dev: Long): Int =
 internal fun makedev(major: Int, minor: Int): Long =
     ((major and 0xfff).toLong() shl 8) or
         ((minor and 0xff).toLong()) or
-        ((minor and 0xffffff00.toLong()) shl 12) or
-        ((major and 0xfffff000.toLong()) shl 32)
+        ((minor.toLong() and 0xffffff00L) shl 12) or
+        ((major.toLong() and 0xfffff000L) shl 32)
 
 /**
  * cpio newc（070701）寫入器：[Ramdisk.extract] 的反向操作，供分區備份用。
