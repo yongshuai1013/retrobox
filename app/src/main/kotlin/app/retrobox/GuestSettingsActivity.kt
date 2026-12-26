@@ -1,48 +1,237 @@
 package app.retrobox
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.view.MenuItem
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
+import app.retrobox.core.GuestBackup
+import app.retrobox.core.deleteTree
+import java.io.File
+import kotlin.concurrent.thread
 
 /** 每套客體各自的設定（從系統清單的「更多」→「客體設定」進入）。 */
 class GuestSettingsActivity : Activity() {
+    private lateinit var guest: Guest
+    private lateinit var includeData: Switch
+    private lateinit var backupButton: Button
+    private lateinit var restoreButton: Button
+    private lateinit var status: TextView
+    private var busy = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setTitle(R.string.guest_settings)
         actionBar?.setDisplayHomeAsUpEnabled(true)
         val id = intent.getStringExtra(EXTRA_GUEST) ?: run { finish(); return }
-        val guest = Guests.get(this, id)
+        guest = Guests.get(this, id)
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val p = dp(20)
             setPadding(p, p, p, p)
             isFocusableInTouchMode = true
         }
-        column.addView(
-            Switch(this).apply {
-                setText(R.string.native_mode)
-                textSize = 16f
-                isChecked = Guests.nativeMode(guest)
-                setOnCheckedChangeListener { _, on -> Guests.setNativeMode(guest, on) }
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
-        )
-        column.addView(
-            TextView(this).apply {
-                setText(R.string.native_mode_note)
-                textSize = 13f
-                alpha = 0.7f
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) },
-        )
+        column.addView(Switch(this).apply {
+            setText(R.string.native_mode)
+            textSize = 16f
+            isChecked = Guests.nativeMode(guest)
+            setOnCheckedChangeListener { _, on -> Guests.setNativeMode(guest, on) }
+        }, row(0))
+        column.addView(note(R.string.native_mode_note), row(4))
+        column.addView(TextView(this).apply {
+            setText(R.string.backup_section)
+            textSize = 16f
+        }, row(24))
+        column.addView(note(R.string.backup_note), row(4))
+        includeData = Switch(this).apply {
+            setText(R.string.backup_include_data)
+            textSize = 16f
+            isChecked = true
+        }
+        column.addView(includeData, row(12))
+        backupButton = Button(this).apply {
+            setText(R.string.backup_guest)
+            setOnClickListener { pickTree(REQUEST_BACKUP) }
+        }
+        column.addView(backupButton, row(12))
+        restoreButton = Button(this).apply {
+            setText(R.string.restore_guest)
+            setOnClickListener { pickTree(REQUEST_RESTORE) }
+        }
+        column.addView(restoreButton, row(8))
+        status = TextView(this).apply { textSize = 13f }
+        column.addView(status, row(8))
+        refreshEnabled()
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
+
+    override fun onResume() {
+        super.onResume()
+        if (::guest.isInitialized) refreshEnabled()
+    }
+
+    private fun refreshEnabled() {
+        val stopped = guest.state == Guest.State.STOPPED
+        val enabled = stopped && !busy
+        backupButton.isEnabled = enabled
+        restoreButton.isEnabled = enabled
+        includeData.isEnabled = enabled
+        if (!stopped && !busy) status.setText(R.string.backup_running_note)
+        else if (!busy && status.text == getString(R.string.backup_running_note)) status.text = ""
+    }
+
+    private fun pickTree(request: Int) {
+        if (guest.state != Guest.State.STOPPED || busy) { refreshEnabled(); return }
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), request)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) return
+        when (requestCode) {
+            REQUEST_BACKUP -> runBackup(uri)
+            REQUEST_RESTORE -> AlertDialog.Builder(this)
+                .setMessage(R.string.restore_warning)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.restore_guest) { _, _ -> runRestore(uri) }
+                .show()
+        }
+    }
+
+    private fun runBackup(tree: Uri) {
+        val withData = includeData.isChecked
+        setBusy(true)
+        thread(name = "guest-backup") {
+            val tmp = File(cacheDir, "backup-${guest.id}")
+            val message = try {
+                if (tmp.exists()) AndroidSys.deleteTree(tmp)
+                tmp.mkdirs()
+                GuestBackup.backup(guest.paths, AndroidSys, tmp, withData) { label, pct ->
+                    setStatus(getString(R.string.backup_progress, label, pct))
+                }
+                val files = tmp.listFiles()?.filter { it.isFile }?.sortedBy { it.name }
+                    ?: throw IllegalStateException("no backup files")
+                files.forEachIndexed { i, file ->
+                    setStatus(getString(R.string.backup_copying, file.name, i + 1, files.size))
+                    writeToTree(tree, file)
+                }
+                getString(R.string.backup_done, files.size)
+            } catch (e: Exception) {
+                getString(R.string.backup_failed, e.message ?: e.javaClass.simpleName)
+            } finally {
+                runCatching { if (tmp.exists()) AndroidSys.deleteTree(tmp) }
+            }
+            finishJob(message)
+        }
+    }
+
+    private fun runRestore(tree: Uri) {
+        setBusy(true)
+        thread(name = "guest-restore") {
+            val tmp = File(cacheDir, "restore-${guest.id}")
+            val message = try {
+                if (tmp.exists()) AndroidSys.deleteTree(tmp)
+                tmp.mkdirs()
+                val images = readFromTree(tree, tmp)
+                if (images == 0) throw IllegalStateException(
+                    getString(R.string.restore_no_images))
+                GuestBackup.restore(guest.paths, AndroidSys, tmp) { label ->
+                    setStatus(getString(R.string.restore_progress, label))
+                }
+                getString(R.string.restore_done)
+            } catch (e: Exception) {
+                getString(R.string.restore_failed, e.message ?: e.javaClass.simpleName)
+            } finally {
+                runCatching { if (tmp.exists()) AndroidSys.deleteTree(tmp) }
+            }
+            finishJob(message)
+        }
+    }
+
+    /** 把一般檔案寫進 SAF 目錄；同名舊檔先刪，避免產生「(1)」副本。 */
+    private fun writeToTree(tree: Uri, file: File) {
+        val parent = DocumentsContract.buildDocumentUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree))
+        for ((docId, name) in children(tree)) {
+            if (name == file.name) {
+                DocumentsContract.deleteDocument(
+                    contentResolver,
+                    DocumentsContract.buildDocumentUriUsingTree(tree, docId))
+            }
+        }
+        val doc = DocumentsContract.createDocument(
+            contentResolver, parent, "application/octet-stream", file.name)
+            ?: throw IllegalStateException("cannot create ${file.name}")
+        contentResolver.openOutputStream(doc)?.use { out ->
+            file.inputStream().use { it.copyTo(out, 1 shl 20) }
+        } ?: throw IllegalStateException("cannot open ${file.name}")
+    }
+
+    /** 把 SAF 目錄裡的 *.img 搬到一般目錄供核心還原，回傳檔案數。 */
+    private fun readFromTree(tree: Uri, dest: File): Int {
+        var count = 0
+        for ((docId, name) in children(tree)) {
+            if (!name.endsWith(".img")) continue
+            setStatus(getString(R.string.restore_copying, name))
+            val doc = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+            contentResolver.openInputStream(doc)?.use { input ->
+                File(dest, name).outputStream().use { input.copyTo(it, 1 shl 20) }
+            } ?: throw IllegalStateException("cannot open $name")
+            count++
+        }
+        return count
+    }
+
+    private fun children(tree: Uri): List<Pair<String, String>> {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree))
+        val out = ArrayList<Pair<String, String>>()
+        contentResolver.query(
+            uri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null, null, null)?.use { c ->
+            while (c.moveToNext()) out.add(c.getString(0) to c.getString(1))
+        }
+        return out
+    }
+
+    private fun setBusy(on: Boolean) {
+        busy = on
+        runOnUiThread { refreshEnabled() }
+    }
+
+    private fun setStatus(text: String) = runOnUiThread { status.text = text }
+
+    private fun finishJob(message: String) {
+        runOnUiThread {
+            busy = false
+            status.text = message
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            refreshEnabled()
+            status.text = message
+        }
+    }
+
+    private fun note(res: Int) = TextView(this).apply {
+        setText(res)
+        textSize = 13f
+        alpha = 0.7f
+    }
+
+    private fun row(top: Int) =
+        LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(top) }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         if (item.itemId != android.R.id.home) return super.onOptionsItemSelected(item)
@@ -54,5 +243,7 @@ class GuestSettingsActivity : Activity() {
 
     companion object {
         const val EXTRA_GUEST = "guest"
+        private const val REQUEST_BACKUP = 1
+        private const val REQUEST_RESTORE = 2
     }
 }
