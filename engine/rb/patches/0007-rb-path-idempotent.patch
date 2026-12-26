@@ -1,0 +1,29 @@
+RetroBox: path() strips an already-present host tree prefix (idempotent
+translation), so a guest path that already carries the sysroot (e.g.
+Android 8.0 first-stage init doing execv(argv[0]) with a host-form
+argv[0] under /data/...) is not prefixed twice.
+--- a/util/path.c
++++ b/util/path.c
+@@ -756,6 +756,22 @@
+     if (!base || !name || name[0] == '\0') {
+         return name;
+     }
++    /*
++     * ★ RetroBox (rb/0007): 用路徑冪等 — 若路徑已帶主機樹前綴，先剝掉再走
++     * 正常翻譯。Android 8.0 第一階段 init 直接 execv(argv[0])，而 argv[0]
++     * 是主機形式（GuestRunner 以主機路徑啟動 QEMU）；在手機上該路徑以
++     * /data 開頭，會被 under_guest_write_root() 誤當成客體路徑又加一次
++     * 前綴，得到不存在的雙重路徑（2026-12-25 手機實測 init 134 墮落）。
++     * 桌面路徑以 /home 開頭走不到這一支，所以沙箱沒重現。
++     */
++    {
++        const char *rest = NULL;
++
++        if (has_prefix(name, base, &rest) ||
++            (base_real && has_prefix(name, base_real, &rest))) {
++            name = (rest && rest[0]) ? rest : "/";
++        }
++    }
+     if (is_clean(name)) {
+         look = name;                    /* горячая дорога: без выделения памяти */
+     } else {

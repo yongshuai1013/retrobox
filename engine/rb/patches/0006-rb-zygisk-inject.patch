@@ -1,0 +1,43 @@
+RetroBox: load the Zygisk shim by patch, not ptrace. When the guest
+execve()s the zygote binary and GUEST_ZYGISK=1, the reenter child
+environment gains LD_PRELOAD=<shim> (engine/rb/rb_zygisk.c), so the
+guest linker maps the shim into zygote at exec time. App processes
+forked from zygote inherit it, exactly like a ptrace injection.
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -171,6 +171,7 @@
+ #include "rb_net.h"
+ #include "rb_vpn.h"
+ #include "rb_mount.h"
++#include "rb_zygisk.h"
+ #include "guest_proc.h"
+ #include "guest_fs.h"
+ #include "guest_oom.h"
+@@ -10167,6 +10168,7 @@
+          */
+         char *gpath = lock_user_string(pathname);
+         int nid = guest_fwinit() ? guest_ids_child_env(gpath, idenv, GUEST_IDS_ENV_N) : 0;
++        char *zpenv = rb_zygisk_env_for(gpath, envp, envc);
+         unlock_user(gpath, pathname, 0);
+         /*
+          * ★ SELinux «всё разрешено» (патч 0086): ребёнок начинает с контекстом
+@@ -10186,7 +10188,7 @@
+          * префиксом GUEST_ в окружение ребёнка не идут вовсе, а хозяйские стоят первыми.
+          * Итоговый массив — отдельный: чистка гостевых строк ниже идёт в паре с гостевым envp.
+          */
+-        fenv = g_new0(char *, nstand + nid + 1 + envc + 1);
++        fenv = g_new0(char *, nstand + nid + 1 + envc + 2);
+         for (char **e = environ; e && *e; e++) {
+             if (strncmp(*e, "GUEST_", 6) == 0 &&
+                 !(nid && guest_ids_is_child_env(*e)) &&
+@@ -10200,6 +10202,10 @@
+         if (nsec) {
+             fenv[n++] = secenv;
+         }
++        if (zpenv) {
++            /* Leaked on purpose: a zygote exec happens once per boot. */
++            fenv[n++] = zpenv;
++        }
+         for (k = 0; k < envc; k++) {
+             if (strncmp(envp[k], "GUEST_", 6) != 0) {
+                 fenv[n++] = envp[k];

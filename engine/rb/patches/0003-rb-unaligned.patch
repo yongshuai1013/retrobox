@@ -1,0 +1,104 @@
+RetroBox: 客體的 LDM/STM、LDRD/STRD 不要求對齊，行為同 ARM Linux 核心的
+未對齊存取修正（arch/arm/mm/alignment.c）。
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -6588,6 +6588,19 @@
+     return true;
+ }
+ 
++/*
++ * RetroBox: the ARM Linux kernel transparently fixes up unaligned LDM/STM and
++ * LDRD/STRD from user space (arch/arm/mm/alignment.c, the default for ARMv6+),
++ * and old Android firmware relies on it (for example libcore reading
++ * memory-mapped time zone data). qemu-arm has no such fixup and would raise
++ * SIGBUS, so user mode does not require alignment for these instructions.
++ */
++#ifdef CONFIG_USER_ONLY
++#define RB_ALIGN_MULTI 0
++#else
++#define RB_ALIGN_MULTI MO_ALIGN
++#endif
++
+ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
+ {
+     int mem_idx = get_mem_index(s);
+@@ -6603,13 +6616,13 @@
+     addr = op_addr_rr_pre(s, a);
+ 
+     tmp = tcg_temp_new_i32();
+-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+     store_reg(s, a->rt, tmp);
+ 
+     tcg_gen_addi_i32(addr, addr, 4);
+ 
+     tmp = tcg_temp_new_i32();
+-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+     store_reg(s, a->rt + 1, tmp);
+ 
+     /* LDRD w/ base writeback is undefined if the registers overlap.  */
+@@ -6632,12 +6645,12 @@
+     addr = op_addr_rr_pre(s, a);
+ 
+     tmp = load_reg(s, a->rt);
+-    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+ 
+     tcg_gen_addi_i32(addr, addr, 4);
+ 
+     tmp = load_reg(s, a->rt + 1);
+-    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+ 
+     op_addr_rr_post(s, a, addr, -4);
+     return true;
+@@ -6743,13 +6756,13 @@
+     addr = op_addr_ri_pre(s, a);
+ 
+     tmp = tcg_temp_new_i32();
+-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+     store_reg(s, a->rt, tmp);
+ 
+     tcg_gen_addi_i32(addr, addr, 4);
+ 
+     tmp = tcg_temp_new_i32();
+-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+     store_reg(s, rt2, tmp);
+ 
+     /* LDRD w/ base writeback is undefined if the registers overlap.  */
+@@ -6782,12 +6795,12 @@
+     addr = op_addr_ri_pre(s, a);
+ 
+     tmp = load_reg(s, a->rt);
+-    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+ 
+     tcg_gen_addi_i32(addr, addr, 4);
+ 
+     tmp = load_reg(s, rt2);
+-    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++    gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+ 
+     op_addr_ri_post(s, a, addr, -4);
+     return true;
+@@ -7927,7 +7940,7 @@
+         } else {
+             tmp = load_reg(s, i);
+         }
+-        gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++        gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+ 
+         /* No need to add after the last transfer.  */
+         if (++j != n) {
+@@ -8009,7 +8022,7 @@
+         }
+ 
+         tmp = tcg_temp_new_i32();
+-        gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
++        gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | RB_ALIGN_MULTI);
+         if (user) {
+             gen_helper_set_user_reg(tcg_env, tcg_constant_i32(i), tmp);
+         } else if (i == a->rn) {

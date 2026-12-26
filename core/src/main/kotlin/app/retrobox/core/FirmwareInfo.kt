@@ -1,0 +1,96 @@
+package app.retrobox.core
+
+import app.retrobox.core.boot.BootProfile
+import app.retrobox.core.boot.BootProfiles
+import java.io.File
+import java.util.Properties
+
+data class FirmwareInfo(
+    val model: String,
+    val release: String,
+    val sdk: Int,
+    val build: String,
+    val abi: String,
+    /** 0 = 韌體沒有宣告，匯入時由啟動設定決定。 */
+    val density: Int,
+    /** 虛擬螢幕解析度。 */
+    val width: Int = defaultWidth(density),
+    val height: Int = defaultHeight(density),
+    /** 原生模式（arm64 主機原生執行，不經 QEMU 翻譯）。每套客體各自的設定。 */
+    val nativeMode: Boolean = false,
+) {
+    /** 64 位元 ARM 客體（Android 8.0 起的原廠／SDK 映像）。 */
+    val is64Bit: Boolean get() = abi == "arm64-v8a"
+
+    /** 這個版本的啟動設定；null = 不支援的版本。 */
+    val profile: BootProfile? get() = BootProfiles.forSdk(sdk)
+
+    /** 這個版本系列實際開機到桌面驗證過。 */
+    val tested: Boolean get() = profile?.tested == true
+
+    /** 依啟動設定決定螢幕：韌體有宣告密度就依密度推算尺寸（平板版本除外）。 */
+    fun withDisplay(profile: BootProfile): FirmwareInfo {
+        val dpi = if (density > 0) density else profile.density
+        return if (density > 0 && !profile.fixedSize) {
+            copy(density = dpi, width = defaultWidth(dpi), height = defaultHeight(dpi))
+        } else {
+            copy(density = dpi, width = profile.width, height = profile.height)
+        }
+    }
+
+    fun save(file: File) {
+        val p = Properties()
+        p.setProperty("model", model)
+        p.setProperty("release", release)
+        p.setProperty("sdk", sdk.toString())
+        p.setProperty("build", build)
+        p.setProperty("abi", abi)
+        p.setProperty("density", density.toString())
+        p.setProperty("width", width.toString())
+        p.setProperty("height", height.toString())
+        p.setProperty("native", nativeMode.toString())
+        file.outputStream().use { p.store(it, "RetroBox firmware") }
+    }
+
+    companion object {
+        /** 我們能跑的客體 ABI：32 位元 armeabi 與 64 位元 arm64-v8a。 */
+        val SUPPORTED_ABIS = setOf("armeabi", "armeabi-v7a", "arm64-v8a")
+
+        private fun defaultWidth(density: Int) = if (density <= 160) 320 else if (density <= 240) 480 else 720
+        private fun defaultHeight(density: Int) = if (density <= 160) 480 else if (density <= 240) 800 else 1280
+
+        fun load(file: File): FirmwareInfo? {
+            if (!file.isFile) return null
+            val p = Properties()
+            file.inputStream().use { p.load(it) }
+            val density = p.getProperty("density", "240").toIntOrNull() ?: 240
+            return FirmwareInfo(
+                p.getProperty("model", "?"),
+                p.getProperty("release", "?"),
+                p.getProperty("sdk", "0").toIntOrNull() ?: 0,
+                p.getProperty("build", "?"),
+                p.getProperty("abi", "?"),
+                density,
+                p.getProperty("width")?.toIntOrNull() ?: defaultWidth(density),
+                p.getProperty("height")?.toIntOrNull() ?: defaultHeight(density),
+                p.getProperty("native", "false").toBoolean(),
+                p.getProperty("proxy", "false").toBoolean(),
+            )
+        }
+
+        fun parseBuildProp(text: String): FirmwareInfo {
+            val map = text.lineSequence()
+                .map { it.trim() }
+                .filter { !it.startsWith("#") && it.contains('=') }
+                .associate { it.substringBefore('=') to it.substringAfter('=').trim() }
+            return FirmwareInfo(
+                model = map["ro.product.model"] ?: "?",
+                release = map["ro.build.version.release"] ?: "?",
+                sdk = map["ro.build.version.sdk"]?.toIntOrNull() ?: 0,
+                build = map["ro.build.id"] ?: map["ro.build.display.id"] ?: "?",
+                abi = map["ro.product.cpu.abi"] ?: "?",
+                density = map["ro.sf.lcd_density"]?.toIntOrNull() ?: 0,
+            )
+        }
+    }
+}

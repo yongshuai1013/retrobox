@@ -1,0 +1,151 @@
+package app.retrobox.core
+
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+
+/**
+ * 從韌體壓縮檔建立客體根目錄。接受原廠映像（boot.img ＋ system.img，可巢狀）和
+ * Google SDK 模擬器映像（ramdisk.img ＋ system.img；ext4 或 YAFFS2）。
+ * Android 8.0 起的原廠映像另有 vendor.img（Treble），會解到客體樹的 /vendor。
+ * 先建在 tree.new，全部成功才取代舊系統；舊系統的 /data 會清除，sdcard 保留。
+ */
+class Importer(private val sys: Sys, private val paths: GuestPaths) {
+    enum class Stage { UNPACK, SYSTEM, BOOT, CONFIGURE }
+
+    fun import(source: InputStream, progress: (Stage, Long) -> Unit = { _, _ -> }): FirmwareInfo {
+        paths.root.mkdirs()
+        val tmp = File(paths.root, "import-tmp")
+        val tree = File(paths.root, "tree.new")
+        clean(tmp, tree)
+        tmp.mkdirs()
+        try {
+            val raw = File(tmp, "system.raw")
+            val vendorRaw = File(tmp, "vendor.raw")
+            var boot: ByteArray? = null
+            var ramdisk: ByteArray? = null
+            var gotVendor = false
+            var gotSystem = false
+            progress(Stage.UNPACK, 0)
+            Archives.walk(source) { name, data ->
+                when (name.substringAfterLast('/').lowercase()) {
+                    "boot.img" -> boot = readBounded(data, 64 shl 20)
+                    "ramdisk.img" -> ramdisk = readBounded(data, 64 shl 20)
+                    "system.img" -> {
+                        var last = 0L
+                        SparseImage.writeRaw(data, raw) {
+                            if (it - last >= 8L shl 20) {
+                                last = it
+                                progress(Stage.UNPACK, it)
+                            }
+                        }
+                        gotSystem = true
+                    }
+                    // 8.0 起的原廠映像（Treble）把 HAL 與 vendor 服務放在
+                    // 獨立的 vendor.img；SDK 映像沒有這個檔案，走訪到結尾為止。
+                    "vendor.img" -> {
+                        SparseImage.writeRaw(data, vendorRaw)
+                        gotVendor = true
+                    }
+                }
+                !gotSystem || (boot == null && ramdisk == null) || !gotVendor
+            }
+            val bootRamdisk = boot?.let { Ramdisk.fromBootImage(it) } ?: ramdisk
+                ?: throw IOException("壓縮檔裡找不到 boot.img 或 ramdisk.img")
+            if (!gotSystem) throw IOException("壓縮檔裡找不到 system.img")
+
+            progress(Stage.SYSTEM, 0)
+            val system = File(tree, "system")
+            extractSystem(raw, system) { if (it % 100 == 0) progress(Stage.SYSTEM, it.toLong()) }
+            raw.delete()
+            if (gotVendor) {
+                extractSystem(vendorRaw, File(tree, "vendor"), "vendor") { }
+                vendorRaw.delete()
+            }
+
+            progress(Stage.BOOT, 0)
+            Ramdisk.extract(bootRamdisk, tree, sys)
+            if (!File(tree, "init").isFile || !File(tree, "init.rc").isFile) {
+                throw IOException("ramdisk 裡沒有 init 或 init.rc")
+            }
+
+            progress(Stage.CONFIGURE, 0)
+            val prop = File(system, "build.prop")
+            if (!prop.isFile) throw IOException("system.img 裡沒有 build.prop")
+            var info = FirmwareInfo.parseBuildProp(prop.readText())
+            // 1.x 的模擬器映像沒寫 ABI，改看 libc 的 ELF 檔頭
+            // （64 位元映像的 libc 在 lib64，舊映像在 lib）。
+            if (info.abi == "?") {
+                val detected = elfAbi(File(system, "lib64/libc.so")).takeIf { it != "?" }
+                    ?: elfAbi(File(system, "lib/libc.so"))
+                info = info.copy(abi = detected)
+            }
+            if (info.abi !in FirmwareInfo.SUPPORTED_ABIS) {
+                throw IOException("只支援 ARM 韌體（armeabi / armeabi-v7a / arm64-v8a；這份是 ${info.abi}）")
+            }
+            val profile = info.profile
+                ?: throw IOException("不支援 Android ${info.release}（API ${info.sdk}）：沒有對應的啟動設定")
+            info = info.withDisplay(profile)
+            for (d in listOf("data", "cache", "mnt/sdcard", "proc", "sys")) File(tree, d).mkdirs()
+            Tweaks.apply(tree, sys, info, profile)
+
+            if (paths.tree.exists()) sys.deleteTree(paths.tree)
+            if (!tree.renameTo(paths.tree)) throw IOException("無法啟用新系統")
+            val keptKernel = File(tmp, "kernel")
+            if (keptKernel.isFile) keptKernel.copyTo(paths.kernel, overwrite = true) else paths.kernel.delete()
+            paths.owners.delete()
+            paths.sdcard.mkdirs()
+            info.save(paths.info)
+            return info
+        } finally {
+            clean(tmp, tree)
+        }
+    }
+
+    private fun extractSystem(raw: File, dest: File, progress: (Int) -> Unit) =
+        extractSystem(raw, dest, "system", progress)
+
+    private fun extractSystem(raw: File, dest: File, partition: String, progress: (Int) -> Unit) {
+        val head = ByteArray(2112)
+        raw.inputStream().use { it.readUpTo(head) }
+        if (Yaffs2.matches(head)) {
+            raw.inputStream().buffered(1 shl 16).use { Yaffs2.extract(it, dest, sys, progress) }
+        } else {
+            // 較新的 SDK 映像是 GPT 磁碟映像:真正的分割區在 1 MiB 之後。
+            val offset = Gpt.partitionOffset(raw, partition)
+            Ext4(raw, offset).use { it.extract(dest, sys, progress) }
+        }
+    }
+
+    private fun elfAbi(file: File): String {
+        if (sys.isSymlink(file) || !file.isFile) return "?"
+        val head = ByteArray(20)
+        file.inputStream().use { it.readUpTo(head) }
+        val elf = head[0] == 0x7f.toByte() && String(head, 1, 3, Charsets.US_ASCII) == "ELF"
+        if (!elf) return "?"
+        return when (head.u16(18)) {
+            40 -> if (head[4] == 1.toByte()) "armeabi" else "?"
+            183 -> "arm64-v8a"
+            3 -> "x86"
+            62 -> "x86_64"
+            else -> "?"
+        }
+    }
+
+    private fun clean(vararg files: File) {
+        for (f in files) if (f.exists()) sys.deleteTree(f)
+    }
+
+    private fun readBounded(input: InputStream, limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(65536)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+            if (out.size() > limit) throw IOException("檔案過大")
+        }
+        return out.toByteArray()
+    }
+}

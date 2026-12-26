@@ -1,0 +1,35 @@
+7.0: хуки fstat для области ashmem (пара к 0103).
+
+Копия struct stat, которую qemu отдаёт гостю, правится у нашей области ashmem до
+перевода в гостевой формат: fstat64 и fstatat64/newfstatat с пустым путём (это и есть
+«fstat по описателю»). Сама подмена — guest_ashmem_stat (патч 0103).
+
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -13904,8 +13904,15 @@
+ #ifdef TARGET_NR_fstat64
+     case TARGET_NR_fstat64:
+         ret = get_errno(fstat(arg1, &st));
+-        if (!is_error(ret))
++        if (!is_error(ret)) {
++            /*
++             * ★ Патч 0104 (см. 0103): у области ashmem гость обязан увидеть
++             * символьное устройство с ненулевым rdev — на этом в 7.0 стоит
++             * проверка libcutils в ashmem_create_region.
++             */
++            guest_ashmem_stat(arg1, &st);
+             ret = host_to_target_stat64(cpu_env, arg2, &st);
++        }
+         return ret;
+ #endif
+ #if (defined(TARGET_NR_fstatat64) || defined(TARGET_NR_newfstatat))
+@@ -13921,6 +13928,9 @@
+         ret = get_errno(fstatat(arg1, (arg4 & AT_SYMLINK_NOFOLLOW) ?
+                                 path_nofollow_at(arg1, p) : path_at(arg1, p),
+                                 &st, arg4));
++        /* ★ Патч 0104: пустой путь — это fstat по описателю, в том числе по нашему ashmem. */
++        if (!is_error(ret) && ((const char *)p)[0] == '\0')
++            guest_ashmem_stat(arg1, &st);
+         unlock_user(p, arg2, 0);
+         if (!is_error(ret))
+             ret = host_to_target_stat64(cpu_env, arg3, &st);

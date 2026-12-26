@@ -1,0 +1,21 @@
+RetroBox: 沒開 SELinux 模擬（GUEST_SELINUX）時，掛載 selinuxfs 回 ENODEV，
+行為同沒有編入 SELinux 的核心。
+--- a/linux-user/syscall.c	2026-12-24 02:21:56.408793724 +0000
++++ b/linux-user/syscall.c	2026-12-24 02:21:56.432793724 +0000
+@@ -11318,6 +11318,16 @@
+                     ret = 0;
+                 }
+             }
++            /*
++             * RetroBox: without SELinux emulation (GUEST_SELINUX) the guest
++             * must see a kernel that has no selinuxfs.  If mounting it looks
++             * successful, libselinux (Android 4.3+) believes SELinux is
++             * enabled, init's setexeccon() then fails for every service with
++             * a seclabel, and the critical ueventd reboots into recovery.
++             */
++            if (p3 && !strcmp(p3, "selinuxfs") && !guest_selinux()) {
++                ret = -TARGET_ENODEV;
++            }
+ 
+             if (arg1) {
+                 unlock_user(p, arg1, 0);

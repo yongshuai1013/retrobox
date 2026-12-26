@@ -1,0 +1,209 @@
+package app.retrobox.core
+
+import app.retrobox.core.boot.BootProfile
+import app.retrobox.core.boot.ProfileException
+import java.io.File
+
+/**
+ * 讓原廠韌體能在沒有 GPU、沒有硬體的環境執行的調整。每次開機前重新套用（冪等）。
+ * 要改什麼全部由 [BootProfile] 決定，這裡只負責照做。
+ */
+object Tweaks {
+    private const val LAUNCHER_3D = "res/layout/all_apps_3d.xml"
+    private const val LAUNCHER_2D = "res/layout-port/all_apps_2d.xml"
+
+    fun apply(tree: File, sys: Sys, info: FirmwareInfo, profile: BootProfile) {
+        if (profile.softwareEgl) {
+            // 64 位元映像的 lib 是連到 lib64 的符號連結,經連結改寫會被
+            // safeChild 擋下,所以兩個路徑都試:哪個是真實目錄就寫哪個。
+            for (p in listOf("system/lib/egl/egl.cfg", "system/lib64/egl/egl.cfg")) {
+                val cfg = safeChild(tree, p, sys)
+                if (cfg?.parentFile?.isDirectory == true) cfg.writeText("0 0 android\n")
+            }
+        }
+        for (path in profile.deletePaths) {
+            val f = safeChild(tree, path, sys) ?: continue
+            if (f.exists() || sys.isSymlink(f)) sys.deleteTree(f)
+        }
+        keepHal(tree, sys, profile.keepHal)
+        if (profile.launcher2d) {
+            val launcher = safeChild(tree, "system/app/Launcher2.apk", sys)
+            if (launcher?.isFile == true) ZipSwap.swap(launcher, LAUNCHER_3D, LAUNCHER_2D)
+        }
+        if (profile.staticWallpaper) staticWallpaper(tree, sys, info)
+        for (rc in rcFiles(tree, sys)) rewriteRc(rc, profile)
+        File(tree, "init.retrobox.rc").writeText(profile.initRc)
+        for ((path, content) in profile.files) {
+            val f = safeChild(tree, path, sys) ?: continue
+            f.parentFile?.mkdirs()
+            if (sys.isSymlink(f)) sys.deleteTree(f)
+            f.writeText(content)
+            // system/bin 是給客體直接執行的（例如 sdcard 的替身），要可執行
+            if (path.startsWith("system/bin/")) f.setExecutable(true, false)
+        }
+        profile.apn?.let { addApn(tree, sys, it) }
+        for (patch in profile.patches) {
+            when (patch) {
+                "bluetooth-service" -> DexPatch.enableBluetoothService(File(tree, "system/framework"))
+                "apk-native-libs" -> ApkNativeLibs.install(tree, sys, info.abi)
+                else -> throw ProfileException("${profile.id}：未知的 patch $patch")
+            }
+        }
+        Magisk.clearMountState(tree)
+        // /data/local/tmp 裡的 Magisk 模組 zip：安裝到 data/adb/modules/<id>/
+        // （見 Magisk.kt）。沒有模組時不做事。
+        Magisk.installPending(tree)
+    }
+
+    /**
+     * [tree] 底下的相對路徑。路徑中間有符號連結時回傳 null：客體樹裡有指向
+     * /system、/vendor 的絕對連結，穿過去會動到主機的檔案。
+     */
+    private fun safeChild(tree: File, path: String, sys: Sys): File? {
+        val parts = path.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty() || parts.any { it == ".." || it == "." }) throw ProfileException("路徑不合法：$path")
+        var f = tree
+        for ((i, part) in parts.withIndex()) {
+            f = File(f, part)
+            if (i < parts.size - 1 && sys.isSymlink(f)) return null
+        }
+        return f
+    }
+
+    private fun keepHal(tree: File, sys: Sys, keep: List<String>) {
+        if (keep.isEmpty()) return
+        // 32 位元在 system/lib/hw、64 位元在 system/lib64/hw；Treble 映像的
+        // gralloc 在 vendor/lib64/hw（SDK 的 ranchu/goldfish 就在那裡），也要掃。
+        for (p in listOf("system/lib/hw", "system/lib64/hw", "vendor/lib/hw", "vendor/lib64/hw")) {
+            val hw = safeChild(tree, p, sys) ?: continue
+            if (sys.isSymlink(hw)) continue
+            hw.listFiles()?.filter { f -> keep.none { f.name.startsWith(it) } }?.forEach { sys.deleteTree(it) }
+        }
+    }
+
+    private fun staticWallpaper(tree: File, sys: Sys, info: FirmwareInfo) {
+        val f = safeChild(tree, "data/system/wallpaper_info.xml", sys) ?: return
+        if (f.exists()) return
+        f.parentFile?.mkdirs()
+        f.writeText(
+            "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n" +
+                "<wp width=\"${info.width * 2}\" height=\"${info.height}\" name=\"\" " +
+                "component=\"android/com.android.internal.service.wallpaper.ImageWallpaper\" />\n"
+        )
+    }
+
+    /** ramdisk 根目錄的 rc，以及 7.0 起分散在 etc/init 的服務定義。 */
+    private fun rcFiles(tree: File, sys: Sys): List<File> {
+        val root = tree.listFiles()?.toList() ?: emptyList()
+        val etc = listOf("system/etc/init", "system/vendor/etc/init", "vendor/etc/init").flatMap { dir ->
+            val d = safeChild(tree, dir, sys)
+            if (d == null || sys.isSymlink(d)) emptyList() else d.listFiles()?.toList() ?: emptyList()
+        }
+        return (root + etc).filter { it.name.endsWith(".rc") && it.name != "init.retrobox.rc" && !sys.isSymlink(it) && it.isFile }
+    }
+
+    /** 套用 `[init]` 的 disable／remove／rewrite。改過的檔案再套一次不會有變化。 */
+    private fun rewriteRc(rc: File, profile: BootProfile) {
+        val remove = profile.removeServices.toSet()
+        val disable = profile.disableServices.toSet()
+        val rewrites = profile.rewrites
+        val lines = rc.readText().split('\n')
+        val out = ArrayList<String>(lines.size)
+        var removing = false
+        for ((i, line) in lines.withIndex()) {
+            val t = line.trim()
+            val words = t.split(' ', '\t').filter { it.isNotEmpty() }
+            val first = words.firstOrNull()
+            if (first == "on" || first == "service" || first == "import") removing = false
+            if (first == "service" && words.getOrNull(1) in remove) removing = true
+            if (removing) {
+                out.add(if (t.isEmpty() || t.startsWith("#")) line else "# RetroBox: $line")
+                continue
+            }
+            val replacement = rewrites[t]
+            out.add(if (replacement != null) "    $replacement" else line)
+            if (first == "service" && words.getOrNull(1) in disable && !hasOption(lines, i, "disabled")) {
+                out.add("    disabled")
+            }
+        }
+        val text = out.joinToString("\n").trimEnd('\n') + "\n"
+        if (text != lines.joinToString("\n")) rc.writeText(text)
+    }
+
+    /** 從第 [start] 行開始的 service 區塊裡有沒有 [option]。 */
+    private fun hasOption(lines: List<String>, start: Int, option: String): Boolean {
+        for (i in start + 1 until lines.size) {
+            val t = lines[i].trim()
+            val first = t.split(' ', '\t').first()
+            if (first == "on" || first == "service" || first == "import") break
+            if (t == option) return true
+        }
+        return false
+    }
+
+    private fun addApn(tree: File, sys: Sys, apn: String) {
+        val apns = safeChild(tree, "system/etc/apns-conf.xml", sys) ?: return
+        if (!apns.isFile) return
+        val text = apns.readText()
+        if (text.contains("RetroBox") || !text.contains("</apns>")) return
+        apns.writeText(text.replace("</apns>", "  $apn\n</apns>"))
+        // 電話資料庫只在第一次建立時讀 apns-conf.xml。
+        val db = safeChild(tree, "data/data/com.android.providers.telephony/databases/telephony.db", sys)
+        if (db?.exists() == true) sys.deleteTree(db)
+    }
+
+    /** 引擎把客體的 /sys 導向這個樹，需要的節點由我們建立。 */
+    fun writeSysNodes(tree: File, cpus: Int) {
+        val ps = "class/power_supply"
+        val cpu = "devices/system/cpu"
+        val nodes = linkedMapOf(
+            "$ps/ac/type" to "Mains\n",
+            "$ps/ac/online" to "1\n",
+            "$ps/battery/type" to "Battery\n",
+            "$ps/battery/status" to "Charging\n",
+            "$ps/battery/health" to "Good\n",
+            "$ps/battery/present" to "1\n",
+            "$ps/battery/capacity" to "100\n",
+            "$ps/battery/batt_vol" to "4200\n",
+            "$ps/battery/batt_temp" to "250\n",
+            "$ps/battery/voltage_now" to "4200000\n",
+            "$ps/battery/temp" to "250\n",
+            "$ps/battery/technology" to "Li-ion\n",
+            "power/wake_lock" to "",
+            "power/wake_unlock" to "",
+            "power/state" to "",
+            "class/rfkill/rfkill0/type" to "bluetooth\n",
+            "class/rfkill/rfkill0/name" to "bcm4329\n",
+            "class/rfkill/rfkill0/state" to "0\n",
+            "class/leds/lcd-backlight/brightness" to "255\n",
+            "class/leds/button-backlight/brightness" to "0\n",
+            "class/leds/keyboard-backlight/brightness" to "0\n",
+            "class/timed_output/vibrator/enable" to "0\n",
+            "$cpu/present" to "0-${cpus - 1}\n",
+            "$cpu/cpu0/cpufreq/scaling_max_freq" to "1000000\n",
+            "$cpu/cpu0/cpufreq/cpuinfo_max_freq" to "1000000\n",
+            "$cpu/cpu0/cpufreq/stats/time_in_state" to "1000000 1\n",
+        )
+        // 虛擬網路介面（索引與 MAC 和引擎的 ioctl 一致）。Android 4.x 的
+        // NetworkInterface 與 netd 靠這個目錄列舉介面，少了會 NullPointerException。
+        fun iface(name: String, index: Int, type: Int, flags: String, mtu: Int, mac: String) {
+            val n = "class/net/$name"
+            nodes["$n/ifindex"] = "$index\n"
+            nodes["$n/type"] = "$type\n"
+            nodes["$n/flags"] = "$flags\n"
+            nodes["$n/mtu"] = "$mtu\n"
+            nodes["$n/address"] = "$mac\n"
+            nodes["$n/operstate"] = "up\n"
+        }
+        iface("lo", 1, 772, "0x9", 65536, "00:00:00:00:00:00")
+        iface("eth0", 10, 1, "0x1043", 1500, "02:00:5e:10:00:00")
+        iface("rmnet0", 11, 1, "0x1043", 1500, "02:00:5e:10:00:01")
+        File(tree, "sys/class/net").listFiles()?.filter { it.name.startsWith("tun") }
+            ?.forEach { dir -> dir.listFiles()?.forEach { it.delete() }; dir.delete() }
+        for ((path, value) in nodes) {
+            val f = File(tree, "sys/$path")
+            f.parentFile?.mkdirs()
+            f.writeText(value)
+        }
+    }
+}

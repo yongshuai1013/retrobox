@@ -1,0 +1,71 @@
+package app.retrobox.core
+
+import java.io.Closeable
+import java.io.File
+import java.io.RandomAccessFile
+
+/**
+ * 客體螢幕開關。
+ *
+ * Android 2.3 關螢幕時 SurfaceFlinger 會停止繪製，要等核心的
+ * /sys/power/wait_for_fb_sleep、wait_for_fb_wake（讀取阻塞到事件發生）通知
+ * 才會恢復。宿主沒有這兩個核心介面，所以用具名管道模擬（binderd --fifo 建立），
+ * 依客體事件日誌的 power_screen_state 寫入。沒有這段，螢幕第一次關掉後就永遠全黑。
+ */
+class ScreenPower(private val tree: File) : Closeable {
+    private val events = File(tree, "dev/log/events")
+    private var sleep: RandomAccessFile? = null
+    private var wake: RandomAccessFile? = null
+    private var pos = 0L
+    private var delivered = true
+
+    @Volatile
+    var on = true
+        private set
+
+    /** binderd 建好管道後呼叫。以讀寫方式開啟永遠不會阻塞，資料也不會遺失。 */
+    fun open() {
+        sleep = RandomAccessFile(File(tree, SLEEP), "rw")
+        wake = RandomAccessFile(File(tree, WAKE), "rw")
+    }
+
+    /** 讀新的事件並在狀態改變時通知 SurfaceFlinger。 */
+    fun poll() {
+        val len = events.length()
+        if (len < pos) pos = 0 // 紀錄被清空過
+        if (len > pos) {
+            val start = maxOf(0L, pos - (RECORD - 1))
+            val data = ByteArray((len - start).toInt())
+            RandomAccessFile(events, "r").use {
+                it.seek(start)
+                it.readFully(data)
+            }
+            lastState(data)?.let { on = it }
+            pos = len
+        }
+        if (on != delivered) {
+            (if (on) wake else sleep)?.write('0'.code)
+            delivered = on
+        }
+    }
+
+    override fun close() {
+        sleep?.close()
+        wake?.close()
+    }
+
+    companion object {
+        const val SLEEP = "sys/power/wait_for_fb_sleep"
+        const val WAKE = "sys/power/wait_for_fb_wake"
+        private const val RECORD = 11
+
+        /** events 紀錄：標籤 2728（小端）、清單 4 項、第一項是 int：1 開、0 關。 */
+        fun lastState(data: ByteArray): Boolean? {
+            val head = byteArrayOf(0xa8.toByte(), 0x0a, 0, 0, 3, 4, 0)
+            for (i in data.size - RECORD downTo 0) {
+                if (head.indices.all { data[i + it] == head[it] }) return data[i + head.size] != 0.toByte()
+            }
+            return null
+        }
+    }
+}

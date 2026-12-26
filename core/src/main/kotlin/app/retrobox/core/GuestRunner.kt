@@ -1,0 +1,466 @@
+package app.retrobox.core
+
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.zip.CRC32
+import kotlin.concurrent.thread
+
+data class RunConfig(
+    /** 32 位元客體的引擎（libqemu.so）。 */
+    val qemu: File,
+    /** 64 位元客體的引擎（libqemu64.so，Android 8.0+）；null 表示此建置沒有。 */
+    val qemu64: File? = null,
+    val binderd: File,
+    /** WiFi／行動數據／藍牙的主機端（null = 客體沒有網路）。 */
+    val radiod: File? = null,
+    val timeZone: String? = null,
+    val language: String? = null,
+    val country: String? = null,
+    val cpus: Int = 2,
+    val fps: Int = 30,
+    /** 開啟 binder、init 等除錯紀錄。 */
+    val verbose: Boolean = false,
+    /** 額外傳給引擎的環境變數（除錯用）。 */
+    val extraEnv: Map<String, String> = emptyMap(),
+    /** GPU 加速（null = 軟體繪圖）。只用在支援的韌體版本。 */
+    val gpu: GpuConfig? = null,
+    /** 原生模式執行檔（librbself.so）；null 表示此建置沒有。 */
+    val nativeRunner: File? = null,
+    /** 原生模式（arm64 客體在 arm64 主機直接執行，不經 QEMU）。實驗功能。 */
+    val nativeMode: Boolean = false,
+)
+
+enum class StopReason { REQUESTED, GUEST_POWER_OFF, GUEST_REBOOT, CRASHED }
+
+/**
+ * 啟動並看守一套客體系統：binderd、輸入 socket、qemu 執行的原廠 /init。
+ * 客體的所有行程都是同一個執行檔（execve 由引擎改成重新執行 qemu）。
+ */
+class GuestRunner(
+    private val sys: Sys,
+    private val paths: GuestPaths,
+    private val config: RunConfig,
+    private val info: FirmwareInfo,
+) {
+    @Volatile
+    private var stopping = false
+    private var input: InputServer? = null
+    private var binderd: Process? = null
+    private var init: Process? = null
+    private var radiod: Process? = null
+    private var renderer: Process? = null
+
+    /** 這個版本的啟動設定；版本相關的行為都由它決定。 */
+    private val profile = info.profile
+        ?: throw IOException("不支援 Android ${info.release}（API ${info.sdk}）：沒有對應的啟動設定")
+
+    @Volatile
+    private var dnsPort = 0
+
+    /** 啟用中的 GPU 名稱；null = 軟體繪圖。開機後才有值。 */
+    @Volatile
+    var gpuName: String? = null
+        private set
+
+    /** radiod 對主機的要求（藍牙搜尋、配對、狀態），在背景執行緒上呼叫。 */
+    @Volatile
+    var radioListener: ((String) -> Unit)? = null
+
+    /** 傳給 radiod 的主機訊息，例如 "net online=1 dns=…"。radiod 啟動前的訊息會在啟動後補送。 */
+    private val radioLatest = LinkedHashMap<String, String>()
+
+    @Volatile
+    private var screen: ScreenPower? = null
+
+    /** 客體螢幕是否開著（客體逾時或按電源鍵會關閉）。 */
+    val screenOn: Boolean get() = screen?.on ?: true
+
+    val running: Boolean get() = !stopping && init?.let { alive(it) } == true
+
+    /** 開機。[onStopped] 只會呼叫一次，在看守執行緒上。 */
+    fun start(onStopped: (StopReason, String) -> Unit) {
+        killAll()
+        prepareRuntime()
+        stopping = false
+        input = sys.inputServer(paths.inputSocket)
+
+        // 螢幕等待節點：只有需要具名管道的版本才建（見 BootProfile.screenWait）。
+        val cmd = mutableListOf(config.binderd.path)
+        if (info.is64Bit) cmd += "--binder64" // 交易資料裡的 flat_binder_object 是 64 位元佈局
+        if (profile.screenWait) {
+            cmd += listOf(
+                "--fifo", File(paths.tree, ScreenPower.SLEEP).path,
+                "--fifo", File(paths.tree, ScreenPower.WAKE).path,
+            )
+        }
+        cmd += paths.binderSocket.path
+        val b = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        binderd = b
+        pump(b.inputStream, File(paths.run, "binderd.log"))
+        var waited = 0
+        while (!paths.binderSocket.exists()) {
+            if (!alive(b) || waited > 5000) throw IOException("binderd 啟動失敗")
+            Thread.sleep(50)
+            waited += 50
+        }
+
+        if (profile.screenWait) screen = ScreenPower(paths.tree).also { it.open() }
+        startGpu()
+        Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)
+        startRadio()
+
+        val pb: ProcessBuilder = if (config.nativeMode) {
+            if (!info.is64Bit) throw IOException("原生模式目前只支援 arm64 客體（Android 8.0+）")
+            val runner = config.nativeRunner?.takeIf { it.isFile }
+                ?: throw IOException("原生模式：APK 裡沒有 librbself.so（先建置 native/runner/build.sh），或到客體設定關閉原生模式")
+            // librbself <tree> -- /init …（runner 自行載入 guest linker 與 init，見 native/runner/rbself.c）
+            ProcessBuilder(runner.path, paths.tree.path, "--", "/init")
+        } else {
+            val engine = engine() ?: throw IOException(
+                if (info.is64Bit) "這套是 64 位元客體（${info.abi}），但 APK 裡沒有 libqemu64.so" else "找不到 32 位元客體引擎")
+            // -0 /init：客體 argv[0] 必須是 guest 形式。Android 8.0 第一階段 init 直接
+            // execv(argv[0]) 進第二階段，用主機路徑會在手機上被 path() 加前綴而 ENOENT
+            // （engine rb/0007 亦讓 path() 冪等，雙保險）。
+            // 注意：linux-user 的 QEMU 不吃 -smp（實測 "unknown option 'smp'"，
+            // 那是 softmmu 選項）。客體的多執行緒本來就由 TCG 各自的主機執行緒
+            // 平行執行；QEMU 模式的速度上限就是翻譯本身，要更快用原生模式。
+            ProcessBuilder(engine.path, "-L", paths.tree.path, "-0", "/init", File(paths.tree, "init").path)
+        }
+        pb.directory(paths.tree)
+        pb.redirectErrorStream(true)
+        pb.environment().clear()
+        pb.environment().putAll(environment())
+        val p = pb.start()
+        p.outputStream.close()
+        init = p
+        pump(p.inputStream, File(paths.run, "init.out"))
+
+        thread(name = "guest-monitor", isDaemon = true) { monitor(onStopped) }
+    }
+
+    fun stop() {
+        stopping = true
+        input?.close()
+        input = null
+        binderd?.destroy()
+        synchronized(radioLatest) {
+            radiod?.destroy()
+            radiod = null
+        }
+        init?.destroy()
+        renderer?.destroy()
+        renderer = null
+        killAll()
+        // screen 由看守執行緒收尾（它可能正在寫管道）。
+    }
+
+    fun sendInput(data: ByteArray) {
+        input?.send(data)
+    }
+
+    /** 主機事件（網路、藍牙）。"net …" 只保留最新一筆供 radiod 啟動時補送。 */
+    fun radioSend(line: String) {
+        synchronized(radioLatest) {
+            if (line.startsWith("net ")) radioLatest["net"] = line
+            if (line.startsWith("bt name ")) radioLatest["bt name"] = line
+            write(radiod ?: return, line)
+        }
+    }
+
+    private fun write(p: Process, line: String) {
+        runCatching {
+            p.outputStream.write((line + "\n").toByteArray())
+            p.outputStream.flush()
+        }
+    }
+
+    /** 啟動主機渲染器；失敗時（手機 GPU 缺少需要的擴充等）退回軟體繪圖。 */
+    private fun startGpu() {
+        gpuName = null
+        val gpu = config.gpu ?: return
+        if (!Gpu.supported(info)) return
+        val args = mutableListOf(
+            gpu.renderer.path, "--socket", Gpu.socket(paths).path, "--fb", paths.framebuffer.path,
+            "--flip", paths.flip.path, "--width", info.width.toString(), "--height", info.height.toString(),
+            "--fps", config.fps.toString(), "--dpi", info.density.toString(),
+        )
+        if (config.verbose) args.add("-v")
+        val p = try {
+            ProcessBuilder(args).start()
+        } catch (e: IOException) {
+            File(paths.run, "rbgl.log").writeText("無法啟動渲染器：${e.message}\n")
+            return
+        }
+        pump(p.errorStream, File(paths.run, "rbgl.log"))
+        val ready = CountDownLatch(1)
+        var name: String? = null
+        thread(name = "rbgl", isDaemon = true) {
+            runCatching {
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    if (line.startsWith("ready ")) {
+                        name = line.removePrefix("ready ").trim()
+                        ready.countDown()
+                    }
+                }
+            }
+            ready.countDown()
+        }
+        if (!ready.await(10, TimeUnit.SECONDS) || name == null) {
+            p.destroy()
+            return
+        }
+        renderer = p
+        gpuName = name
+    }
+
+    private fun startRadio() {
+        val exe = config.radiod ?: return
+        val args = mutableListOf(
+            exe.path, "--tree", paths.tree.path, "--run", paths.run.path, "--bdaddr", bluetoothAddress(),
+            "--wpa", profile.wpaSocket,
+        )
+        profile.rilVersion?.let { args.addAll(listOf("--ril", it.toString(), "--plmn", profile.plmn)) }
+        if (config.verbose) args.add("-v")
+        val p = ProcessBuilder(args).start()
+        pump(p.errorStream, File(paths.run, "radiod.log"))
+        val ready = CountDownLatch(1)
+        thread(name = "radiod", isDaemon = true) {
+            runCatching {
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    if (line.startsWith("ready dns=")) {
+                        dnsPort = line.removePrefix("ready dns=").trim().toIntOrNull() ?: 0
+                        ready.countDown()
+                    } else {
+                        radioListener?.invoke(line)
+                    }
+                }
+            }
+            ready.countDown()
+        }
+        if (!ready.await(5, TimeUnit.SECONDS) || dnsPort == 0) {
+            p.destroy()
+            throw IOException("radiod 啟動失敗")
+        }
+        synchronized(radioLatest) {
+            radiod = p
+            radioLatest.values.forEach { write(p, it) }
+        }
+    }
+
+    /** 客體的藍牙位址：第一次開機時隨機產生（本機管理位址），之後固定。 */
+    private fun bluetoothAddress(): String {
+        val f = File(paths.root, "bdaddr")
+        if (f.isFile) f.readText().trim().takeIf { it.length == 17 }?.let { return it }
+        val random = ByteArray(5).also { SecureRandom().nextBytes(it) }
+        val address = "02:" + random.joinToString(":") { "%02X".format(it.toInt() and 0xff) }
+        f.writeText(address)
+        return address
+    }
+
+    fun environment(): Map<String, String> {
+        val r = paths.run
+        val env = linkedMapOf(
+            "ANDROID_ROOT" to "/system",
+            "ANDROID_DATA" to "/data",
+            "PATH" to "/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin",
+            "GUEST_FWINIT" to "1",
+            "GUEST_CMDLINE" to "qemu=1 androidboot.hardware=retrobox androidboot.console=null",
+            "GUEST_BINDER" to paths.binderSocket.path,
+            "GUEST_INPUT" to paths.inputSocket.path,
+            "GUEST_FB_W" to info.width.toString(),
+            "GUEST_FB_H" to info.height.toString(),
+            "GUEST_FB_HZ" to config.fps.toString(),
+            "GUEST_FB_FLIP" to paths.flip.path,
+            "GUEST_CREDS" to paths.creds.path,
+            "GUEST_OWNERS" to paths.owners.path,
+            "GUEST_SDCARD" to paths.sdcard.path,
+            "GUEST_CPUS" to config.cpus.toString(),
+            // 抽象命名空間的 socket 全機共用：加上這套客體專屬的前綴。
+            "GUEST_ABSTRACT" to "rb%08x:".format(CRC32().apply { update(paths.root.absolutePath.toByteArray()) }.value),
+            "GUEST_TMPDIR" to File(r, "tmp").path,
+            "GUEST_KMSG" to File(r, "kmsg.log").path,
+            "GUEST_REBOOT_LOG" to File(r, "reboot.log").path,
+            "GUEST_EXIT_LOG" to File(r, "exit.log").path,
+        )
+        // security.capability из образа прошивки (права файлом: logd, surfaceflinger…):
+        // импортер пишет таблицу, движок применяет её при execve (guest_ids.c).
+        File(paths.root, "filecaps.txt").takeIf { it.isFile }?.let {
+            env["GUEST_FILECAPS"] = it.path
+        }
+        if (config.radiod != null) {
+            env["GUEST_NETGATE"] = File(r, "netgate").path
+            env["GUEST_DNS53"] = dnsPort.toString()
+            env["GUEST_VPN"] = File(r, "vpn").path
+            env["GUEST_HCI"] = "1"
+            env["GUEST_BDADDR"] = bluetoothAddress()
+            env["GUEST_MODULES"] = File(paths.tree, "proc/modules").path
+            env["GUEST_WIFI_MODULE"] = wifiModule()
+        }
+        if (config.verbose) {
+            env["GUEST_BINDER_LOG"] = File(r, "shim.log").path
+            env["GUEST_START_LOG"] = File(r, "start.log").path
+            env["GUEST_PROP_LOG"] = File(r, "prop.log").path
+            env["GUEST_KILL_LOG"] = File(r, "kill.log").path
+        }
+        if (gpuName != null) {
+            // qemu.gles=1 → ro.kernel.qemu.gles：4.x 據此改用 GPU 並開啟硬體加速介面。
+            env["GUEST_CMDLINE"] = env["GUEST_CMDLINE"] + " qemu.gles=1"
+        }
+        if (Magisk.present(paths.tree)) {
+            // 客體裝了 Magisk（本體或模組）：mount 走引擎虛擬掛載表，
+            // 模組腳本與 magiskd 的 bind/overlay 呼叫才有實際效果。
+            env["GUEST_MOUNT_VIRTUAL"] = "1"
+            env["GUEST_MOUNT_TABLE"] = File(r, "rb-mounts.tsv").path
+            // 有模組時同時開引擎的 zygisk 注入（rb patch 0006）：guest execve
+            // zygote 時由引擎把 shim 加進 LD_PRELOAD，不走 ptrace。
+            env["GUEST_ZYGISK"] = "1"
+        }
+        env.putAll(profile.engineEnv)
+        env.putAll(config.extraEnv)
+        return env
+    }
+
+    /** 清掉上一輪的裝置節點與 socket，保留 /data。 */
+    fun prepareRuntime() {
+        if (paths.run.exists()) sys.deleteTree(paths.run)
+        paths.creds.mkdirs()
+        paths.sdcard.mkdirs()
+        File(paths.run, "tmp").mkdirs()
+        val dev = File(paths.tree, "dev")
+        if (dev.exists()) sys.deleteTree(dev)
+        for (d in listOf("graphics", "input", "log")) File(dev, d).mkdirs()
+        for (f in listOf("main", "events", "radio", "system")) File(dev, "log/$f").createNewFile()
+        File(dev, "input/event0").createNewFile()
+        File(dev, "rb").mkdirs()
+        File(dev, "socket").mkdirs()
+        File(paths.tree, "proc").mkdirs()
+        File(paths.tree, "proc/modules").writeText("")
+        File(paths.run, "netgate").writeText("0")
+        RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(info.width * info.height * 4L) }
+        paths.flip.writeBytes(ByteArray(16))
+        paths.owners.createNewFile()
+
+        Tweaks.apply(paths.tree, sys, info, profile)
+        Tweaks.writeSysNodes(paths.tree, config.cpus)
+        writeDefaultProps()
+    }
+
+    /** 依韌體 ABI 選引擎：64 位元客體用 libqemu64.so，其餘用 libqemu.so。 */
+    private fun engine(): File? = if (info.is64Bit) config.qemu64 else config.qemu
+
+    /** 韌體 WiFi 驅動模組的名稱（libhardware_legacy 會在 /proc/modules 找它）。 */
+    private fun wifiModule(): String =
+        listOf("system/lib/modules", "system/lib64/modules", "vendor/lib/modules", "vendor/lib64/modules")
+            .firstNotNullOfOrNull { d -> File(paths.tree, d).list()?.firstOrNull { it.endsWith(".ko") } }
+            ?.removeSuffix(".ko") ?: "bcm4329"
+
+    /**
+     * 螢幕密度、啟動設定的屬性，以及主機的時區與語言（客體第一次開機時採用，
+     * 之後以客體自己的設定為準）。default.prop 最先載入，蓋過 build.prop。
+     */
+    private fun writeDefaultProps() {
+        val f = File(paths.tree, "default.prop")
+        val extra = LinkedHashMap<String, String>()
+        extra["ro.sf.lcd_density"] = info.density.toString()
+        extra.putAll(profile.props)
+        config.timeZone?.let { extra["persist.sys.timezone"] = it }
+        config.language?.let { extra["persist.sys.language"] = it }
+        config.country?.let { extra["persist.sys.country"] = it }
+        val lines = if (f.isFile) f.readLines().filterNot { it.substringBefore('=') in extra } else emptyList()
+        f.writeText((lines + extra.map { "${it.key}=${it.value}" }).joinToString("\n", postfix = "\n"))
+    }
+
+    private fun monitor(onStopped: (StopReason, String) -> Unit) {
+        var ticks = 0
+        val reboot = File(paths.run, "reboot.log")
+        var result: Pair<StopReason, String>? = null
+        val screenPower = screen
+        while (result == null) {
+            Thread.sleep(200)
+            if (stopping) {
+                result = StopReason.REQUESTED to ""
+                break
+            }
+            val b = binderd
+            val p = init
+            val g = renderer
+            if (g != null && !alive(g)) result = StopReason.CRASHED to "GPU 渲染器結束（${g.exitValue()}），可到設定關閉 GPU 加速"
+            else if (b != null && !alive(b)) result = StopReason.CRASHED to "binderd 結束（${b.exitValue()}）"
+            else if (p != null && !alive(p)) result = StopReason.CRASHED to "init 結束（${p.exitValue()}）"
+            else if (reboot.length() > 0) result = parseReboot(reboot.readText())
+            runCatching { screenPower?.poll() }
+            if (++ticks % 50 == 0) trimLogs()
+        }
+        runCatching { screenPower?.close() }
+        if (result!!.first != StopReason.REQUESTED) stop()
+        onStopped(result!!.first, result!!.second)
+    }
+
+    /** reboot.log 每行：「毫秒 pid 程式名 cmd(十六進位) 原因」。 */
+    private fun parseReboot(text: String): Pair<StopReason, String>? {
+        for (line in text.lines()) {
+            val f = line.split(' ')
+            if (f.size < 5) continue
+            val why = f.drop(4).joinToString(" ").removePrefix("-")
+            when (f[3].toLongOrNull(16)) {
+                0x4321fedcL, 0xcdef0123L -> return StopReason.GUEST_POWER_OFF to why
+                0x01234567L, 0xa1b2c3d4L -> return StopReason.GUEST_REBOOT to why
+            }
+        }
+        return null
+    }
+
+    /** 客體的 /dev/log 在這裡是一般檔案（不是環狀緩衝區），定期清掉避免無限長大。 */
+    private fun trimLogs() {
+        val files = listOf(File(paths.tree, "dev/log"), paths.run).flatMap { it.listFiles()?.toList() ?: emptyList() }
+        for (f in files) {
+            if (f.isFile && f.length() > MAX_LOG && f.name != "reboot.log") {
+                runCatching { RandomAccessFile(f, "rw").use { it.setLength(0) } }
+            }
+        }
+    }
+
+    /** 把子行程輸出寫進檔案（Android 7.1 沒有 ProcessBuilder.redirectOutput）。 */
+    private fun pump(input: InputStream, file: File) {
+        thread(isDaemon = true) {
+            runCatching {
+                file.outputStream().use { out ->
+                    var total = 0L
+                    val buf = ByteArray(4096)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (total < MAX_LOG) {
+                            out.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun alive(p: Process): Boolean = try {
+        p.exitValue()
+        false
+    } catch (e: IllegalThreadStateException) {
+        true
+    }
+
+    /** 結束這套客體的所有行程（其他正在執行的客體不受影響）。 */
+    fun killAll() {
+        val names = setOfNotNull(config.qemu.name, config.qemu64?.name, config.binderd.name, config.radiod?.name, config.gpu?.renderer?.name)
+        GuestProcesses.kill(sys, names, listOf(paths))
+    }
+
+    private companion object {
+        const val MAX_LOG = 4L shl 20
+    }
+}

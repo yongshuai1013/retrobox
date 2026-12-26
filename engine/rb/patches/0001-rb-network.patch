@@ -1,0 +1,266 @@
+RetroBox: WiFi／行動數據／藍牙／VPN 需要的掛勾（實作在 engine/rb/rb_net.c、rb_vpn.c）。
+套在 SENSES 修補之後。
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -162,6 +162,8 @@
+ #include "guest_binder.h"
+ #include "guest_ids.h"
+ #include "guest_net.h"
++#include "rb_net.h"
++#include "rb_vpn.h"
+ #include "guest_proc.h"
+ #include "guest_fs.h"
+ #include "guest_oom.h"
+@@ -2123,6 +2125,13 @@
+     struct ip_mreqn *ip_mreq;
+     struct ip_mreq_source *ip_mreq_source;
+ 
++    if (rb_bt_setsockopt(sockfd, level, &ret)) {
++        return ret;
++    }
++    if (rb_vpn_setsockopt(sockfd, level, optname, optval_addr, optlen, &ret)) {
++        return ret;
++    }
++
+     /*
+      * Подставной netlink: netd просит SO_RCVBUFFORCE, а он требует
+      * CAP_NET_ADMIN и отказал бы даже на AF_UNIX. Отказ netd считает
+@@ -2622,6 +2631,10 @@
+     int len, val;
+     socklen_t lv;
+ 
++    if (rb_bt_getsockopt(sockfd, level, optval_addr, optlen, &ret)) {
++        return ret;
++    }
++
+     switch(level) {
+     case TARGET_SOL_SOCKET:
+         level = SOL_SOCKET;
+@@ -3255,6 +3268,22 @@
+         return ret;
+     }
+ 
++    {
++        int bt = rb_bt_socket(domain, target_type, protocol);
++
++        if (bt >= 0) {
++            return bt;
++        }
++    }
++
++    {
++        int vfd = rb_vpn_socket(domain, type, protocol);
++
++        if (vfd >= 0) {
++            return vfd;
++        }
++    }
++
+     /*
+      * ★ SELinux «всё разрешено» (патч 0089): NETLINK_SELINUX (7) — сокет, который
+      * молчит. avc_init и selinux_status_open у libselinux открывают его на уведомления
+@@ -3398,6 +3427,10 @@
+     abi_long ret;
+     struct sockaddr_un unbuf;
+ 
++    if (rb_bt_bind(sockfd, &ret) || rb_vpn_bind(sockfd, &ret)) {
++        return ret;
++    }
++
+     if ((int)addrlen < 0) {
+         return -TARGET_EINVAL;
+     }
+@@ -3455,6 +3488,10 @@
+     abi_long ret;
+     struct sockaddr_un unbuf;
+ 
++    if (rb_bt_connect(sockfd, &ret)) {
++        return ret;
++    }
++
+     if ((int)addrlen < 0) {
+         return -TARGET_EINVAL;
+     }
+@@ -3467,12 +3504,23 @@
+ 
+     addrlen = guest_unix_path(addr, addrlen, &unbuf);   /* см. do_bind выше */
+ 
++    /* VPN 路由的目的地改送到 radiod 的代理埠（本機位址不受斷網閘門影響）。 */
++    int vpn = rb_vpn_route(sockfd, addr, addrlen);
++    if (vpn < 0) {
++        return vpn;
++    }
++    if (rb_net_blocked(addr, addrlen)) {
++        return -TARGET_ENETUNREACH;
++    }
++
+     /*
+      * ★ Соединение на порт 80 уводим посреднику приложения: гость сам не может
+      * ходить по https (его TLS 2010 года сайты не принимают), поэтому наружу
+      * ходим мы. Подробности и оговорки — в guest_net.c: guest_http_redirect.
+      */
+-    guest_http_redirect(sockfd, addr, addrlen);
++    if (vpn != RB_VPN_PROTECTED) {
++        guest_http_redirect(sockfd, addr, addrlen);
++    }
+ 
+     return get_errno(safe_connect(sockfd, addr, addrlen));
+ }
+@@ -3530,6 +3578,17 @@
+             msg.msg_name = (void *)-1;
+         } else if (ret) {
+             goto out2;
++        } else if (send) {
++            int vpn = rb_vpn_route(fd, msg.msg_name, msg.msg_namelen);
++
++            if (vpn < 0) {
++                ret = vpn;
++                goto out2;
++            }
++            if (rb_net_blocked(msg.msg_name, msg.msg_namelen)) {
++                ret = -TARGET_ENETUNREACH;
++                goto out2;
++            }
+         }
+     } else {
+         msg.msg_name = NULL;
+@@ -3609,6 +3668,7 @@
+          * нужно знать, сколько байт гость готов принять.
+          */
+         socklen_t namecap = msg.msg_name ? msg.msg_namelen : 0;
++        size_t controlcap = msg.msg_controllen;
+ 
+         ret = get_errno(safe_recvmsg(fd, &msg, flags));
+         if (!is_error(ret) && vec && !(flags & MSG_PEEK)) {
+@@ -3624,6 +3684,10 @@
+              * повисший `ip rule flush` держал netd и всю загрузку.
+              */
+             guest_net_from_kernel(fd, msg.msg_name, namecap, &msg.msg_namelen);
++            rb_vpn_recvmsg(fd, &msg, namecap, controlcap);
++            if (msg.msg_name != (void *)-1) {
++                rb_vpn_restore(msg.msg_name, msg.msg_namelen);
++            }
+             len = ret;
+             if (fd_trans_host_to_target_data(fd)) {
+                 ret = fd_trans_host_to_target_data(fd)(msg.msg_iov->iov_base,
+@@ -3839,6 +3903,7 @@
+     ret = get_errno(getpeername(fd, addr, &ret_addrlen));
+     if (!is_error(ret)) {
+         ret_addrlen = unix_name_to_guest(addr, ret_addrlen);       /* патч 0093 */
++        rb_vpn_restore(addr, ret_addrlen);
+         host_to_target_sockaddr(target_addr, addr, MIN(addrlen, ret_addrlen));
+         if (put_user_u32(ret_addrlen, target_addrlen_addr)) {
+             ret = -TARGET_EFAULT;
+@@ -3951,11 +4016,22 @@
+         if (ret) {
+             goto fail;
+         }
++        int vpn = rb_vpn_route(fd, addr, addrlen);
++        if (vpn < 0) {
++            ret = vpn;
++            goto fail;
++        }
++        if (rb_net_blocked(addr, addrlen)) {
++            ret = -TARGET_ENETUNREACH;
++            goto fail;
++        }
+         /*
+          * ★ Тот же увод, что и в connect: резолвер прошивки шлёт запрос имени
+          * через sendto, без соединения. См. guest_net.c: guest_http_redirect.
+          */
+-        guest_http_redirect(fd, addr, addrlen);
++        if (vpn != RB_VPN_PROTECTED) {
++            guest_http_redirect(fd, addr, addrlen);
++        }
+         ret = get_errno(safe_sendto(fd, host_msg, len, flags, addr, addrlen));
+     } else {
+         ret = get_errno(safe_sendto(fd, host_msg, len, flags, NULL, 0));
+@@ -4026,7 +4102,9 @@
+              * гость спрашивал: иначе резолвер bionic его выбросит
+              * (см. guest_net.c).
+              */
+-            guest_dns_unredirect(fd, addr, MIN(addrlen, ret_addrlen));
++            if (!rb_vpn_restore(addr, MIN(addrlen, ret_addrlen))) {
++                guest_dns_unredirect(fd, addr, MIN(addrlen, ret_addrlen));
++            }
+             host_to_target_sockaddr(target_addr, addr,
+                                     MIN(addrlen, ret_addrlen));
+             if (put_user_u32(ret_addrlen, target_addrlen)) {
+@@ -6009,6 +6087,15 @@
+         }
+     }
+ 
++    {
++        abi_long rret;
++
++        if (rb_vpn_ioctl(fd, cmd, arg, &rret) || rb_hci_ioctl(fd, cmd, arg, &rret) ||
++            rb_net_ioctl(cmd, arg, &rret)) {
++            return rret;
++        }
++    }
++
+     ie = ioctl_entries;
+     for(;;) {
+         if (ie->target_cmd == 0) {
+@@ -9596,6 +9683,15 @@
+      * виде: на телефоне он существует, и гостевой ProcessState начинал
+      * говорить с ним 32-битными структурами.
+      */
++    /* VpnService 的 /dev/tun：接到 radiod（engine/rb/rb_vpn.c）。 */
++    {
++        int vfd;
++
++        if (rb_vpn_open(fname, flags, &vfd)) {
++            return vfd;
++        }
++    }
++
+     {
+         int bfd;
+ 
+@@ -10783,6 +10879,9 @@
+             g_free(copy);
+         } else {
+             ret = get_errno(safe_write(arg1, p, arg3));
++            if (ret == -TARGET_EAGAIN && rb_vpn_drop(arg1)) {
++                ret = arg3;
++            }
+         }
+         unlock_user(p, arg2, 0);
+         return ret;
+@@ -10851,11 +10950,21 @@
+     case TARGET_NR_pidfd_getfd:
+         return get_errno(pidfd_getfd(arg1, arg2, arg3));
+ #endif
++#ifdef TARGET_NR_init_module
++    case TARGET_NR_init_module:
++        return rb_module_insert();
++#endif
++#ifdef TARGET_NR_delete_module
++    case TARGET_NR_delete_module:
++        return rb_module_delete(arg1);
++#endif
+     case TARGET_NR_close:
+         /* ★ Демон должен узнать о закрытии сессии: он разошлёт извещения о
+          * смерти тем, кто их просил. */
+         guest_binder_close(arg1);
+         guest_net_close(arg1);
++        rb_bt_close(arg1);
++        rb_vpn_close(arg1);
+         guest_proc_close(arg1);
+         guest_oom_close(arg1);
+         guest_fwinit_prop_closed(arg1);             /* патч 0080 */
+@@ -13219,6 +13328,13 @@
+             struct iovec *vec = lock_iovec(VERIFY_READ, arg2, arg3, 1);
+             if (vec != NULL) {
+                 ret = get_errno(safe_writev(arg1, vec, arg3));
++                if (ret == -TARGET_EAGAIN && rb_vpn_drop(arg1)) {
++                    abi_ulong n;
++
++                    for (ret = 0, n = 0; n < arg3; n++) {
++                        ret += vec[n].iov_len;
++                    }
++                }
+                 unlock_iovec(vec, arg2, arg3, 0);
+             } else {
+                 ret = -host_to_target_errno(errno);

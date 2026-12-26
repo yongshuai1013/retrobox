@@ -1,0 +1,76 @@
+package app.retrobox.core
+
+/**
+ * Linux input_event 的佈局依客體位元數不同：32 位元是 i32 秒、i32 微秒、
+ * u16 型別、u16 代碼、i32 值（共 16 位元組）；64 位元（arm64）時間是兩個
+ * i64（共 24 位元組）。[eventBytes] 必須照韌體 ABI 給（見 FirmwareInfo.is64Bit），
+ * 引擎的輸入幫手（guest_input_pump）只認得整筆事件，會原樣轉給客體。
+ * 觸控用多點協定 A（Android 2.3 的 InputReader 支援；8.0 也還吃）。
+ */
+object InputEvents {
+    const val KEY_BACK = 158
+    const val KEY_HOME = 102
+    const val KEY_MENU = 139
+    const val KEY_SEARCH = 217
+    const val KEY_VOLUMEDOWN = 114
+    const val KEY_VOLUMEUP = 115
+    const val KEY_POWER = 116
+
+    private const val EV_SYN = 0
+    private const val EV_KEY = 1
+    private const val EV_ABS = 3
+    private const val SYN_REPORT = 0
+    private const val SYN_MT_REPORT = 2
+    private const val BTN_TOUCH = 0x14a
+    private const val ABS_MT_TOUCH_MAJOR = 0x30
+    private const val ABS_MT_POSITION_X = 0x35
+    private const val ABS_MT_POSITION_Y = 0x36
+    private const val ABS_MT_TRACKING_ID = 0x39
+    private const val ABS_MT_PRESSURE = 0x3a
+
+    data class Pointer(val id: Int, val x: Int, val y: Int)
+
+    /** 目前所有按著的手指；空清單代表全部放開。[timeNanos] 為單調時鐘。 */
+    fun touchFrame(pointers: List<Pointer>, timeNanos: Long, eventBytes: Int = 16): ByteArray {
+        val ev = ArrayList<Triple<Int, Int, Int>>()
+        for (p in pointers) {
+            ev.add(Triple(EV_ABS, ABS_MT_TRACKING_ID, p.id and 31))
+            ev.add(Triple(EV_ABS, ABS_MT_POSITION_X, p.x))
+            ev.add(Triple(EV_ABS, ABS_MT_POSITION_Y, p.y))
+            ev.add(Triple(EV_ABS, ABS_MT_PRESSURE, 50))
+            ev.add(Triple(EV_ABS, ABS_MT_TOUCH_MAJOR, 5))
+            ev.add(Triple(EV_SYN, SYN_MT_REPORT, 0))
+        }
+        if (pointers.isEmpty()) ev.add(Triple(EV_SYN, SYN_MT_REPORT, 0))
+        ev.add(Triple(EV_KEY, BTN_TOUCH, if (pointers.isEmpty()) 0 else 1))
+        ev.add(Triple(EV_SYN, SYN_REPORT, 0))
+        return encode(ev, timeNanos, eventBytes)
+    }
+
+    fun key(code: Int, down: Boolean, timeNanos: Long, eventBytes: Int = 16): ByteArray =
+        encode(listOf(Triple(EV_KEY, code, if (down) 1 else 0), Triple(EV_SYN, SYN_REPORT, 0)), timeNanos, eventBytes)
+
+    private fun encode(events: List<Triple<Int, Int, Int>>, timeNanos: Long, eventBytes: Int): ByteArray {
+        require(eventBytes == 16 || eventBytes == 24) { "input_event 大小只能是 16 或 24，給的是 $eventBytes" }
+        val out = ByteArray(events.size * eventBytes)
+        val sec = timeNanos / 1_000_000_000
+        val usec = (timeNanos % 1_000_000_000) / 1000
+        events.forEachIndexed { i, (type, code, value) ->
+            val o = i * eventBytes
+            if (eventBytes == 16) {
+                out.putU32(o, sec)
+                out.putU32(o + 4, usec)
+                out.putU16(o + 8, type)
+                out.putU16(o + 10, code)
+                out.putU32(o + 12, value.toLong())
+            } else {
+                out.putU64(o, sec)
+                out.putU64(o + 8, usec)
+                out.putU16(o + 16, type)
+                out.putU16(o + 18, code)
+                out.putU32(o + 20, value.toLong())
+            }
+        }
+        return out
+    }
+}

@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 假的 rild：直接實作 RIL.java 與 rild 之間的協定
+// （4 位元組大端長度 + Parcel）。隨版本不同的回覆格式在 ril_v*.cpp。插著一張
+// 測試 SIM（預設 001/01，啟動設定 [telephony] plmn 可改），有訊號、可以註冊網路、建立資料連線；沒有語音通話與簡訊。
+//
+// 資料連線成功後，框架從屬性 net.rmnet0.{gw,dns1,dns2} 取得路由與 DNS
+// （init.retrobox.rc 預先設好），實際流量走手機的網路。
+#include "radiod.h"
+#include "telephony/ril_format.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace rb {
+
+namespace {
+
+// 編號取自韌體的 RIL.requestToString／responseToString。
+enum Request {
+    GET_SIM_STATUS = 1, GET_CURRENT_CALLS = 9, DIAL = 10, GET_IMSI = 11, HANGUP = 12,
+    LAST_CALL_FAIL_CAUSE = 18, SIGNAL_STRENGTH = 19, REGISTRATION_STATE = 20,
+    GPRS_REGISTRATION_STATE = 21, OPERATOR = 22, RADIO_POWER = 23, DTMF = 24, SEND_SMS = 25,
+    SEND_SMS_EXPECT_MORE = 26, SETUP_DATA_CALL = 27, SIM_IO = 28, SEND_USSD = 29,
+    GET_CLIR = 31, SET_CLIR = 32, QUERY_CALL_FORWARD_STATUS = 33, QUERY_CALL_WAITING = 35,
+    SMS_ACKNOWLEDGE = 37, GET_IMEI = 38, GET_IMEISV = 39, DEACTIVATE_DATA_CALL = 41,
+    QUERY_FACILITY_LOCK = 42, QUERY_NETWORK_SELECTION_MODE = 45,
+    SET_NETWORK_SELECTION_AUTOMATIC = 46, SET_NETWORK_SELECTION_MANUAL = 47,
+    QUERY_AVAILABLE_NETWORKS = 48, DTMF_START = 49, DTMF_STOP = 50, BASEBAND_VERSION = 51,
+    SET_MUTE = 53, GET_MUTE = 54, QUERY_CLIP = 55, LAST_DATA_CALL_FAIL_CAUSE = 56,
+    DATA_CALL_LIST = 57, SCREEN_STATE = 61, SET_SUPP_SVC_NOTIFICATION = 62, SET_BAND_MODE = 65,
+    SET_PREFERRED_NETWORK_TYPE = 73, GET_PREFERRED_NETWORK_TYPE = 74, GET_NEIGHBORING_CELL_IDS = 75,
+    SET_LOCATION_UPDATES = 76, SET_TTY_MODE = 80, QUERY_TTY_MODE = 81, GSM_GET_BROADCAST_CONFIG = 89,
+    GSM_SET_BROADCAST_CONFIG = 90, GSM_BROADCAST_ACTIVATION = 91, DEVICE_IDENTITY = 98,
+    GET_SMSC_ADDRESS = 100, SET_SMSC_ADDRESS = 101, REPORT_SMS_MEMORY_STATUS = 102,
+    REPORT_STK_SERVICE_IS_RUNNING = 103,
+};
+
+enum Unsolicited {
+    UNSOL_RADIO_STATE_CHANGED = 1000, UNSOL_NETWORK_STATE_CHANGED = 1002, UNSOL_SIGNAL_STRENGTH = 1009,
+    UNSOL_DATA_CALL_LIST_CHANGED = 1010, UNSOL_SIM_STATUS_CHANGED = 1019, UNSOL_RIL_CONNECTED = 1034,
+};
+
+enum { SUCCESS = 0, GENERIC_FAILURE = 2, REQUEST_NOT_SUPPORTED = 6 };
+enum { RADIO_OFF = 0 };
+
+const char* kImei = "356938035643809";
+const char* kOperator = "RetroBox";
+
+}  // namespace
+
+namespace {
+
+struct Reader {
+    const std::vector<uint8_t>& d;
+    size_t pos = 0;
+
+    int32_t i32() {
+        if (pos + 4 > d.size()) {
+            pos = d.size();
+            return 0;
+        }
+        uint32_t v = 0;
+        for (int i = 0; i < 4; i++) v |= static_cast<uint32_t>(d[pos + i]) << (8 * i);
+        pos += 4;
+        return static_cast<int32_t>(v);
+    }
+    std::string str() {
+        int32_t n = i32();
+        if (n < 0 || pos + (static_cast<size_t>(n) + 1) * 2 > d.size()) return "";
+        std::string s;
+        for (int32_t i = 0; i < n; i++) s += static_cast<char>(d[pos + 2 * i]);
+        pos += ((n + 1) * 2 + 3) & ~3;
+        return s;
+    }
+};
+
+}  // namespace
+
+Ril::Ril(Radio& r) : r_(r), format_(makeRilFormat(r.cfg.ril)), imsi_((r.cfg.plmn + "0123456789").substr(0, 15)) {}
+
+Ril::~Ril() = default;
+
+bool Ril::start() {
+    std::string path = r_.cfg.tree + "/dev/socket/rild";
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (path.size() >= sizeof a.sun_path) {
+        logf("socket 路徑太長：%s", path.c_str());
+        return false;
+    }
+    strcpy(a.sun_path, path.c_str());
+    unlink(path.c_str());
+    listen_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_ < 0 || bind(listen_, (sockaddr*)&a, sizeof a) != 0 || listen(listen_, 4) != 0) {
+        logf("無法建立 %s：%s", path.c_str(), strerror(errno));
+        return false;
+    }
+    chmod(path.c_str(), 0660);
+    r_.loop.watch(listen_, POLLIN, [this](short) { onAccept(); });
+    return true;
+}
+
+void Ril::onAccept() {
+    int c = accept4(listen_, nullptr, nullptr, SOCK_CLOEXEC);
+    if (c < 0) return;
+    drop();
+    client_ = c;
+    in_.clear();
+    radioOn_ = false;
+    logf("電話程式已連上 rild");
+    r_.loop.watch(client_, POLLIN, [this](short) { onData(); });
+    if (int v = format_->connectedVersion()) unsolicited(UNSOL_RIL_CONNECTED, Parcel().ints({v}));
+    unsolicited(UNSOL_RADIO_STATE_CHANGED, Parcel().i32(radioState()));
+}
+
+void Ril::drop() {
+    if (client_ < 0) return;
+    r_.loop.unwatch(client_);
+    close(client_);
+    client_ = -1;
+    setData(false);
+}
+
+void Ril::onData() {
+    char buf[8192];
+    ssize_t n = read(client_, buf, sizeof buf);
+    if (n <= 0) {
+        drop();
+        return;
+    }
+    in_.insert(in_.end(), buf, buf + n);
+    while (client_ >= 0 && in_.size() >= 4) {
+        uint32_t len;
+        memcpy(&len, in_.data(), 4);
+        len = ntohl(len);
+        if (len > 65536) {
+            logf("RIL 封包長度異常：%u", len);
+            drop();
+            return;
+        }
+        if (in_.size() < 4 + len) break;
+        std::vector<uint8_t> frame(in_.begin() + 4, in_.begin() + 4 + len);
+        in_.erase(in_.begin(), in_.begin() + 4 + len);
+        handle(frame);
+    }
+}
+
+void Ril::send(const Parcel& p) {
+    if (client_ < 0) return;
+    std::vector<uint8_t> out(4);
+    uint32_t len = htonl(p.data.size());
+    memcpy(out.data(), &len, 4);
+    out.insert(out.end(), p.data.begin(), p.data.end());
+    size_t off = 0;
+    while (off < out.size()) {
+        ssize_t n = ::send(client_, out.data() + off, out.size() - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            drop();
+            return;
+        }
+        off += n;
+    }
+}
+
+void Ril::reply(int32_t serial, int32_t error, const Parcel& body) {
+    Parcel p;
+    p.i32(0).i32(serial).i32(error);
+    p.data.insert(p.data.end(), body.data.begin(), body.data.end());
+    send(p);
+}
+
+void Ril::unsolicited(int32_t what, const Parcel& body) {
+    Parcel p;
+    p.i32(1).i32(what);
+    p.data.insert(p.data.end(), body.data.begin(), body.data.end());
+    send(p);
+}
+
+void Ril::unsolicited(int32_t what) { unsolicited(what, Parcel()); }
+
+int Ril::radioState() const { return radioOn_ ? format_->radioOnState() : RADIO_OFF; }
+
+void Ril::setData(bool connected) {
+    if (r_.dataConnected == connected) return;
+    r_.dataConnected = connected;
+    r_.updateGate();
+    r_.toHost(std::string("state data=") + (connected ? "1" : "0"));
+    logf("行動數據%s", connected ? "已連線" : "已中斷");
+}
+
+void Ril::hostChanged() {
+    if (online_ == r_.host.online) return;
+    online_ = r_.host.online;
+    // 手機沒有網路時，客體也「沒有服務」。
+    if (!online_) setData(false);
+    unsolicited(UNSOL_NETWORK_STATE_CHANGED);
+    Parcel list;
+    format_->dataCallChanged(list, r_.dataConnected);
+    unsolicited(UNSOL_DATA_CALL_LIST_CHANGED, list);
+}
+
+void Ril::handle(const std::vector<uint8_t>& frame) {
+    Reader in{frame};
+    int32_t request = in.i32();
+    int32_t serial = in.i32();
+    bool registered = radioOn_ && online_;
+    Parcel out;
+    int32_t error = SUCCESS;
+
+    switch (request) {
+        case GET_SIM_STATUS:
+            format_->simStatus(out);
+            break;
+        case GET_IMSI:
+            out.str(imsi_.c_str());
+            break;
+        case SIM_IO:
+            out.i32(0x94).i32(0x04).str(nullptr);  // 找不到檔案
+            break;
+        case SIGNAL_STRENGTH:
+            format_->signalStrength(out, registered);
+            break;
+        case REGISTRATION_STATE:
+        case GPRS_REGISTRATION_STATE:
+            out.strings({registered ? "1" : "0", "0001", "00000001", "3"});  // 3 = UMTS
+            break;
+        case OPERATOR:
+            if (registered) out.strings({kOperator, kOperator, r_.cfg.plmn.c_str()});
+            else out.strings({nullptr, nullptr, nullptr});
+            break;
+        case QUERY_NETWORK_SELECTION_MODE:
+            out.ints({0});
+            break;
+        case QUERY_AVAILABLE_NETWORKS:
+            out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current"});
+            break;
+        case RADIO_POWER: {
+            in.i32();
+            bool on = in.i32() != 0;
+            reply(serial, SUCCESS, out);
+            if (on != radioOn_) {
+                radioOn_ = on;
+                if (!on) setData(false);
+                unsolicited(UNSOL_RADIO_STATE_CHANGED, Parcel().i32(radioState()));
+                if (on) {
+                    unsolicited(UNSOL_SIM_STATUS_CHANGED);
+                    Parcel strength;
+                    format_->signalStrength(strength, online_);
+                    unsolicited(UNSOL_SIGNAL_STRENGTH, strength);
+                }
+                unsolicited(UNSOL_NETWORK_STATE_CHANGED);
+                logf("無線電%s", on ? "開啟" : "關閉");
+            }
+            return;
+        }
+        case SETUP_DATA_CALL: {
+            int count = in.i32();
+            std::vector<std::string> a;
+            for (int i = 0; i < count && i < 16; i++) a.push_back(in.str());
+            if (a.size() > 2) apn_ = a[2];
+            if (!registered) {
+                error = GENERIC_FAILURE;
+                break;
+            }
+            logf("建立資料連線，APN=%s", apn_.c_str());
+            setData(true);
+            format_->setupDataCall(out);
+            reply(serial, SUCCESS, out);
+            return;
+        }
+        case DEACTIVATE_DATA_CALL:
+            setData(false);
+            break;
+        case DATA_CALL_LIST:
+            format_->dataCallList(out, r_.dataConnected, apn_);
+            break;
+        case LAST_DATA_CALL_FAIL_CAUSE:
+        case LAST_CALL_FAIL_CAUSE:
+            out.ints({0});
+            break;
+        case GET_CURRENT_CALLS:
+        case GET_NEIGHBORING_CELL_IDS:
+            out.i32(0);
+            break;
+        case GET_IMEI:
+            out.str(kImei);
+            break;
+        case GET_IMEISV:
+            out.str("01");
+            break;
+        case DEVICE_IDENTITY:
+            out.strings({kImei, "01", "", ""});
+            break;
+        case BASEBAND_VERSION:
+            out.str("RetroBox radiod");
+            break;
+        case GET_PREFERRED_NETWORK_TYPE:
+        case QUERY_TTY_MODE:
+        case QUERY_FACILITY_LOCK:
+        case GET_MUTE:
+        case QUERY_CLIP:
+            out.ints({0});
+            break;
+        case GET_CLIR:
+        case QUERY_CALL_WAITING:
+            out.ints({0, 0});
+            break;
+        case QUERY_CALL_FORWARD_STATUS:
+            out.i32(0);
+            break;
+        case GET_SMSC_ADDRESS:
+            out.str("+000000");
+            break;
+        case GSM_GET_BROADCAST_CONFIG:
+            out.i32(0);
+            break;
+        case SET_NETWORK_SELECTION_AUTOMATIC:
+        case SET_NETWORK_SELECTION_MANUAL:
+        case SCREEN_STATE:
+        case SET_SUPP_SVC_NOTIFICATION:
+        case SET_BAND_MODE:
+        case SET_PREFERRED_NETWORK_TYPE:
+        case SET_LOCATION_UPDATES:
+        case SET_TTY_MODE:
+        case SET_CLIR:
+        case SET_MUTE:
+        case SMS_ACKNOWLEDGE:
+        case GSM_SET_BROADCAST_CONFIG:
+        case GSM_BROADCAST_ACTIVATION:
+        case SET_SMSC_ADDRESS:
+        case REPORT_SMS_MEMORY_STATUS:
+        case REPORT_STK_SERVICE_IS_RUNNING:
+            break;
+        case DIAL:
+        case HANGUP:
+        case DTMF:
+        case DTMF_START:
+        case DTMF_STOP:
+        case SEND_SMS:
+        case SEND_SMS_EXPECT_MORE:
+        case SEND_USSD:
+            error = GENERIC_FAILURE;  // 沒有語音與簡訊
+            break;
+        default:
+            error = REQUEST_NOT_SUPPORTED;
+            break;
+    }
+    debugf("RIL %d #%d → %d", request, serial, error);
+    reply(serial, error, out);
+}
+
+}  // namespace rb

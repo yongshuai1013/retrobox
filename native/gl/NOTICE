@@ -1,0 +1,10 @@
+native/gl 的來源與授權
+
+aosp/      Android 4.1.2（android-4.1.2_r1）platform/sdk 的 emulator/opengl（emugl），
+           Copyright (C) The Android Open Source Project，Apache License 2.0
+           （全文見 LICENSE.Apache-2.0）。guest/ 裡的 QemuPipeStream.cpp、
+           HostConnection.cpp、gralloc.cpp、GL2Encoder.cpp 經 RetroBox 修改，
+           檔頭有說明。
+include/   AOSP 4.1.2 與 Khronos 的標頭檔，未修改，授權見各檔頭。
+compat/、guest/、host/、build-gl.sh、fix64.py  RetroBox 自己寫的，同樣以 Apache License 2.0 授權
+           （渲染器和 emugl 連成同一個執行檔）。

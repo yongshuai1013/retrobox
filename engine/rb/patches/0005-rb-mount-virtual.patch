@@ -1,0 +1,96 @@
+RetroBox: virtual mounts (GUEST_MOUNT_VIRTUAL=1). mount/umount2/pivot_root
+are recorded in <tree>/run/rb-mounts.tsv (engine/rb/rb_mount.c) and
+util/path.c consults the table before its cache, so bind mounts
+redirect, tmpfs mounts land in a backing dir under the tree, and
+overlay mounts resolve lowerdir-first with upperdir fallback.
+Without the env var everything behaves exactly as before.
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -170,6 +170,7 @@
+ #include "rb_abstract.h"
+ #include "rb_net.h"
+ #include "rb_vpn.h"
++#include "rb_mount.h"
+ #include "guest_proc.h"
+ #include "guest_fs.h"
+ #include "guest_oom.h"
+@@ -11288,7 +11289,10 @@
+              * do that since it's not guaranteed to be a NULL-terminated
+              * string.
+              */
+-            {
++            if (rb_mount_handle(p, p2, p3, (unsigned long)arg4,
++                                arg5 ? (const char *)g2h(cpu, arg5) : NULL)) {
++                ret = 0;
++            } else {
+                 /*
+                  * ★★★ Самого вызова НЕ делаем: в песочнице Android mount(2)
+                  * отсекает seccomp, и процесс умирает в нём же (SIGSYS), не
+@@ -11371,7 +11375,9 @@
+          * seccomp, и процесс умирает в нём же (SIGSYS). Подробности — в шапке
+          * патча 0072. Гость получает EINVAL — «не точка монтирования».
+          */
+-        {
++        if (rb_mount_umount(p)) {
++            ret = 0;
++        } else {
+             const char *ureal = getenv("GUEST_MOUNT_REAL");
+             if (ureal && ureal[0] == '1') {
+                 ret = get_errno(umount(p));
+@@ -11733,7 +11739,9 @@
+          * seccomp, и процесс умирает в нём же (SIGSYS). Подробности — в шапке
+          * патча 0072. Гость получает EINVAL — «не точка монтирования».
+          */
+-        {
++        if (rb_mount_umount(p)) {
++            ret = 0;
++        } else {
+             const char *ureal = getenv("GUEST_MOUNT_REAL");
+             if (ureal && ureal[0] == '1') {
+                 ret = get_errno(umount2(p, arg2));
+@@ -16075,7 +16083,7 @@
+             if (!p || !p2) {
+                 ret = -TARGET_EFAULT;
+             } else {
+-                ret = get_errno(pivot_root(p, p2));
++                ret = rb_mount_pivot_root(p, p2) ? 0 : get_errno(pivot_root(p, p2));
+             }
+             unlock_user(p2, arg2, 0);
+             unlock_user(p, arg1, 0);
+--- a/util/path.c
++++ b/util/path.c
+@@ -15,6 +15,12 @@
+ #include "qemu/path.h"
+ #include "qemu/thread.h"
+ 
++/* RetroBox virtual mounts (engine/rb/rb_mount.c, rb patch 0005):
++ * returns the host path when a virtual mount covers this guest path,
++ * else NULL.  Declared here instead of including rb_mount.h because
++ * this file lives in util/, outside linux-user/'s include path. */
++extern const char *rb_mount_host_path(const char *guest_path);
++
+ static const char *base;
+ static GHashTable *hash;
+ static QemuMutex lock;
+@@ -757,6 +763,21 @@
+         look = abs;
+     }
+ 
++    /*
++     * ★ Virtual mounts (rb_mount): answered here, BEFORE the cache —
++     * the cache must never pin a mounted path across an umount in the
++     * same process.  NULL (the normal case) falls through untouched.
++     */
++    {
++        const char *mp = rb_mount_host_path(look);
++        if (mp) {
++            if (abs) {
++                g_free(abs);
++            }
++            return mp;
++        }
++    }
++
+     qemu_mutex_lock(&lock);
+ 
+     /* Have we looked up this file before?  */

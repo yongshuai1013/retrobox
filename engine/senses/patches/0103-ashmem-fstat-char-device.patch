@@ -1,0 +1,95 @@
+7.0: fstat области ashmem отвечает «символьное устройство» (иначе «Not a typewriter»).
+
+Симптом (24.12, прошивка 7.0, API 24). Гость доходит до zygote, и дальше по кругу:
+
+  E art     ashmem_create_region failed for 'zygote space': Not a typewriter
+  F art     Check failed: non_moving_space_mem_map != nullptr
+  F libc    Fatal signal 11 (SIGSEGV) in tid … (zygote)
+  init      Service 'zygote' (pid …) killed by signal 11
+
+init перезапускает zygote, экран остаётся чёрным, Launcher не появляется никогда.
+
+Причина. В 7.0 libcutils требует, чтобы /dev/ashmem был СИМВОЛЬНЫМ устройством с
+ненулевым st_rdev (ashmem-dev.c, __ashmem_open_locked):
+
+  if (!S_ISCHR(st.st_mode) || !st.st_rdev) { close(fd); errno = ENOTTY; return -1; }
+
+а наша область — memfd, то есть обычный файл (S_IFREG). В 6.0 такой проверки нет,
+поэтому до сих пор не всплывало.
+
+Лечение. qemu подменяет гостю только копию struct stat (ту, что уходит в гостевой
+буфер): нашей области отвечаем S_IFCHR 0666, rdev 10:59 (major/minor /dev/ashmem) и
+размер 0 — ровно то, что гость увидел бы у настоящего драйвера. Хуки — в syscall.c
+(патч 0104, fstat64 и fstatat64/newfstatat с пустым путём).
+
+--- a/linux-user/guest_ashmem.c
++++ b/linux-user/guest_ashmem.c
+@@ -291,6 +291,52 @@
+     return 1;
+ }
+ 
++/*
++ * ★★★★★ 7.0: ПОДМЕНА fstat У ОБЛАСТИ ASHMEM — «ЭТО СИМВОЛЬНОЕ УСТРОЙСТВО».
++ *
++ * В 7.0 libcutils проверяет, что /dev/ashmem — символьное устройство с ненулевым
++ * st_rdev (system/core/libcutils/ashmem-dev.c, __ashmem_open_locked):
++ *
++ *     if (!S_ISCHR(st.st_mode) || !st.st_rdev) { close(fd); errno = ENOTTY; return -1; }
++ *
++ * Наша область — memfd, то есть ОБЫЧНЫЙ файл, и проверка давала ENOTTY. Дальше
++ * art/runtime/gc/heap.cc:398:
++ *
++ *   E art: ashmem_create_region failed for 'zygote space': Not a typewriter
++ *   F art: Check failed: non_moving_space_mem_map != nullptr
++ *   F libc: Fatal signal 11 (SIGSEGV) in tid … (zygote)
++ *
++ * и init перезапускал zygote по кругу — гость жил, но экран оставался чёрным.
++ * (В 6.0 такой проверки нет, поэтому до сих пор не всплывало.)
++ *
++ * Отвечаем гостю тем, что он увидел бы у настоящего драйвера: S_IFCHR, права
++ * 0666, rdev 10:59 (major/minor у /dev/ashmem), размер 0. Значения читает
++ * libcutils (сверяет rdev со «своим» __ashmem_rdev — у нас он всегда один и тот
++ * же, сверка сходится) и её __ashmem_is_ashmem. Хозяину ничего не подменяем:
++ * правится только копия struct stat, которую qemu переводит в гостевую.
++ * Вызывает syscall.c (патч 0104) после успешного fstat.
++ */
++int guest_ashmem_stat(int fd, struct stat *st)
++{
++    if (!st || S_ISCHR(st->st_mode)) {
++        return 0;
++    }
++    if (!by_fd(fd) && !is_ours(fd)) {
++        return 0;
++    }
++    st->st_mode = S_IFCHR | 0666;
++    /* 10:59 — как у /dev/ashmem; раскладка dev_t одна и та же в обе стороны. */
++    st->st_rdev = (dev_t)((10u << 8) | 59u);
++    /*
++     * ⚠️ Размер 0, как у символьного устройства: настоящий ashmem тоже отдаёт 0,
++     * а размер области гость спрашивает через ASHMEM_GET_SIZE (наш ioctl читает
++     * его из самого memfd).
++     */
++    st->st_size = 0;
++
++    return 1;
++}
++
+ int guest_ashmem_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
+ {
+     struct region *r;
+--- a/linux-user/guest_ashmem.h
++++ b/linux-user/guest_ashmem.h
+@@ -15,9 +15,13 @@
+ #ifndef GUEST_ASHMEM_H
+ #define GUEST_ASHMEM_H
+ 
++struct stat;
++
+ int guest_ashmem_try_open(const char *path, int *fd);
+ int guest_ashmem_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret);
+ void guest_ashmem_close(int fd);
++/* 7.0: fstat области отвечает «символьное устройство» (см. guest_ashmem.c). 1 — подменили. */
++int guest_ashmem_stat(int fd, struct stat *st);
+ /* Р-130: описатель для mmap гостя по области ashmem. 0 — как обычно, 1 — по *rfd (закрыть после), 2 — отобразить как MAP_PRIVATE (Р-130б), -1 — отказ (errno). */
+ int guest_ashmem_mmap_prep(int fd, int prot, int host_flags, int *rfd);
+ /*

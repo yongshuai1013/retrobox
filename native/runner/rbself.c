@@ -1,0 +1,2688 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * rbself.c — RetroBox native-mode runner (stage 1).
+ *
+ * Runs the guest's own arm64 programs directly on an arm64 Android
+ * host: the guest keeps its own linker, libc and thread pointer, and
+ * its code executes at full native speed.  A seccomp filter traps a
+ * small set of syscalls (path family, execve, id family, ioctl,
+ * mount family, mmap) — but only when the instruction pointer is
+ * inside the guest address range, so host code in this process is
+ * never trapped.  Trapped calls land in a SIGSYS handler that
+ * redirects paths under the guest tree, services execve by loading
+ * the new program, fakes the guest uid/gid, backs /dev/ashmem with a
+ * memfd, and passes everything else through with a raw host svc.
+ *
+ * Guest address layout (one 2 GiB window starting at GUEST_BASE):
+ *   [0,          256 MiB)  main image + its interp (linker64)
+ *   [256 MiB,    1 GiB)   arena for guest mmap() calls (linker libs,
+ *                          Dalvik JIT cache, guest malloc arenas)
+ *   [1 GiB,      1 GiB+)  guest stacks (8 MiB each, bump-allocated)
+ * The window reservation makes the IP-range check in the BPF filter
+ * exact: guest code can only live inside it.
+ *
+ * Stage 1 limits (deliberate):
+ * - binder ioctls are not translated yet (the /dev/binder fd is a
+ *   socket to binderd; BC_* ioctls return ENOSYS and log once), so a
+ *   full boot will stall when the guest first talks to binder.
+ * - mount() is a fake success; the virtual mount table used by the
+ *   QEMU engine (engine/rb/rb_mount.c) is not consulted yet.
+ * - brk() is passed through to the host (guest bionic malloc mostly
+ *   uses mmap arenas, so this is rarely observable).
+ * - virtual uid/gid are per-process globals, not per-thread.
+ *
+ * Usage: librbself.so <tree> -- <guest argv...>
+ * Environment: the usual RetroBox guest environment (GUEST_BINDER…)
+ * plus RBSELF_DEBUG=1 for trap logging to stderr.
+ */
+#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <link.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/prctl.h>
+#include <sys/auxv.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include "rb_binder.h"
+
+#define GUEST_BASE   (0x20ULL << 32)
+#define GUEST_SPAN   (256UL << 20)            /* main + interp */
+#define ARENA_START  (GUEST_BASE + (256UL << 20))
+#define ARENA_END    (GUEST_BASE + 0x30000000ULL)   /* heap carve-out above */
+#define STACK_START  (GUEST_BASE + (1UL << 30))
+#define GUEST_END    (GUEST_BASE + (2UL << 30))
+/* Static ET_EXEC images (init, ueventd…) carry baked absolute
+ * pointers at their link vaddr (0x400000…), so they must run mapped
+ * at that vaddr, not relocated into the window.  Traps therefore
+ * cover two ranges: the window and this low exec range.  Host code
+ * never runs below 256 MiB in an Android app process. */
+#define RB_EXEC_LO   0x10000ULL
+#define RB_EXEC_HI   0x20000000ULL
+#define RB_HEAP_START (GUEST_BASE + 0x30000000ULL)
+#define RB_HEAP_END   (GUEST_BASE + 0x38000000ULL)
+#define STACK_SIZE   (8UL << 20)
+#define PATH_MAX_RB  1024
+
+static const char *rb_tree;                   /* host path of guest root */
+static char rb_guest_cwd[PATH_MAX_RB] = "/";
+static char *rb_guest_exe;                    /* guest-form argv[0] */
+static char *rb_guest_cmdline;                /* argv joined with \0 */
+static int rb_argc;
+static char **rb_argv;                        /* host copies */
+static uid_t v_uid, v_euid;
+static gid_t v_gid, v_egid, v_sgid;
+static uid_t v_suid;
+static uid_t rb_fsuid, rb_fsgid;
+#define RB_CAP_SETGID 6
+#define RB_CAP_SETUID 7
+#define RB_CAP_SETPCAP 8
+static unsigned int rb_cap_eff[2], rb_cap_perm[2], rb_cap_inh[2];
+static unsigned int rb_cap_bset[2], rb_cap_amb[2];
+static int rb_keepcaps;
+static int rb_trace_on;
+struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, res; };
+static struct rb_trace_ent rb_trace[1024];
+static volatile int rb_trace_pos;
+static volatile int rb_hstk_owner;   /* handler-stack lock (defined early: execve child clears it) */
+static int rb_debug_on;
+static uintptr_t rb_arena_next = ARENA_START;
+static uintptr_t rb_heap_cur;
+static uintptr_t rb_stack_next = STACK_START;
+
+enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3 };
+static unsigned char rb_fd_kind[4096];
+
+/* Guest-world state for trapped syscalls (see handler): the host app uid
+ * (files in the tree belong to it; the guest must see its own ids),
+ * the abstract-socket namespace prefix (GUEST_ABSTRACT), the SELinux
+ * context view, and the single property-area / exec-context files. */
+static uid_t rb_real_uid;
+static char rb_abstract_prefix[64];
+static char rb_ctx[128] = "u:r:init:s0";
+static char rb_props_host[PATH_MAX_RB];
+static char rb_execctx_host[PATH_MAX_RB];
+static char rb_socks_dir[PATH_MAX_RB];
+
+
+static void rb_log(const char *fmt, ...)
+{
+    if (!rb_debug_on) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+/* Raw host syscall (executes for real: PCs making this call are never
+ * inside the guest range, so the BPF filter lets it through). */
+static long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
+{
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    register long x1 __asm__("x1") = a2;
+    register long x2 __asm__("x2") = a3;
+    register long x3 __asm__("x3") = a4;
+    register long x4 __asm__("x4") = a5;
+    register long x5 __asm__("x5") = a6;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    return x0;
+}
+
+#define HOST_CALL(nr, ...) host_svc(nr, ##__VA_ARGS__)
+
+/* Host main-thread TPIDR_EL0, saved at startup.  The SIGSYS handler
+ * runs host libc code on guest threads whose TPIDR_EL0 is the
+ * guest's; swapping in this value (and restoring the guest's on the
+ * way out) keeps host TLS (errno, malloc arenas) intact. */
+static uintptr_t rb_host_tpidr;
+
+uid_t rbself_uid(void) { return v_uid; }
+gid_t rbself_gid(void) { return v_gid; }
+
+static int rb_arena_lock;
+void *rbself_map_anon(size_t len)
+{
+    void *res;
+    len = (len + 0xfff) & ~(size_t)0xfff;
+    if (!len) len = 0x1000;
+    while (__sync_lock_test_and_set(&rb_arena_lock, 1)) { }
+    uintptr_t a = rb_arena_next;
+    rb_arena_next += len;
+    __sync_lock_release(&rb_arena_lock);
+    if (rb_arena_next >= ARENA_END) return MAP_FAILED;
+    res = (void *)HOST_CALL(__NR_mmap, (long)a, (long)len, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return res;
+}
+
+int rbself_unmap(void *addr, size_t len)
+{
+    long r = HOST_CALL(__NR_munmap, (long)addr, (long)len, 0, 0, 0, 0);
+    return r < 0 ? -1 : 0;
+}
+
+/* ---------- path handling ---------- */
+
+/* Textual normalisation of an absolute path.  Returns out or NULL. */
+static const char *rb_norm(const char *in, char *out, size_t outsz)
+{
+    char tmp[PATH_MAX_RB];
+    char *parts[64];
+    int n = 0, i;
+    char *save = NULL, *tok, *w;
+
+    if (!in || in[0] != '/' || strlen(in) >= sizeof(tmp)) return NULL;
+    snprintf(tmp, sizeof(tmp), "%s", in);
+    for (tok = strtok_r(tmp, "/", &save); tok && n < 64; tok = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(tok, ".")) continue;
+        if (!strcmp(tok, "..")) { if (n > 0) n--; continue; }
+        parts[n++] = tok;
+    }
+    if (outsz < 2) return NULL;
+    w = out;
+    *w++ = '/';
+    *w = '\0';
+    for (i = 0; i < n; i++) {
+        size_t len = strlen(parts[i]);
+        if ((size_t)(w - out) + len + 2 > outsz) return NULL;
+        memcpy(w, parts[i], len);
+        w += len;
+        *w++ = '/';
+        *w = '\0';
+    }
+    if (w > out + 1) *--w = '\0';
+    return out;
+}
+
+/* Make an absolute guest path out of `path` (absolute, or relative to
+ * the guest cwd).  Returns normalized absolute guest path or NULL. */
+static const char *rb_abs_guest(const char *path, char *out, size_t outsz)
+{
+    char joined[PATH_MAX_RB];
+    if (!path || !path[0]) return NULL;
+    if (path[0] == '/') {
+        return rb_norm(path, out, outsz);
+    }
+    if (snprintf(joined, sizeof(joined), "%s/%s", rb_guest_cwd, path) >= (int)sizeof(joined))
+        return NULL;
+    return rb_norm(joined, out, outsz);
+}
+
+/* Follow absolute symlinks inside the tree back under the tree:
+ * firmware links like /system/bin/sh -> /bin/sh must re-root at the
+ * guest root instead of escaping to the host's own files.  Relative
+ * links are left for the kernel.  Component walk restarts whenever
+ * an absolute link is spliced in; bounded iterations. */
+static void rb_resolve_links(char *hpath, size_t cap)
+{
+    size_t tl = strlen(rb_tree);
+    int iter;
+    for (iter = 0; iter < 24; iter++) {
+        char tmp[PATH_MAX_RB], cur[PATH_MAX_RB], nxt[PATH_MAX_RB];
+        char *p;
+        bool again = false;
+        if (strlen(hpath) < tl || strncmp(hpath, rb_tree, tl))
+            return;
+        snprintf(tmp, sizeof(tmp), "%s", hpath + tl);
+        snprintf(cur, sizeof(cur), "%s", rb_tree);
+        p = tmp;
+        while (*p) {
+            char comp[512];
+            char *slash;
+            size_t clen;
+            struct stat st;
+            while (*p == '/') p++;
+            if (!*p) break;
+            slash = strchr(p, '/');
+            clen = slash ? (size_t)(slash - p) : strlen(p);
+            if (clen >= sizeof(comp)) return;
+            memcpy(comp, p, clen);
+            comp[clen] = 0;
+            if (snprintf(nxt, sizeof(nxt), "%s/%s", cur, comp) >= (int)sizeof(nxt))
+                return;
+            if (lstat(nxt, &st) == 0 && S_ISLNK(st.st_mode)) {
+                char target[PATH_MAX_RB];
+                ssize_t n = readlink(nxt, target, sizeof(target) - 1);
+                if (n > 0) {
+                    target[n] = 0;
+                    if (target[0] == '/') {
+                        char joined[PATH_MAX_RB], ng[PATH_MAX_RB];
+                        const char *after = slash ? slash + 1 : "";
+                        if (after[0])
+                            snprintf(joined, sizeof(joined), "%s/%s", target, after);
+                        else
+                            snprintf(joined, sizeof(joined), "%s", target);
+                        if (!rb_norm(joined, ng, sizeof(ng)))
+                            return;
+                        if (snprintf(hpath, cap, "%s%s", rb_tree, ng) >= (int)cap)
+                            return;
+                        again = true;
+                        break;
+                    }
+                }
+            }
+            snprintf(cur, sizeof(cur), "%s", nxt);
+            p = slash ? slash + 1 : p + clen;
+        }
+        if (!again)
+            return;
+    }
+}
+
+/* Host path under the tree for a guest path. */
+static bool rb_under_tree(const char *guest_abs, char *out, size_t outsz)
+{
+    int n = snprintf(out, outsz, "%s%s", rb_tree, guest_abs);
+    if (n < 0 || (size_t)n >= outsz)
+        return false;
+    rb_resolve_links(out, outsz);
+    return true;
+}
+
+/* Convert a host path back to guest form; NULL when outside the tree. */
+static const char *rb_to_guest(const char *host, char *out, size_t outsz)
+{
+    size_t tl = strlen(rb_tree);
+    if (!strncmp(host, rb_tree, tl) && (host[tl] == '/' || host[tl] == '\0')) {
+        const char *rest = host[tl] ? host + tl : "/";
+        return rb_norm(rest, out, outsz);
+    }
+    return NULL;
+}
+
+/* ---------- ELF loading ---------- */
+
+struct rb_loaded {
+    uintptr_t entry;
+    uintptr_t phdr;
+    uint16_t phnum;
+    uintptr_t interp_entry;
+    uintptr_t interp_base;
+    bool has_interp;
+};
+
+static bool rb_load_one(const char *host_path, uintptr_t bias,
+                        uintptr_t *entry_out, uintptr_t *phdr_out,
+                        uint16_t *phnum_out, char *interp_out, size_t interp_cap)
+{
+    int fd = open(host_path, O_RDONLY | O_CLOEXEC);
+    Elf64_Ehdr eh;
+    Elf64_Phdr *ph = NULL;
+    int i;
+    bool ok = false;
+
+    if (fd < 0) return false;
+    if (read(fd, &eh, sizeof(eh)) != (ssize_t)sizeof(eh) ||
+        memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64) {
+        goto out;
+    }
+    ph = malloc(eh.e_phnum * sizeof(*ph));
+    if (!ph) goto out;
+    if (lseek(fd, eh.e_phoff, SEEK_SET) < 0) goto out;
+    if (read(fd, ph, eh.e_phnum * sizeof(*ph)) != (ssize_t)(eh.e_phnum * sizeof(*ph))) goto out;
+
+    /* load_bias maps the lowest PT_LOAD page to `bias`.  ET_EXEC
+     * images (static /init starts at vaddr 0x400000) need AT_PHDR /
+     * AT_ENTRY computed from this, not from bias directly — getting
+     * AT_PHDR wrong by the min-vaddr offset makes bionic read PT_TLS
+     * from unmapped memory and die before the first syscall. */
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    for (i = 0; i < eh.e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD) {
+            uintptr_t v = ph[i].p_vaddr & ~0xfffULL;
+            if (v < min_vaddr) min_vaddr = v;
+        }
+    }
+    if (min_vaddr == UINTPTR_MAX) min_vaddr = 0;
+    /* ET_EXEC: map at the linked vaddr (baked pointers).  ET_DYN:
+     * relocate to the requested bias. */
+    uintptr_t load_bias = (eh.e_type == ET_EXEC) ? 0 : bias - min_vaddr;
+
+    for (i = 0; i < eh.e_phnum; i++) {
+        Elf64_Phdr *p = &ph[i];
+        uintptr_t addr;
+        void *map;
+        if (p->p_type == PT_INTERP) {
+            if (interp_out && p->p_filesz < interp_cap) {
+                lseek(fd, p->p_offset, SEEK_SET);
+                if (read(fd, interp_out, p->p_filesz) == (ssize_t)p->p_filesz)
+                    interp_out[p->p_filesz] = '\0';
+            }
+            continue;
+        }
+        if (p->p_type != PT_LOAD) continue;
+        addr = load_bias + (p->p_vaddr & ~0xfffULL);
+        map = mmap((void *)addr, (p->p_memsz + 0xfff) & ~0xfffULL,
+                   PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (map == MAP_FAILED) goto out;
+        if (p->p_filesz) {
+            lseek(fd, p->p_offset, SEEK_SET);
+            if (read(fd, (void *)(load_bias + p->p_vaddr), p->p_filesz) != (ssize_t)p->p_filesz) goto out;
+        }
+        /* W^X-ish tightening per segment flags */
+        int prot = 0;
+        if (p->p_flags & PF_R) prot |= PROT_READ;
+        if (p->p_flags & PF_W) prot |= PROT_WRITE;
+        if (p->p_flags & PF_X) prot |= PROT_EXEC;
+        mprotect((void *)addr, (p->p_memsz + 0xfff) & ~0xfffULL, prot);
+        if (!*phdr_out || (eh.e_phoff >= p->p_offset &&
+                           eh.e_phoff < p->p_offset + p->p_filesz)) {
+            *phdr_out = load_bias + eh.e_phoff;
+            *phnum_out = eh.e_phnum;
+        }
+    }
+    *entry_out = load_bias + eh.e_entry;
+    ok = true;
+out:
+    free(ph);
+    close(fd);
+    return ok;
+}
+
+static bool rb_load_program(const char *host_path, struct rb_loaded *img)
+{
+    char interp[256] = "";
+    char ipath[PATH_MAX_RB];
+    uintptr_t entry = 0, phdr = 0;
+    uint16_t phnum = 0;
+    Elf64_Ehdr eh;
+    int fd;
+
+    memset(img, 0, sizeof(*img));
+    /* Reserve the whole image span first (PROT_NONE), then map segments over it. */
+    if (munmap((void *)GUEST_BASE, GUEST_SPAN) != 0 && errno != EINVAL) {
+        /* not fatal: first load has nothing there */
+    }
+    if (mmap((void *)GUEST_BASE, GUEST_SPAN, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        return false;
+
+    fd = open(host_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    if (read(fd, &eh, sizeof(eh)) != (ssize_t)sizeof(eh)) { close(fd); return false; }
+    close(fd);
+
+    if (!rb_load_one(host_path, GUEST_BASE, &entry, &phdr, &phnum, interp, sizeof(interp)))
+        return false;
+    img->entry = entry;
+    img->phdr = phdr;
+    img->phnum = phnum;
+
+    if (interp[0]) {
+        Elf64_Ehdr ieh;
+        uintptr_t ibias;
+        /* interp bias: right after the main image, page aligned from its end.
+         * The kernel would place it anywhere; we use a fixed slot. */
+        ibias = GUEST_BASE + 0x4000000UL;   /* interp slot 64 MiB past the base */
+        if (!rb_under_tree(interp, ipath, sizeof(ipath))) return false;
+        if (!rb_load_one(ipath, ibias, &img->interp_entry, &phdr, &phnum, NULL, 0))
+            return false;
+        img->has_interp = true;
+        img->interp_base = ibias;
+        fd = open(ipath, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { (void)fd; }
+        (void)ieh;
+    }
+    rb_arena_next = ARENA_START;
+    if (rb_heap_cur) {
+        HOST_CALL(__NR_munmap, (long)RB_HEAP_START, (long)(RB_HEAP_END - RB_HEAP_START), 0, 0, 0, 0);
+        rb_heap_cur = 0;
+    }
+    return true;
+}
+
+/* Guest stack: returns top-of-stack pointer. */
+static uintptr_t rb_new_stack(void)
+{
+    uintptr_t base = rb_stack_next;
+    void *p = mmap((void *)base, STACK_SIZE + 0x1000, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    if (mmap((void *)(base + 0x1000), STACK_SIZE, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        return 0;
+    rb_stack_next += STACK_SIZE + 0x1000;
+    return base + 0x1000 + STACK_SIZE;
+}
+
+/* Build the initial guest stack.  argv/envp are HOST-side copies of
+ * the guest strings.  Returns sp (points at argc). */
+static uintptr_t rb_setup_stack(uintptr_t top, const struct rb_loaded *img,
+                                int argc, char **argv, char **envp, int envc,
+                                const char *execfn)
+{
+    uintptr_t cur = top & ~15ULL;
+    uintptr_t *tmp_argv = malloc((argc + 1) * sizeof(uintptr_t));
+    uintptr_t *tmp_env = malloc((envc + 1) * sizeof(uintptr_t));
+    uintptr_t execfn_addr, random_addr;
+    uintptr_t *block, *a;
+    int i;
+
+    /* strings, top-down */
+    cur -= strlen(execfn) + 1;
+    memcpy((void *)cur, execfn, strlen(execfn) + 1);
+    execfn_addr = cur;
+    for (i = envc - 1; i >= 0; i--) {
+        size_t len = strlen(envp[i]) + 1;
+        cur -= len;
+        memcpy((void *)cur, envp[i], len);
+        tmp_env[i] = cur;
+    }
+    for (i = argc - 1; i >= 0; i--) {
+        size_t len = strlen(argv[i]) + 1;
+        cur -= len;
+        memcpy((void *)cur, argv[i], len);
+        tmp_argv[i] = cur;
+    }
+    cur -= 16;
+    random_addr = cur;
+    for (i = 0; i < 16; i++)
+        ((unsigned char *)cur)[i] = (unsigned char)(i * 31 + (int)getpid());
+
+    /* contiguous block: [argc][argv..][NULL][envp..][NULL][auxv..] */
+    {
+        size_t nptrs = 1 + (size_t)(argc + 1) + (size_t)(envc + 1);
+        size_t naux = 40;
+        block = (uintptr_t *)((cur - (nptrs + naux) * sizeof(uintptr_t)) & ~15ULL);
+    }
+    a = block;
+    *a++ = (uintptr_t)argc;
+    for (i = 0; i < argc; i++) *a++ = tmp_argv[i];
+    *a++ = 0;
+    for (i = 0; i < envc; i++) *a++ = tmp_env[i];
+    *a++ = 0;
+#define AUX(t, v) do { *a++ = (t); *a++ = (v); } while (0)
+    AUX(AT_PHDR, img->phdr ? img->phdr : GUEST_BASE);
+    AUX(AT_PHENT, sizeof(Elf64_Phdr));
+    AUX(AT_PHNUM, img->phnum);
+    AUX(AT_PAGESZ, 4096);
+    AUX(AT_BASE, img->has_interp ? img->interp_base : 0);
+    AUX(AT_FLAGS, 0);
+    AUX(AT_ENTRY, img->entry);
+    AUX(AT_UID, v_uid);
+    AUX(AT_EUID, v_euid);
+    AUX(AT_GID, v_gid);
+    AUX(AT_EGID, v_egid);
+    AUX(AT_HWCAP, getauxval(AT_HWCAP));
+    AUX(AT_CLKTCK, 100);
+    AUX(AT_SECURE, 0);
+    AUX(AT_RANDOM, random_addr);
+    AUX(AT_EXECFN, execfn_addr);
+    AUX(AT_NULL, 0);
+#undef AUX
+    free(tmp_argv);
+    free(tmp_env);
+    return (uintptr_t)block;
+}
+
+static void rb_remember_argv(int argc, char **argv)
+{
+    size_t total = 1;
+    int i;
+    free(rb_argv);
+    free(rb_guest_cmdline);
+    rb_argv = calloc(argc + 1, sizeof(char *));
+    for (i = 0; i < argc; i++) {
+        rb_argv[i] = strdup(argv[i]);
+        total += strlen(argv[i]) + 1;
+    }
+    rb_argc = argc;
+    rb_guest_cmdline = malloc(total);
+    if (rb_guest_cmdline) {
+        char *w = rb_guest_cmdline;
+        for (i = 0; i < argc; i++) {
+            size_t len = strlen(argv[i]) + 1;
+            memcpy(w, argv[i], len);
+            w += len;
+        }
+    }
+    free(rb_guest_exe);
+    rb_guest_exe = strdup(argc ? argv[0] : "");
+}
+
+/* ---------- fake /proc files ---------- */
+
+static int rb_fake_fd(const char *content, size_t len)
+{
+    int fd = (int)HOST_CALL(__NR_memfd_create, (long)"rbself-fake", 0, 0, 0, 0, 0);
+    if (fd < 0) return fd;
+    if (write(fd, content, len) < 0) { /* ignore */ }
+    lseek(fd, 0, SEEK_SET);
+    return fd;
+}
+
+static int rb_maps_content(char *buf, size_t cap)
+{
+    return snprintf(buf, cap,
+        "%012lx-%012lx r-xp 00000000 00:00 0\n"
+        "%012lx-%012lx r--p 00000000 00:00 0\n"
+        "%012lx-%012lx rw-p 00000000 00:00 0\n"
+        "%012lx-%012lx rw-p 00000000 00:00 0                            [stack]\n",
+        (unsigned long)GUEST_BASE, (unsigned long)(GUEST_BASE + GUEST_SPAN),
+        (unsigned long)GUEST_BASE, (unsigned long)(GUEST_BASE + GUEST_SPAN),
+        (unsigned long)ARENA_START, (unsigned long)ARENA_END,
+        (unsigned long)STACK_START, (unsigned long)(STACK_START + STACK_SIZE));
+}
+
+static int rb_status_content(char *buf, size_t cap)
+{
+    const char *name = rb_guest_exe ? strrchr(rb_guest_exe, '/') : NULL;
+    name = name ? name + 1 : "guest";
+    return snprintf(buf, cap,
+        "Name:\t%.32s\nState:\tR (running)\nPid:\t%d\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n",
+        name, (int)getpid(), v_uid, v_euid, v_uid, v_euid, v_gid, v_egid, v_sgid, v_egid);
+}
+
+/* ---------- syscall handler ---------- */
+
+/* ---------- virtual file ownership ----------
+ * Every file in the tree belongs to the host app uid; the guest
+ * expects its own system files to belong to root.  stat results for
+ * the app uid are rewritten (recorded owner from the user.rbown
+ * xattr when fchown was called, else 0), and fchown only records. */
+#define RB_OWN_ATTR "user.rbown"
+
+static void rb_own_read(const unsigned int v[2], uid_t *u, gid_t *g)
+{
+    if (v[0] != 0xffffffffu) *u = v[0];
+    if (v[1] != 0xffffffffu) *g = v[1];
+}
+
+static void rb_fix_owner(uid_t *u, gid_t *g, const char *hostpath, int fd)
+{
+    unsigned int v[2] = {0xffffffffu, 0xffffffffu};
+    bool have = false;
+    if (*u != rb_real_uid && *g != rb_real_uid)
+        return;
+    if (hostpath) {
+        have = lgetxattr(hostpath, RB_OWN_ATTR, v, sizeof(v)) == (ssize_t)sizeof(v);
+        if (!have)
+            have = getxattr(hostpath, RB_OWN_ATTR, v, sizeof(v)) == (ssize_t)sizeof(v);
+    } else if (fd >= 0) {
+        have = fgetxattr(fd, RB_OWN_ATTR, v, sizeof(v)) == (ssize_t)sizeof(v);
+    }
+    if (*u == rb_real_uid) {
+        uid_t nu = 0;
+        gid_t ng = *g;
+        if (have) rb_own_read(v, &nu, &ng);
+        *u = nu;
+    }
+    if (*g == rb_real_uid) {
+        gid_t ng = 0;
+        uid_t nu = *u;
+        if (have) rb_own_read(v, &nu, &ng);
+        *g = ng;
+    }
+}
+
+static void rb_own_set_path(const char *hostpath, int nofollow, uid_t u, gid_t g)
+{
+    unsigned int v[2] = {0xffffffffu, 0xffffffffu};
+    uid_t cu = (uid_t)-1;
+    gid_t cg = (gid_t)-1;
+    ssize_t n = nofollow ? lgetxattr(hostpath, RB_OWN_ATTR, v, sizeof(v))
+                         : getxattr(hostpath, RB_OWN_ATTR, v, sizeof(v));
+    if (n == (ssize_t)sizeof(v))
+        rb_own_read(v, &cu, &cg);
+    if (u != (uid_t)-1) v[0] = (unsigned int)u;
+    else if (cu != (uid_t)-1) v[0] = (unsigned int)cu;
+    if (g != (gid_t)-1) v[1] = (unsigned int)g;
+    else if (cg != (gid_t)-1) v[1] = (unsigned int)cg;
+    if (v[0] == 0xffffffffu && v[1] == 0xffffffffu)
+        return;
+    if (nofollow)
+        lsetxattr(hostpath, RB_OWN_ATTR, v, sizeof(v), 0);
+    else
+        setxattr(hostpath, RB_OWN_ATTR, v, sizeof(v), 0);
+}
+
+static void rb_own_set_fd(int fd, uid_t u, gid_t g)
+{
+    unsigned int v[2] = {0xffffffffu, 0xffffffffu};
+    uid_t cu = (uid_t)-1;
+    gid_t cg = (gid_t)-1;
+    if (fgetxattr(fd, RB_OWN_ATTR, v, sizeof(v)) == (ssize_t)sizeof(v))
+        rb_own_read(v, &cu, &cg);
+    if (u != (uid_t)-1) v[0] = (unsigned int)u;
+    else if (cu != (uid_t)-1) v[0] = (unsigned int)cu;
+    if (g != (gid_t)-1) v[1] = (unsigned int)g;
+    else if (cg != (gid_t)-1) v[1] = (unsigned int)cg;
+    if (v[0] == 0xffffffffu && v[1] == 0xffffffffu)
+        return;
+    fsetxattr(fd, RB_OWN_ATTR, v, sizeof(v), 0);
+}
+
+/* After a guest writes its upcoming context to /proc/self/attr/exec,
+ * the next program starts with that context (used for the
+ * /proc/self/attr/current view). */
+static void rb_apply_exec_ctx(void)
+{
+    char buf[128];
+    int fd = (int)HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host, O_RDONLY, 0, 0, 0);
+    long n;
+    if (fd < 0)
+        return;
+    n = HOST_CALL(__NR_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    if (n > 0) {
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\0' || buf[n - 1] == ' '))
+            n--;
+        if (n > 0) {
+            buf[n] = 0;
+            snprintf(rb_ctx, sizeof(rb_ctx), "%s", buf);
+        }
+    }
+    fd = (int)HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host, O_WRONLY | O_TRUNC, 0, 0, 0);
+    if (fd >= 0)
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+}
+
+/* ---------- unix socket address translation ----------
+ * Filesystem sockets are re-rooted under the tree (or a short run dir
+ * when the tree path would overflow sun_path); abstract sockets get
+ * this guest's private prefix so host services are never touched. */
+#define RB_PASS (-10000L)
+
+static long rb_unix_to_host(const void *addr, long len,
+                         struct sockaddr_un *out, socklen_t *outlen)
+{
+    const struct sockaddr_un *sa = (const struct sockaddr_un *)addr;
+    size_t pathoff = offsetof(struct sockaddr_un, sun_path);
+    size_t total;
+    if (!sa || len < (long)pathoff + 1)
+        return RB_PASS;
+    if (sa->sun_family != AF_UNIX)
+        return RB_PASS;
+    total = (size_t)len - pathoff;
+    if (sa->sun_path[0] == '\0') {
+        size_t plen = strlen(rb_abstract_prefix);
+        size_t name_len = total - 1;
+        if (!plen)
+            return RB_PASS;
+        if (1 + plen + name_len >= sizeof(out->sun_path))
+            return -ENAMETOOLONG;
+        out->sun_family = AF_UNIX;
+        out->sun_path[0] = '\0';
+        memcpy(out->sun_path + 1, rb_abstract_prefix, plen);
+        memcpy(out->sun_path + 1 + plen, sa->sun_path + 1, name_len);
+        *outlen = (socklen_t)(pathoff + 1 + plen + name_len);
+        return 1;
+    }
+    if (sa->sun_path[0] != '/')
+        return RB_PASS;
+    {
+        char gbuf[PATH_MAX_RB], gabs[PATH_MAX_RB], hbuf[PATH_MAX_RB];
+        size_t glen = total;
+        const char *ag;
+        if (glen && sa->sun_path[total - 1] == '\0')
+            glen--;
+        if (glen >= sizeof(gbuf))
+            return -ENAMETOOLONG;
+        memcpy(gbuf, sa->sun_path, glen);
+        gbuf[glen] = 0;
+        ag = rb_abs_guest(gbuf, gabs, sizeof(gabs));
+        if (!ag)
+            return RB_PASS;
+        if (!rb_under_tree(ag, hbuf, sizeof(hbuf)))
+            return -ENAMETOOLONG;
+        if (strlen(hbuf) >= sizeof(out->sun_path) && rb_socks_dir[0]) {
+            const char *base = strrchr(ag, '/');
+            base = base ? base + 1 : ag;
+            if (snprintf(hbuf, sizeof(hbuf), "%s/%s.sock", rb_socks_dir, base) >= (int)sizeof(hbuf))
+                return -ENAMETOOLONG;
+        }
+        if (strlen(hbuf) >= sizeof(out->sun_path))
+            return -ENAMETOOLONG;
+        out->sun_family = AF_UNIX;
+        memcpy(out->sun_path, hbuf, strlen(hbuf) + 1);
+        *outlen = (socklen_t)(pathoff + strlen(hbuf) + 1);
+        return 1;
+    }
+}
+
+static long rb_unix_addr(long nr, long fd, const void *addr, long len,
+                         struct sockaddr_un *out, socklen_t *outlen)
+{
+    long t = rb_unix_to_host(addr, len, out, outlen);
+    if (t == 1)
+        return HOST_CALL(nr, fd, (long)out, (long)*outlen, 0, 0, 0);
+    return t;   /* RB_PASS or -errno */
+}
+
+static void rb_sockaddr_to_guest(struct sockaddr_un *sa, socklen_t *lenp)
+{
+    size_t pathoff = offsetof(struct sockaddr_un, sun_path);
+    size_t total = *lenp > pathoff ? (size_t)*lenp - pathoff : 0;
+    if (!total)
+        return;
+    if (sa->sun_path[0] == '\0') {
+        size_t plen = strlen(rb_abstract_prefix);
+        size_t name_len = total - 1;
+        if (plen && name_len > plen && !memcmp(sa->sun_path + 1, rb_abstract_prefix, plen)) {
+            memmove(sa->sun_path + 1, sa->sun_path + 1 + plen, name_len - plen);
+            *lenp = (socklen_t)(pathoff + 1 + (name_len - plen));
+        }
+        return;
+    }
+    if (sa->sun_path[0] == '/' && rb_socks_dir[0]) {
+        size_t sl = strlen(rb_socks_dir);
+        if (!strncmp(sa->sun_path, rb_socks_dir, sl) && sa->sun_path[sl] == '/') {
+            const char *b = sa->sun_path + sl + 1;
+            size_t bl = strlen(b);
+            if (bl > 5 && !strcmp(b + bl - 5, ".sock")) {
+                char base[128];
+                if (bl - 5 < sizeof(base)) {
+                    memcpy(base, b, bl - 5);
+                    base[bl - 5] = 0;
+                    if (snprintf(sa->sun_path, sizeof(sa->sun_path), "/dev/socket/%s", base) < (int)sizeof(sa->sun_path)) {
+                        *lenp = (socklen_t)(pathoff + strlen(sa->sun_path) + 1);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if (sa->sun_path[0] == '/') {
+        char g[PATH_MAX_RB];
+        if (rb_to_guest(sa->sun_path, g, sizeof(g))) {
+            size_t gl = strlen(g);
+            if (pathoff + gl + 1 <= sizeof(sa->sun_path)) {
+                memcpy(sa->sun_path, g, gl + 1);
+                *lenp = (socklen_t)(pathoff + gl + 1);
+            }
+        }
+    }
+}
+
+static bool rb_is_guest_pc(uintptr_t pc)
+{
+    return (pc >= GUEST_BASE && pc < GUEST_END) ||
+           (pc >= RB_EXEC_LO && pc < RB_EXEC_HI);
+}
+
+
+/* ---------- capability / identity model (guest-visible fiction) ---------- */
+static void rb_cap_reset(void)
+{
+    int i;
+    for (i = 0; i < 2; i++) {
+        rb_cap_eff[i] = 0xffffffffu;
+        rb_cap_perm[i] = 0xffffffffu;
+        rb_cap_bset[i] = 0xffffffffu;
+        rb_cap_inh[i] = 0;
+        rb_cap_amb[i] = 0;
+    }
+    rb_keepcaps = 0;
+    rb_fsuid = v_euid;
+    rb_fsgid = v_egid;
+    v_suid = v_euid;
+}
+
+/* execve: permitted = (inheritable & bounding) | ambient, plus the
+ * bounding set for root; effective = ambient (or permitted for root). */
+static void rb_cap_exec(void)
+{
+    int i;
+    for (i = 0; i < 2; i++) {
+        unsigned int p = (rb_cap_inh[i] & rb_cap_bset[i]) | rb_cap_amb[i];
+        if (v_euid == 0) {
+            rb_cap_perm[i] = p | rb_cap_bset[i];
+            rb_cap_eff[i] = rb_cap_perm[i];
+        } else {
+            rb_cap_perm[i] = p;
+            rb_cap_eff[i] = rb_cap_amb[i];
+        }
+        rb_cap_amb[i] = 0;
+    }
+    rb_fsuid = v_euid;
+    rb_fsgid = v_egid;
+}
+
+static int rb_cap_eff_has(int c) { return (int)((rb_cap_eff[c >> 5] >> (c & 31)) & 1u); }
+static int rb_cap_perm_has(int c) { return (int)((rb_cap_perm[c >> 5] >> (c & 31)) & 1u); }
+
+/* Android's rule (and the kernel's with the caps the framework grants):
+ * system-range ids and holders of CAP_SETUID/SETGID may set ids freely;
+ * anyone else may only name ids it already has. */
+static int rb_uid_priv(void)
+{
+    return v_euid == 0 || v_euid < 10000 ||
+           rb_cap_eff_has(RB_CAP_SETUID) || rb_cap_perm_has(RB_CAP_SETUID);
+}
+static int rb_gid_priv(void)
+{
+    return v_egid == 0 || v_egid < 10000 ||
+           rb_cap_eff_has(RB_CAP_SETGID) || rb_cap_perm_has(RB_CAP_SETGID);
+}
+
+static void rb_cap_on_euid_change(uid_t old_e, uid_t new_e)
+{
+    if (old_e == new_e) return;
+    if (old_e == 0 && new_e != 0) {
+        rb_cap_eff[0] = rb_cap_eff[1] = 0;
+        rb_cap_amb[0] = rb_cap_amb[1] = 0;
+        if (!rb_keepcaps) rb_cap_perm[0] = rb_cap_perm[1] = 0;
+    } else if (old_e != 0 && new_e == 0) {
+        rb_cap_eff[0] = rb_cap_perm[0];
+        rb_cap_eff[1] = rb_cap_perm[1];
+    }
+}
+
+/* Per-pid virtual ids for SO_PEERCRED: <run>/ids/<pid> = "<euid> <egid>". */
+static void rb_ids_dir(char *out, size_t outsz)
+{
+    const char *slash;
+    out[0] = 0;
+    if (!rb_socks_dir[0]) return;
+    slash = strrchr(rb_socks_dir, '/');
+    if (!slash) return;
+    snprintf(out, outsz, "%.*s/ids", (int)(slash - rb_socks_dir), rb_socks_dir);
+}
+
+static void rb_ids_put(void)
+{
+    char dir[PATH_MAX_RB], path[PATH_MAX_RB], buf[48];
+    long fd;
+    int n;
+    rb_ids_dir(dir, sizeof(dir));
+    if (!dir[0]) return;
+    HOST_CALL(__NR_mkdirat, AT_FDCWD, (long)dir, 0755, 0, 0, 0);
+    snprintf(path, sizeof(path), "%s/%ld", dir,
+             (long)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
+    n = snprintf(buf, sizeof(buf), "%u %u\n", (unsigned)v_euid, (unsigned)v_egid);
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path,
+                   O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
+    if (fd >= 0) {
+        HOST_CALL(__NR_write, fd, (long)buf, (long)n, 0, 0, 0);
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    }
+}
+
+static int rb_ids_get(int pid, uid_t *u, gid_t *g)
+{
+    char dir[PATH_MAX_RB], path[PATH_MAX_RB], buf[64];
+    long fd, n;
+    rb_ids_dir(dir, sizeof(dir));
+    if (!dir[0] || pid <= 0) return 0;
+    snprintf(path, sizeof(path), "%s/%d", dir, pid);
+    fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+    if (fd < 0) return 0;
+    n = HOST_CALL(__NR_read, fd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return sscanf(buf, "%u %u", (unsigned *)u, (unsigned *)g) == 2;
+}
+
+static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void *ctxv)
+{
+    ucontext_t *uc = (ucontext_t *)ctxv;
+    greg_t *r = (greg_t *)uc->uc_mcontext.regs;
+    long nr = (long)info->si_syscall;
+    long res;
+
+    uintptr_t saved_tpidr;
+    (void)sig;
+    if (!rb_is_guest_pc((uintptr_t)uc->uc_mcontext.pc)) {
+        _exit(70);
+    }
+    /* Swap host TLS in: everything below is host libc code, and the
+     * guest may have overwritten TPIDR_EL0 with its own TLS block. */
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(saved_tpidr));
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(rb_host_tpidr) : "memory");
+
+    int trace_slot = __sync_fetch_and_add(&rb_trace_pos, 1) & 1023;
+    rb_trace[trace_slot].nr = (int32_t)nr;
+    rb_trace[trace_slot].pid = (int32_t)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    rb_trace[trace_slot].a0 = r[0];
+    rb_trace[trace_slot].a1 = r[1];
+    rb_trace[trace_slot].a2 = r[2];
+    rb_trace[trace_slot].res = 0;
+
+    switch (nr) {
+#ifdef __NR_openat
+    case __NR_openat: {
+        const char *path = (const char *)r[1];
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
+        int fd;
+        long flags = r[2];
+        if (ag && (!strcmp(ag, "/dev/binder") || !strcmp(ag, "/dev/hwbinder") ||
+                   !strcmp(ag, "/dev/vndbinder"))) {
+            if (rb_binder_try_open(ag, &fd)) {
+                if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_BINDER;
+                res = fd;
+            } else {
+                res = -ENOENT;
+            }
+            break;
+        }
+        if (ag && !strcmp(ag, "/dev/ashmem")) {
+            fd = (int)HOST_CALL(__NR_memfd_create, (long)"ashmem", 0, 0, 0, 0, 0);
+            if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_ASHMEM;
+            res = fd;
+            break;
+        }
+        if (ag && (!strncmp(ag, "/proc/self/", 11))) {
+            const char *what = ag + 11;
+            if (!strcmp(what, "cmdline") && rb_guest_cmdline) {
+                size_t len = 1;
+                int i;
+                for (i = 0; i < rb_argc; i++) len += strlen(rb_argv[i]) + 1;
+                res = rb_fake_fd(rb_guest_cmdline, len - 1);
+                break;
+            }
+            if (!strcmp(what, "maps")) {
+                char buf[1024];
+                int len = rb_maps_content(buf, sizeof(buf));
+                res = rb_fake_fd(buf, len > 0 ? len : 0);
+                break;
+            }
+            if (!strcmp(what, "status")) {
+                char buf[512];
+                int len = rb_status_content(buf, sizeof(buf));
+                res = rb_fake_fd(buf, len > 0 ? len : 0);
+                break;
+            }
+        }
+        if (ag && !strcmp(ag, "/proc/self/attr/current")) {
+            res = rb_fake_fd(rb_ctx, strlen(rb_ctx));
+            break;
+        }
+        if (ag && !strcmp(ag, "/proc/self/attr/exec")) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host,
+                            O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
+            break;
+        }
+        if (ag && !strcmp(ag, "/sys/fs/selinux/enforce")) {
+            res = rb_fake_fd("0\n", 2);
+            break;
+        }
+        if (ag && !strcmp(ag, "/sys/fs/selinux/load")) {
+            res = rb_fake_fd("", 0);
+            break;
+        }
+        /* One shared property-area file for every context (the legacy
+         * single-area layout): per-context files would need real
+         * SELinux contexts; a single backing file keeps every guest
+         * process coherent on 8.0 bionic. */
+        if (ag && (!strcmp(ag, "/dev/__properties__") ||
+                   !strncmp(ag, "/dev/__properties__/", 20))) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+                            (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+            break;
+        }
+        if (ag && !strcmp(ag, "/proc/self/attr/exec")) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_execctx_host,
+                            O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
+            break;
+        }
+        if (ag && !strcmp(ag, "/sys/fs/selinux/enforce")) {
+            res = rb_fake_fd("0\n", 2);
+            break;
+        }
+        if (ag && !strcmp(ag, "/sys/fs/selinux/load")) {
+            res = rb_fake_fd("", 0);
+            break;
+        }
+        /* One shared property-area file for every context (the legacy
+         * single-area layout): per-context files would need real
+         * SELinux contexts; a single backing file keeps every guest
+         * process coherent on 8.0 bionic. */
+        if (ag && (!strcmp(ag, "/dev/__properties__") ||
+                   !strncmp(ag, "/dev/__properties__/", 20))) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_props_host,
+                            (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+            break;
+        }
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
+            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)hpath, flags, r[3], 0, 0);
+        } else {
+            res = HOST_CALL(__NR_openat, r[0], r[1], r[2], r[3], 0, 0);
+        }
+        if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+        break;
+    }
+#endif
+#ifdef __NR_openat2
+    case __NR_openat2:
+        /* struct open_how is downcast to flags by the kernel; approximate
+         * with plain openat using the guest flags word. */
+        {
+            const struct { unsigned long flags; } *how = (const void *)r[2];
+            char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+            const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+            if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)hpath, (long)how->flags, r[3], 0, 0);
+            else
+                res = -ENOSYS;
+        }
+        break;
+#endif
+#ifdef __NR_newfstatat
+    case __NR_newfstatat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *host = NULL;
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
+            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+            host = hpath;
+        } else {
+            res = HOST_CALL(__NR_newfstatat, r[0], r[1], r[2], r[3], 0, 0);
+        }
+        if (res == 0) {
+            struct stat *st = (struct stat *)(uintptr_t)r[2];
+            if (!(r[3] & AT_SYMLINK_NOFOLLOW))
+                rb_fix_owner(&st->st_uid, &st->st_gid, host, -1);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_statx
+    case __NR_statx: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *host = NULL;
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], r[5]);
+            host = hpath;
+        } else {
+            res = HOST_CALL(__NR_statx, r[0], r[1], r[2], r[3], r[4], r[5]);
+        }
+        if (res == 0 && host) {
+            /* struct statx (UAPI): mask@0 blksize@4 attributes@8 nlink@16 uid@20 gid@24 */
+            unsigned char *sx = (unsigned char *)(uintptr_t)r[3];
+            uid_t u = *(uid_t *)(sx + 20);
+            gid_t g = *(gid_t *)(sx + 24);
+            rb_fix_owner(&u, &g, host, -1);
+            *(uid_t *)(sx + 20) = u;
+            *(gid_t *)(sx + 24) = g;
+        }
+        break;
+    }
+#endif
+#ifdef __NR_faccessat
+    case __NR_faccessat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_faccessat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
+        else
+            res = HOST_CALL(__NR_faccessat, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_faccessat2
+    case __NR_faccessat2:
+        res = -ENOSYS;
+        break;
+#endif
+#ifdef __NR_readlinkat
+    case __NR_readlinkat: {
+        const char *path = (const char *)r[1];
+        char gpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
+        const char *target = NULL;
+        char hbuf[PATH_MAX_RB], gbuf[PATH_MAX_RB];
+        if (ag && !strcmp(ag, "/proc/self/exe")) {
+            target = rb_guest_exe;
+        } else if (ag && !strncmp(ag, "/proc/self/fd/", 14)) {
+            ssize_t n = HOST_CALL(__NR_readlinkat, AT_FDCWD, r[1], (long)hbuf, sizeof(hbuf) - 1, 0, 0);
+            if (n > 0) {
+                hbuf[n] = '\0';
+                target = rb_to_guest(hbuf, gbuf, sizeof(gbuf)) ? gbuf : hbuf;
+            }
+        }
+        if (target) {
+            size_t len = strlen(target);
+            size_t cap = r[3] > 0 ? (size_t)r[3] : 0;
+            if (len > cap) len = cap;
+            memcpy((void *)r[2], target, len);
+            res = (long)len;
+        } else {
+            char hpath[PATH_MAX_RB];
+            if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+                res = HOST_CALL(__NR_readlinkat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+            else
+                res = HOST_CALL(__NR_readlinkat, r[0], r[1], r[2], r[3], 0, 0);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_unlinkat
+    case __NR_unlinkat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_unlinkat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
+        else
+            res = HOST_CALL(__NR_unlinkat, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_mkdirat
+    case __NR_mkdirat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_mkdirat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
+        else
+            res = HOST_CALL(__NR_mkdirat, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_renameat2
+    case __NR_renameat2: {
+        char g1[PATH_MAX_RB], g2[PATH_MAX_RB], h1[PATH_MAX_RB], h2[PATH_MAX_RB];
+        const char *a1 = rb_abs_guest((const char *)r[1], g1, sizeof(g1));
+        const char *a2 = rb_abs_guest((const char *)r[3], g2, sizeof(g2));
+        if (a1 && a2 && rb_under_tree(a1, h1, sizeof(h1)) && rb_under_tree(a2, h2, sizeof(h2)))
+            res = HOST_CALL(__NR_renameat2, AT_FDCWD, (long)h1, AT_FDCWD, (long)h2, r[4], 0);
+        else
+            res = -ENOSYS;
+        break;
+    }
+#endif
+#ifdef __NR_renameat
+    case __NR_renameat: {
+        char g1[PATH_MAX_RB], g2[PATH_MAX_RB], h1[PATH_MAX_RB], h2[PATH_MAX_RB];
+        const char *a1 = rb_abs_guest((const char *)r[1], g1, sizeof(g1));
+        const char *a2 = rb_abs_guest((const char *)r[3], g2, sizeof(g2));
+        if (a1 && a2 && rb_under_tree(a1, h1, sizeof(h1)) && rb_under_tree(a2, h2, sizeof(h2)))
+            res = HOST_CALL(__NR_renameat, AT_FDCWD, (long)h1, AT_FDCWD, (long)h2, 0, 0);
+        else
+            res = -ENOSYS;
+        break;
+    }
+#endif
+#ifdef __NR_linkat
+    case __NR_linkat: {
+        char g1[PATH_MAX_RB], g2[PATH_MAX_RB], h1[PATH_MAX_RB], h2[PATH_MAX_RB];
+        const char *a1 = rb_abs_guest((const char *)r[1], g1, sizeof(g1));
+        const char *a2 = rb_abs_guest((const char *)r[3], g2, sizeof(g2));
+        if (a1 && a2 && rb_under_tree(a1, h1, sizeof(h1)) && rb_under_tree(a2, h2, sizeof(h2)))
+            res = HOST_CALL(__NR_linkat, AT_FDCWD, (long)h1, AT_FDCWD, (long)h2, r[4], 0);
+        else
+            res = -ENOSYS;
+        break;
+    }
+#endif
+#ifdef __NR_symlinkat
+    case __NR_symlinkat:
+        /* r0=target (content, untouched), r1=dirfd, r2=path */
+        {
+            char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+            const char *ag = rb_abs_guest((const char *)r[2], gpath, sizeof(gpath));
+            if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+                res = HOST_CALL(__NR_symlinkat, r[0], AT_FDCWD, (long)hpath, 0, 0, 0);
+            else
+                res = HOST_CALL(__NR_symlinkat, r[0], r[1], r[2], 0, 0, 0);
+        }
+        break;
+#endif
+#ifdef __NR_mknodat
+    case __NR_mknodat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_mknodat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+        else
+            res = HOST_CALL(__NR_mknodat, r[0], r[1], r[2], r[3], 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_fchmodat
+    case __NR_fchmodat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
+        else
+            res = HOST_CALL(__NR_fchmodat, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_utimensat
+    case __NR_utimensat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_utimensat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+        else
+            res = HOST_CALL(__NR_utimensat, r[0], r[1], r[2], r[3], 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_close
+    case __NR_close: {
+        int fd = (int)r[0];
+        if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER)
+            rb_binder_close(fd);
+        res = HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+        if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
+        break;
+    }
+#endif
+#ifdef __NR_brk
+    case __NR_brk: {
+        uintptr_t want = (uintptr_t)r[0];
+        if (!rb_heap_cur) {
+            void *p = (void *)HOST_CALL(__NR_mmap, (long)RB_HEAP_START,
+                                        (long)(RB_HEAP_END - RB_HEAP_START), PROT_NONE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p == MAP_FAILED) { res = -ENOMEM; break; }
+            rb_heap_cur = RB_HEAP_START;
+        }
+        if (want == 0) { res = (long)rb_heap_cur; break; }
+        if (want < RB_HEAP_START || want >= RB_HEAP_END) { res = (long)rb_heap_cur; break; }
+        if (want > rb_heap_cur) {
+            long m = HOST_CALL(__NR_mmap, (long)rb_heap_cur, (long)(want - rb_heap_cur),
+                               PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (m < 0 && m > -4096) { res = (long)rb_heap_cur; break; }
+        } else if (want < rb_heap_cur) {
+            HOST_CALL(__NR_munmap, (long)want, (long)(rb_heap_cur - want), 0, 0, 0, 0);
+        }
+        rb_heap_cur = want;
+        res = (long)want;
+        break;
+    }
+#endif
+#ifdef __NR_chdir
+    case __NR_chdir: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)r[0], gpath, sizeof(gpath));
+        if (ag) {
+            snprintf(rb_guest_cwd, sizeof(rb_guest_cwd), "%s", ag);
+            if (rb_under_tree(ag, hpath, sizeof(hpath)))
+                HOST_CALL(__NR_chdir, (long)hpath, 0, 0, 0, 0, 0);
+            res = 0;
+        } else {
+            res = -ENOENT;
+        }
+        break;
+    }
+#endif
+#ifdef __NR_execveat
+    case __NR_execveat: {
+        const char *pp = (const char *)(uintptr_t)r[1];
+        if (pp && pp[0] == '/') {
+            r[0] = (greg_t)(uintptr_t)pp;
+            r[1] = r[2];
+            r[2] = r[3];
+            /* fall through to execve */
+        } else if ((r[4] & 0x1000) && (!pp || !pp[0])) {
+            /* AT_EMPTY_PATH (fexecve): resolve through /proc/self/fd */
+            char linkpath[64], hbuf[PATH_MAX_RB], gbuf[PATH_MAX_RB];
+            static char execveat_path[PATH_MAX_RB];
+            ssize_t n;
+            snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%ld", r[0]);
+            n = HOST_CALL(__NR_readlinkat, AT_FDCWD, (long)linkpath,
+                          (long)hbuf, sizeof(hbuf) - 1, 0, 0);
+            if (n <= 0) {
+                hbuf[0] = 0;
+            } else {
+                hbuf[n] = 0;
+            }
+            if (n <= 0 || !rb_to_guest(hbuf, gbuf, sizeof(gbuf))) {
+                res = -ENOENT;
+                break;
+            }
+            snprintf(execveat_path, sizeof(execveat_path), "%s", gbuf);
+            r[0] = (greg_t)(uintptr_t)execveat_path;
+            r[1] = r[2];
+            r[2] = r[3];
+            /* fall through to execve */
+        } else {
+            res = -ENOSYS;
+            break;
+        }
+    }
+    /* fall through */
+#endif
+#ifdef __NR_execve
+    case __NR_execve: {
+        const char *path = (const char *)r[0];
+        char **gargv = (char **)r[1];
+        char **genvp = (char **)r[2];
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
+        struct rb_loaded img;
+        int argc = 0, envc = 0;
+        char **hargv, **henvp;
+        uintptr_t stack_top, sp;
+        if (!ag || !rb_under_tree(ag, hpath, sizeof(hpath))) { res = -ENOENT; break; }
+        while (gargv && gargv[argc]) argc++;
+        while (genvp && genvp[envc]) envc++;
+        hargv = calloc(argc + 1, sizeof(char *));
+        henvp = calloc(envc + 1, sizeof(char *));
+        for (int i = 0; i < argc; i++) hargv[i] = strdup(gargv[i]);
+        for (int i = 0; i < envc; i++) henvp[i] = strdup(genvp[i]);
+        /* Fork-on-exec: each guest process becomes its own host
+         * process (distinct pid for binderd, fresh address space for
+         * the load).  The parent thread then exits (thread exit only
+         * — other guest threads are other "processes" only until
+         * they exec themselves).  Fork failure falls back to the
+         * original in-place load. */
+        long pid = HOST_CALL(220 /* __NR_fork: not exposed by bionic headers on aarch64 */, 0, 0, 0, 0, 0, 0);
+        if (pid == 0) {
+            /* child: new guest process */
+            rb_binder_after_fork_exec();
+            rb_hstk_owner = 0;   /* handler stack lock is per-process state */
+            memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
+            HOST_CALL(__NR_munmap, (long)GUEST_BASE, (long)(GUEST_END - GUEST_BASE), 0, 0, 0, 0);
+            HOST_CALL(__NR_munmap, (long)RB_EXEC_LO, (long)(RB_EXEC_HI - RB_EXEC_LO), 0, 0, 0, 0);
+            rb_arena_next = ARENA_START;
+            rb_stack_next = STACK_START;
+            if (!rb_load_program(hpath, &img)) {
+                HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
+                _exit(127);
+            }
+            rb_remember_argv(argc, hargv);
+            rb_apply_exec_ctx();
+            rb_cap_exec();
+            rb_ids_put();
+            stack_top = rb_new_stack();
+            sp = rb_setup_stack(stack_top, &img, argc, hargv, henvp, envc, ag);
+            memset(r, 0, 31 * sizeof(greg_t));
+            r[0] = argc;
+            uc->uc_mcontext.pc = img.has_interp ? img.interp_entry : img.entry;
+            uc->uc_mcontext.sp = sp;
+            r[1] = (greg_t)(sp + sizeof(uintptr_t));
+            r[2] = (greg_t)(sp + sizeof(uintptr_t) + (argc + 1) * sizeof(uintptr_t));
+            rb_log("execve %s -> entry %lx (interp %d) [forked pid %d]",
+                   ag, (unsigned long)uc->uc_mcontext.pc, img.has_interp, (int)getpid());
+            saved_tpidr = 0;   /* fresh program: kernel would give 0 */
+            goto done;         /* sigreturn in the child */
+        }
+        if (pid > 0) {
+            /* parent thread: the child is the new program now */
+            HOST_CALL(__NR_exit, 0, 0, 0, 0, 0, 0);
+            _exit(70);
+        }
+        if (!rb_load_program(hpath, &img)) { res = -ENOEXEC; break; }
+        rb_remember_argv(argc, hargv);
+            rb_apply_exec_ctx();
+            rb_cap_exec();
+            rb_ids_put();
+        memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
+        stack_top = rb_new_stack();
+        sp = rb_setup_stack(stack_top, &img, argc, hargv, henvp, envc, ag);
+        /* rewrite the trapped context into a fresh program entry */
+        memset(r, 0, 31 * sizeof(greg_t));
+        r[0] = argc;
+        uc->uc_mcontext.pc = img.has_interp ? img.interp_entry : img.entry;
+        uc->uc_mcontext.sp = sp;
+        /* x1=argv, x2=envp: points into the new stack block (after argc) */
+        r[1] = (greg_t)(sp + sizeof(uintptr_t));
+        r[2] = (greg_t)(sp + sizeof(uintptr_t) + (argc + 1) * sizeof(uintptr_t));
+        rb_log("execve %s -> entry %lx (interp %d)", ag, (unsigned long)uc->uc_mcontext.pc, img.has_interp);
+        goto done;   /* sigreturn with rewritten regs */
+    }
+#endif
+#ifdef __NR_ioctl
+    case __NR_ioctl: {
+        int fd = (int)r[0];
+        unsigned long req = (unsigned long)r[1];
+        unsigned char kind = (fd >= 0 && fd < 4096) ? rb_fd_kind[fd] : FD_NONE;
+        if (kind == FD_ASHMEM || ((req >> 8) & 0xff) == 0x77) {
+            /* ASHMEM_SET_SIZE  _IOW(0x77, 0, size_t) = 0x40087700
+             * ASHMEM_GET_SIZE  _IOR(0x77, 2, size_t) = 0x80087702 */
+            if (req == 0x40087700UL) {
+                res = HOST_CALL(__NR_ftruncate, fd, r[2], 0, 0, 0, 0);
+            } else if (req == 0x80087702UL) {
+                struct stat st;
+                if (fstat(fd, &st) == 0) {
+                    *(size_t *)r[2] = (size_t)st.st_size;
+                    res = 0;
+                } else res = -EFAULT;
+            } else {
+                res = 0;   /* SET_NAME / PIN / UNPIN: no-ops for a memfd */
+            }
+        } else if (kind == FD_BINDER) {
+            int br = rb_binder_ioctl(fd, req, (void *)(uintptr_t)r[2]);
+            res = (br < 0) ? -(long)errno : 0;
+        } else {
+            res = HOST_CALL(__NR_ioctl, r[0], r[1], r[2], 0, 0, 0);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_mmap
+    case __NR_mmap: {
+        uintptr_t addr = (uintptr_t)r[0];
+        size_t len = (size_t)r[1];
+        long prot = r[2], flags = r[3];
+        int fd = (int)r[4];
+        long off = r[5];
+        if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER) {
+            void *ba = NULL;
+            if (rb_binder_mmap(fd, len, &ba) && ba != (void *)-1) {
+                res = (long)ba;
+            } else {
+                res = -ENOMEM;
+            }
+        } else if (addr >= GUEST_BASE && addr < GUEST_END) {
+            res = HOST_CALL(__NR_mmap, r[0], r[1], r[2], r[3], r[4], r[5]);
+        } else if (flags & MAP_FIXED) {
+            /* guest asked for an exact low address: slide into the arena */
+            uintptr_t hint = rb_arena_next;
+            rb_arena_next += (len + 0xfff) & ~0xfffULL;
+            if (rb_arena_next >= ARENA_END) { res = -ENOMEM; break; }
+            res = HOST_CALL(__NR_mmap, (long)hint, r[1], prot, flags & ~MAP_FIXED, fd, off);
+        } else {
+            /* A hint into the low exec range belongs to the static
+             * image's own layout; the kernel would hand back some
+             * unrelated high address.  Slide those into the arena
+             * like a NULL hint (mmap semantics allow any address). */
+            bool low_hint = addr >= RB_EXEC_LO && addr < RB_EXEC_HI;
+            uintptr_t hint = (addr && !low_hint) ? addr : rb_arena_next;
+            void *p = (void *)HOST_CALL(__NR_mmap, (long)hint, r[1], r[2],
+                                        flags | (addr && !low_hint ? 0 : MAP_FIXED_NOREPLACE), r[4], r[5]);
+            if ((uintptr_t)p >= ARENA_START && (uintptr_t)p < ARENA_END) {
+                rb_arena_next = (uintptr_t)p + ((len + 0xfff) & ~0xfffULL);
+                res = (long)p;
+            } else if (p != MAP_FAILED && !(addr && !low_hint)) {
+                /* kernel gave us a low address anyway (arena full?) — accept */
+                res = (long)p;
+            } else {
+                res = (long)p;
+            }
+        }
+        break;
+    }
+#endif
+    /* virtual identities */
+#ifdef __NR_getuid
+    case __NR_getuid: res = v_uid; break;
+#endif
+#ifdef __NR_geteuid
+    case __NR_geteuid: res = v_euid; break;
+#endif
+#ifdef __NR_getgid
+    case __NR_getgid: res = v_gid; break;
+#endif
+#ifdef __NR_getegid
+    case __NR_getegid: res = v_egid; break;
+#endif
+#ifdef __NR_setuid
+    case __NR_setuid: {
+        uid_t u = (uid_t)r[0], oe = v_euid;
+        if (rb_uid_priv()) { v_uid = v_euid = v_suid = u; }
+        else if (u == v_uid || u == v_suid) { v_euid = u; }
+        else { res = -EPERM; break; }
+        rb_cap_on_euid_change(oe, v_euid);
+        rb_fsuid = v_euid;
+        rb_ids_put();
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_setgid
+    case __NR_setgid: {
+        gid_t g = (gid_t)r[0];
+        if (rb_gid_priv()) { v_gid = v_egid = v_sgid = g; }
+        else if (g == v_gid || g == v_sgid) { v_egid = g; }
+        else { res = -EPERM; break; }
+        rb_fsgid = v_egid;
+        rb_ids_put();
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_setreuid
+    case __NR_setreuid: {
+        uid_t ru = r[0] == -1 ? v_uid : (uid_t)r[0];
+        uid_t eu = r[1] == -1 ? v_euid : (uid_t)r[1];
+        uid_t oe = v_euid;
+        if (!rb_uid_priv()) {
+            if ((r[0] != -1 && ru != v_uid && ru != v_euid) ||
+                (r[1] != -1 && eu != v_uid && eu != v_euid && eu != v_suid)) {
+                res = -EPERM; break;
+            }
+        }
+        if (r[0] != -1 || (r[1] != -1 && eu != v_uid)) v_suid = eu;
+        v_uid = ru; v_euid = eu;
+        rb_cap_on_euid_change(oe, v_euid);
+        rb_fsuid = v_euid;
+        rb_ids_put();
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_setregid
+    case __NR_setregid: {
+        gid_t rg = r[0] == -1 ? v_gid : (gid_t)r[0];
+        gid_t eg = r[1] == -1 ? v_egid : (gid_t)r[1];
+        if (!rb_gid_priv()) {
+            if ((r[0] != -1 && rg != v_gid && rg != v_egid) ||
+                (r[1] != -1 && eg != v_gid && eg != v_egid && eg != v_sgid)) {
+                res = -EPERM; break;
+            }
+        }
+        if (r[0] != -1 || (r[1] != -1 && eg != v_gid)) v_sgid = eg;
+        v_gid = rg; v_egid = eg;
+        rb_fsgid = v_egid;
+        rb_ids_put();
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_setresuid
+    case __NR_setresuid: {
+        uid_t ru = r[0] == -1 ? v_uid : (uid_t)r[0];
+        uid_t eu = r[1] == -1 ? v_euid : (uid_t)r[1];
+        uid_t su = r[2] == -1 ? v_suid : (uid_t)r[2];
+        uid_t oe = v_euid;
+        if (!rb_uid_priv()) {
+            if ((r[0] != -1 && ru != v_uid && ru != v_euid) ||
+                (r[1] != -1 && eu != v_uid && eu != v_euid) ||
+                (r[2] != -1 && su != v_uid && su != v_euid && su != v_suid)) {
+                res = -EPERM; break;
+            }
+        }
+        if (r[0] != -1 || (r[1] != -1 && eu != v_uid)) su = eu;
+        v_uid = ru; v_euid = eu; v_suid = su;
+        rb_cap_on_euid_change(oe, v_euid);
+        rb_fsuid = v_euid;
+        rb_ids_put();
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_setresgid
+    case __NR_setresgid: {
+        gid_t rg = r[0] == -1 ? v_gid : (gid_t)r[0];
+        gid_t eg = r[1] == -1 ? v_egid : (gid_t)r[1];
+        gid_t sg = r[2] == -1 ? v_sgid : (gid_t)r[2];
+        if (!rb_gid_priv()) {
+            if ((r[0] != -1 && rg != v_gid && rg != v_egid) ||
+                (r[1] != -1 && eg != v_gid && eg != v_egid) ||
+                (r[2] != -1 && sg != v_gid && sg != v_egid && sg != v_sgid)) {
+                res = -EPERM; break;
+            }
+        }
+        if (r[0] != -1 || (r[1] != -1 && eg != v_gid)) sg = eg;
+        v_gid = rg; v_egid = eg; v_sgid = sg;
+        rb_fsgid = v_egid;
+        rb_ids_put();
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_setgroups
+    case __NR_setgroups: res = 0; break;
+#endif
+    /* mount family: fake success (virtual mounts are stage 2) */
+#ifdef __NR_mount
+    case __NR_mount: res = 0; break;
+#endif
+#ifdef __NR_umount2
+    case __NR_umount2: res = 0; break;
+#endif
+#ifdef __NR_pivot_root
+    case __NR_pivot_root: res = 0; break;
+#endif
+#ifdef __NR_unshare
+    case __NR_unshare: res = 0; break;
+#endif
+#ifdef __NR_setns
+    case __NR_setns: res = 0; break;
+#endif
+#ifdef __NR_chroot
+    case __NR_chroot: res = -EPERM; break;
+#endif
+
+    /* sockets: unix paths re-rooted, abstract namespaced */
+#ifdef __NR_bind
+    case __NR_bind:
+    case __NR_connect: {
+        struct sockaddr_un out;
+        socklen_t outlen = 0;
+        long hr = rb_unix_addr(nr, r[0], (const void *)(uintptr_t)r[1], r[2], &out, &outlen);
+        res = (hr == RB_PASS) ? HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0) : hr;
+        break;
+    }
+#endif
+#ifdef __NR_getsockname
+    case __NR_getsockname:
+    case __NR_getpeername: {
+        res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        if (res == 0 && r[1] && r[2] &&
+            *(socklen_t *)(uintptr_t)r[2] > (socklen_t)sizeof(sa_family_t))
+            rb_sockaddr_to_guest((struct sockaddr_un *)(uintptr_t)r[1],
+                                 (socklen_t *)(uintptr_t)r[2]);
+        break;
+    }
+#endif
+    /* ownership virtualization */
+#ifdef __NR_fstat
+    case __NR_fstat: {
+        res = HOST_CALL(__NR_fstat, r[0], r[1], 0, 0, 0, 0);
+        if (res == 0) {
+            struct stat *st = (struct stat *)(uintptr_t)r[1];
+            rb_fix_owner(&st->st_uid, &st->st_gid, NULL, (int)r[0]);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_fchown
+    case __NR_fchown:
+        rb_own_set_fd((int)r[0], (uid_t)r[1], (gid_t)r[2]);
+        res = 0;
+        break;
+#endif
+#ifdef __NR_fchownat
+    case __NR_fchownat: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)(uintptr_t)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            rb_own_set_path(hpath, (r[4] & AT_SYMLINK_NOFOLLOW) != 0,
+                            (uid_t)r[2], (gid_t)r[3]);
+        res = 0;
+        break;
+    }
+#endif
+    /* identity leftovers */
+#ifdef __NR_getresuid
+    case __NR_getresuid:
+        if (r[0]) *(uid_t *)(uintptr_t)r[0] = v_uid;
+        if (r[1]) *(uid_t *)(uintptr_t)r[1] = v_euid;
+        if (r[2]) *(uid_t *)(uintptr_t)r[2] = v_suid;
+        res = 0;
+        break;
+#endif
+#ifdef __NR_getresgid
+    case __NR_getresgid:
+        if (r[0]) *(gid_t *)(uintptr_t)r[0] = v_gid;
+        if (r[1]) *(gid_t *)(uintptr_t)r[1] = v_egid;
+        if (r[2]) *(gid_t *)(uintptr_t)r[2] = v_gid;
+        res = 0;
+        break;
+#endif
+#ifdef __NR_getgroups
+    case __NR_getgroups:
+        res = 0;
+        break;
+#endif
+#ifdef __NR_setfsuid
+    case __NR_setfsuid: {
+        long old = rb_fsuid;
+        if ((uid_t)r[0] == v_euid || (uid_t)r[0] == rb_fsuid || rb_uid_priv())
+            rb_fsuid = (uid_t)r[0];
+        res = old;
+        break;
+    }
+#endif
+#ifdef __NR_setfsgid
+    case __NR_setfsgid: {
+        long old = rb_fsgid;
+        if ((gid_t)r[0] == v_egid || (gid_t)r[0] == rb_fsgid || rb_gid_priv())
+            rb_fsgid = (gid_t)r[0];
+        res = old;
+        break;
+    }
+#endif
+    /* capability / seccomp / prctl fakes: guest filters and cap drops
+     * must never reach the host process. */
+#ifdef __NR_capget
+    case __NR_capget: {
+        unsigned int *hdr = (unsigned int *)(uintptr_t)r[0];
+        unsigned int *data = (unsigned int *)(uintptr_t)r[1];
+        unsigned int ver;
+        int nsets, i;
+        if (!hdr || !data) { res = -EFAULT; break; }
+        ver = hdr[0];
+        if (ver == 0x20080522u) nsets = 2;
+        else if (ver == 0x20000830u || ver == 0x19980330u) nsets = 1;
+        else { res = -EINVAL; break; }
+        for (i = 0; i < nsets; i++) {
+            data[i * 3 + 0] = rb_cap_eff[i];
+            data[i * 3 + 1] = rb_cap_perm[i];
+            data[i * 3 + 2] = rb_cap_inh[i];
+        }
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_capset
+    case __NR_capset: {
+        unsigned int *hdr = (unsigned int *)(uintptr_t)r[0];
+        unsigned int *data = (unsigned int *)(uintptr_t)r[1];
+        unsigned int ver, nperm[2] = {0, 0}, ninh[2] = {0, 0};
+        int nsets, i, bad = 0;
+        if (!hdr || !data) { res = -EFAULT; break; }
+        ver = hdr[0];
+        if (ver == 0x20080522u) nsets = 2;
+        else if (ver == 0x20000830u || ver == 0x19980330u) nsets = 1;
+        else { res = -EINVAL; break; }
+        for (i = 0; i < nsets; i++) {
+            nperm[i] = data[i * 3 + 1];
+            ninh[i] = data[i * 3 + 2];
+        }
+        for (i = 0; i < nsets; i++) {
+            if (nperm[i] & ~rb_cap_bset[i]) bad = 1;
+            if (!rb_cap_eff_has(RB_CAP_SETPCAP)) {
+                if (nperm[i] & ~rb_cap_perm[i]) bad = 1;
+                if (ninh[i] & ~(rb_cap_inh[i] | rb_cap_perm[i])) bad = 1;
+            }
+        }
+        if (bad) { res = -EPERM; break; }
+        for (i = 0; i < nsets; i++) {
+            rb_cap_perm[i] = nperm[i];
+            rb_cap_inh[i] = ninh[i];
+            rb_cap_eff[i] = data[i * 3 + 0] & nperm[i];
+            rb_cap_amb[i] &= nperm[i] & ninh[i];
+        }
+        res = 0;
+        break;
+    }
+#endif
+#ifdef __NR_prctl
+    case __NR_prctl: {
+        long opt = r[0];
+        if (opt == 8) { rb_keepcaps = r[1] != 0; res = 0; }                 /* SET_KEEPCAPS */
+        else if (opt == 7) {                                                 /* GET_KEEPCAPS */
+            if (r[1]) *(int *)(uintptr_t)r[1] = rb_keepcaps;
+            res = 0;
+        } else if (opt == 24) {                                              /* CAPBSET_DROP */
+            int c = (int)r[1];
+            if (c < 0 || c > 63) res = -EINVAL;
+            else {
+                rb_cap_bset[c >> 5] &= ~(1u << (c & 31));
+                rb_cap_amb[c >> 5] &= ~(1u << (c & 31));
+                res = 0;
+            }
+        } else if (opt == 23) {                                              /* CAPBSET_READ */
+            int c = (int)r[1];
+            if (c < 0 || c > 63) res = -EINVAL;
+            else {
+                if (r[2]) *(int *)(uintptr_t)r[2] =
+                        (int)((rb_cap_bset[c >> 5] >> (c & 31)) & 1u);
+                res = 0;
+            }
+        } else if (opt == 47) {                                              /* CAP_AMBIENT */
+            int sub = (int)r[1], c = (int)r[2];
+            if (sub == 1)                                                    /* IS_SET */
+                res = (c >= 0 && c < 64) ? (long)((rb_cap_amb[c >> 5] >> (c & 31)) & 1u) : -EINVAL;
+            else if (sub == 2) {                                             /* RAISE */
+                if (c < 0 || c > 63) res = -EINVAL;
+                else if (!rb_cap_perm_has(c) ||
+                         !((rb_cap_inh[c >> 5] >> (c & 31)) & 1u)) res = -EPERM;
+                else { rb_cap_amb[c >> 5] |= (1u << (c & 31)); res = 0; }
+            } else if (sub == 3) {                                           /* LOWER */
+                if (c < 0 || c > 63) res = -EINVAL;
+                else { rb_cap_amb[c >> 5] &= ~(1u << (c & 31)); res = 0; }
+            } else if (sub == 4) { rb_cap_amb[0] = rb_cap_amb[1] = 0; res = 0; }
+            else res = -EINVAL;
+        } else if (opt == 22 || opt == 38 || opt == 28) {
+            res = 0;   /* SET_SECCOMP / SET_NO_NEW_PRIVS / SET_TSC: never host */
+        } else
+            res = HOST_CALL(__NR_prctl, r[0], r[1], r[2], r[3], r[4], 0);
+        break;
+    }
+#endif
+#ifdef __NR_seccomp
+    case __NR_seccomp:
+        res = ((unsigned long)r[0] <= 1)
+                  ? 0
+                  : HOST_CALL(__NR_seccomp, r[0], r[1], r[2], 0, 0, 0);
+        break;
+#endif
+    /* misc path translations */
+#ifdef __NR_inotify_add_watch
+    case __NR_inotify_add_watch: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)(uintptr_t)r[1], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_inotify_add_watch, r[0], (long)hpath, r[2], 0, 0, 0);
+        else
+            res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_statfs
+    case __NR_statfs: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)(uintptr_t)r[0], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_statfs, (long)hpath, r[1], 0, 0, 0, 0);
+        else
+            res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_truncate
+    case __NR_truncate: {
+        char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
+        const char *ag = rb_abs_guest((const char *)(uintptr_t)r[0], gpath, sizeof(gpath));
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+            res = HOST_CALL(__NR_truncate, (long)hpath, r[1], 0, 0, 0, 0);
+        else
+            res = HOST_CALL(nr, r[0], r[1], 0, 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_getcwd
+    case __NR_getcwd: {
+        size_t need = strlen(rb_guest_cwd) + 1;
+        if (!r[0] || (size_t)r[1] < need) {
+            res = -ERANGE;
+            break;
+        }
+        memcpy((void *)(uintptr_t)r[0], rb_guest_cwd, need);
+        res = (long)need;
+        break;
+    }
+#endif
+#ifdef __NR_fchdir
+    case __NR_fchdir: {
+        char linkpath[64], hbuf[PATH_MAX_RB], gbuf[PATH_MAX_RB];
+        ssize_t n;
+        snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%ld", r[0]);
+        n = HOST_CALL(__NR_readlinkat, AT_FDCWD, (long)linkpath,
+                      (long)hbuf, sizeof(hbuf) - 1, 0, 0);
+        if (n > 0) {
+            hbuf[n] = 0;
+            if (rb_to_guest(hbuf, gbuf, sizeof(gbuf)))
+                snprintf(rb_guest_cwd, sizeof(rb_guest_cwd), "%s", gbuf);
+        }
+        res = HOST_CALL(__NR_fchdir, r[0], 0, 0, 0, 0, 0);
+        break;
+    }
+#endif
+    /* fd-kind tracking across dup */
+#ifdef __NR_dup
+    case __NR_dup:
+        res = HOST_CALL(__NR_dup, r[0], 0, 0, 0, 0, 0);
+        if (res >= 0 && res < 4096 && r[0] >= 0 && r[0] < 4096)
+            rb_fd_kind[res] = rb_fd_kind[r[0]];
+        break;
+#endif
+#ifdef __NR_dup2
+    case __NR_dup2: {
+        unsigned char oldkind = (r[1] >= 0 && r[1] < 4096) ? rb_fd_kind[r[1]] : FD_NONE;
+        res = HOST_CALL(__NR_dup2, r[0], r[1], 0, 0, 0, 0);
+        if (res >= 0) {
+            if (oldkind == FD_BINDER && r[0] != r[1])
+                rb_binder_close((int)r[1]);
+            if (res < 4096 && r[0] >= 0 && r[0] < 4096)
+                rb_fd_kind[res] = rb_fd_kind[r[0]];
+        }
+        break;
+    }
+#endif
+#ifdef __NR_dup3
+    case __NR_dup3: {
+        unsigned char oldkind = (r[1] >= 0 && r[1] < 4096) ? rb_fd_kind[r[1]] : FD_NONE;
+        res = HOST_CALL(__NR_dup3, r[0], r[1], r[2], 0, 0, 0);
+        if (res >= 0) {
+            if (oldkind == FD_BINDER && r[0] != r[1])
+                rb_binder_close((int)r[1]);
+            if (res < 4096 && r[0] >= 0 && r[0] < 4096)
+                rb_fd_kind[res] = rb_fd_kind[r[0]];
+        }
+        break;
+    }
+#endif
+    /* alarm clocks need CAP_WAKE_ALARM the app does not have */
+#ifdef __NR_timerfd_create
+    case __NR_timerfd_create: {
+        long clk = r[0];
+        if (clk == 8) clk = 0;
+        else if (clk == 9) clk = 1;
+        res = HOST_CALL(__NR_timerfd_create, clk, r[1], 0, 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_reboot
+    case __NR_reboot:
+        HOST_CALL(__NR_exit_group, 0, 0, 0, 0, 0, 0);
+        _exit(0);
+        break;
+#endif
+#ifdef __NR_mlock
+    case __NR_mlock:
+    case __NR_mlockall:
+    case __NR_mlock2:
+        res = 0;
+        break;
+#endif
+
+    /* xattr family: re-root the path; security.selinux is answered from
+     * the guest's own fiction (host fs would refuse it anyway). */
+#if defined(__NR_setxattr) && defined(__NR_lsetxattr) && defined(__NR_getxattr) && \
+    defined(__NR_lgetxattr) && defined(__NR_listxattr) && defined(__NR_llistxattr) && \
+    defined(__NR_removexattr) && defined(__NR_lremovexattr)
+    case __NR_setxattr: case __NR_lsetxattr:
+    case __NR_getxattr: case __NR_lgetxattr:
+    case __NR_listxattr: case __NR_llistxattr:
+    case __NR_removexattr: case __NR_lremovexattr: {
+        const char *gpath = (const char *)(uintptr_t)r[0];
+        int is_get = (nr == __NR_getxattr || nr == __NR_lgetxattr);
+        int is_list = (nr == __NR_listxattr || nr == __NR_llistxattr);
+        const char *name = is_list ? NULL : (const char *)(uintptr_t)r[1];
+        char gbuf[PATH_MAX_RB], hbuf[PATH_MAX_RB];
+        const char *ag;
+        if (!is_list && name && !strcmp(name, "security.selinux")) {
+            if (is_get) {
+                static const char ctx[] = "u:object_r:system_file:s0";
+                if (!r[2] && r[3]) res = -EFAULT;
+                else if (!r[3]) res = (long)strlen(ctx);
+                else if ((size_t)r[3] < strlen(ctx)) res = -ERANGE;
+                else {
+                    memcpy((void *)(uintptr_t)r[2], ctx, strlen(ctx));
+                    res = (long)strlen(ctx);
+                }
+            } else {
+                res = 0;   /* set/remove: label accepted, nothing stored */
+            }
+            break;
+        }
+        ag = rb_abs_guest(gpath, gbuf, sizeof(gbuf));
+        if (!ag || !rb_under_tree(ag, hbuf, sizeof(hbuf))) { res = -ENOENT; break; }
+        res = HOST_CALL(nr, (long)hbuf, r[1], r[2], r[3], r[4], r[5]);
+        if (is_list && res > 0 && r[2] && r[3]) {
+            /* hide our internal owner attribute from the guest */
+            char *lst = (char *)(uintptr_t)r[2];
+            size_t total = (size_t)res, cap = (size_t)r[3];
+            size_t rd = 0, wr = 0;
+            if (total > cap) total = cap;
+            while (rd < total) {
+                char *nul = memchr(lst + rd, 0, total - rd);
+                size_t nl;
+                if (!nul) break;
+                nl = (size_t)(nul - (lst + rd)) + 1;
+                if (strcmp(lst + rd, "user.rbown"))
+                    memmove(lst + wr, lst + rd, nl), wr += nl;
+                rd += nl;
+            }
+            res = (long)wr;
+        }
+        break;
+    }
+#endif
+#ifdef __NR_rt_sigaction
+    case __NR_rt_sigaction: {
+        if ((int)r[0] == 31) {   /* SIGSYS is our trap mechanism */
+            if (r[2]) memset((void *)(uintptr_t)r[2], 0, 32);
+            res = 0;
+            break;
+        }
+        if (!r[1]) { res = HOST_CALL(nr, r[0], 0, r[2], r[3], 0, 0); break; }
+        {
+            unsigned char act[32];
+            unsigned long *maskp;
+            memcpy(act, (const void *)(uintptr_t)r[1], 32);
+            maskp = (unsigned long *)(act + 24);
+            *maskp &= ~(1UL << 30);   /* SIGSYS stays deliverable */
+            res = HOST_CALL(nr, r[0], (long)act, r[2], r[3], 0, 0);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_rt_sigprocmask
+    case __NR_rt_sigprocmask: {
+        if (!r[1]) { res = HOST_CALL(nr, r[0], 0, r[2], r[3], 0, 0); break; }
+        {
+            unsigned long m = *(const unsigned long *)(uintptr_t)r[1];
+            m &= ~(1UL << 30);
+            res = HOST_CALL(nr, r[0], (long)&m, r[2], r[3], 0, 0);
+        }
+        break;
+    }
+#endif
+#ifdef __NR_socket
+    case __NR_socket:
+        res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_SOCKET;
+        break;
+#endif
+#ifdef __NR_setsockopt
+    case __NR_setsockopt:
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], 0);
+        if (res < 0 && r[1] == 1) {
+            if (r[2] == 32) { if (HOST_CALL(nr, r[0], r[1], 7, r[3], r[4], 0) == 0) res = 0; }
+            else if (r[2] == 33) { if (HOST_CALL(nr, r[0], r[1], 8, r[3], r[4], 0) == 0) res = 0; }
+            else if (r[2] == 36) res = 0;
+        }
+        break;
+#endif
+#ifdef __NR_getsockopt
+    case __NR_getsockopt: {
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], 0);
+        if (r[1] == 1 && r[2] == 36 && res < 0) {           /* SO_MARK readback */
+            if (!r[3] || !r[4]) res = -EFAULT;
+            else if (*(unsigned int *)(uintptr_t)r[4] < 4) res = -EINVAL;
+            else {
+                *(unsigned int *)(uintptr_t)r[3] = 0;
+                *(unsigned int *)(uintptr_t)r[4] = 4;
+                res = 0;
+            }
+        } else if (r[1] == 1 && r[2] == 31 && res < 0) {    /* SO_PEERSEC */
+            static const char pc[] = "u:r:init:s0";
+            if (!r[3] || !r[4]) res = -EFAULT;
+            else if ((size_t)*(unsigned int *)(uintptr_t)r[4] <= strlen(pc)) res = -EINVAL;
+            else {
+                memcpy((void *)(uintptr_t)r[3], pc, strlen(pc) + 1);
+                *(unsigned int *)(uintptr_t)r[4] = (unsigned int)(strlen(pc) + 1);
+                res = 0;
+            }
+        } else if (r[1] == 1 && r[2] == 17 && res == 0 && r[3] && r[4] &&
+                   *(unsigned int *)(uintptr_t)r[4] >= 12) { /* SO_PEERCRED */
+            unsigned int *uc3 = (unsigned int *)(uintptr_t)r[3];
+            uid_t puid; gid_t pgid;
+            if (rb_ids_get((int)uc3[0], &puid, &pgid)) {
+                uc3[1] = (unsigned)puid;
+                uc3[2] = (unsigned)pgid;
+            }
+        }
+        break;
+    }
+#endif
+#ifdef __NR_sendto
+    case __NR_sendto: {
+        struct sockaddr_un out;
+        socklen_t outlen = 0;
+        long t = (r[4] && r[5] >= (long)sizeof(sa_family_t))
+                     ? rb_unix_to_host((const void *)(uintptr_t)r[4], r[5], &out, &outlen)
+                     : 0;
+        if (t == 1) res = HOST_CALL(nr, r[0], r[1], r[2], r[3], (long)&out, (long)outlen);
+        else if (t < 0) res = t;
+        else res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+        break;
+    }
+#endif
+#ifdef __NR_sendmsg
+    case __NR_sendmsg: {
+        struct msghdr *gm = (struct msghdr *)(uintptr_t)r[1];
+        struct sockaddr_un out;
+        socklen_t outlen = 0;
+        long t = 0;
+        if (gm && gm->msg_name && gm->msg_namelen >= (socklen_t)sizeof(sa_family_t))
+            t = rb_unix_to_host(gm->msg_name, gm->msg_namelen, &out, &outlen);
+        if (t == 1) {
+            struct msghdr hm = *gm;
+            hm.msg_name = &out;
+            hm.msg_namelen = outlen;
+            res = HOST_CALL(nr, r[0], (long)&hm, r[2], 0, 0, 0);
+        } else if (t < 0) res = t;
+        else res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+    default:
+        rb_log("unhandled trapped syscall %ld pc=%lx", nr, (unsigned long)uc->uc_mcontext.pc);
+        res = -ENOSYS;
+        break;
+    }
+    rb_trace[trace_slot].res = res;
+    if (rb_trace_on) {
+        char tb[192];
+        int tn = snprintf(tb, sizeof(tb),
+                          "rbself: trap nr=%ld a0=%lx a1=%lx a2=%lx -> %ld\n",
+                          nr, (unsigned long)r[0], (unsigned long)r[1],
+                          (unsigned long)r[2], res);
+        if (tn > 0) HOST_CALL(__NR_write, 2, (long)tb, (long)tn, 0, 0, 0);
+    }
+    r[0] = res;
+    uc->uc_mcontext.pc += 4;   /* skip the svc instruction */
+done:
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(saved_tpidr) : "memory");
+}
+
+/* Private handler stack: cloned guest threads carry no sigaltstack, so
+ * the kernel enters rb_sigsys on the guest stack -- a 20 KiB arena stack
+ * cannot hold this handler's PATH_MAX buffers (fault signature: HOST pc,
+ * sp == si_addr inside the arena).  The trampoline below switches SP to
+ * a dedicated stack before any real work.  Ownership is by tid so a
+ * fork made while another thread held the stack cannot deadlock the
+ * child: a dead owner's slot is stolen. */
+#define RB_HSTK_SIZE (256 * 1024)
+static unsigned char rb_hstk_buf[RB_HSTK_SIZE] __attribute__((aligned(16)));   /* owner tid lives with the globals above */
+
+static void * __attribute__((used)) rb_hstk_acquire(void)
+{
+    long me = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    long mypid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    for (;;) {
+        int cur = rb_hstk_owner;
+        if (cur == 0) {
+            if (__sync_bool_compare_and_swap(&rb_hstk_owner, 0, (int)me))
+                return rb_hstk_buf + RB_HSTK_SIZE;
+            continue;
+        }
+        if (cur == (int)me)
+            return rb_hstk_buf + RB_HSTK_SIZE;   /* nested entry (should not happen) */
+        /* owner alive? tgkill(pid, owner, 0): 0 = alive, -ESRCH = gone */
+        if (HOST_CALL(__NR_tgkill, mypid, cur, 0, 0, 0, 0) < 0) {
+            if (__sync_bool_compare_and_swap(&rb_hstk_owner, cur, (int)me))
+                return rb_hstk_buf + RB_HSTK_SIZE;
+            continue;
+        }
+        HOST_CALL(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+static void __attribute__((used)) rb_hstk_release(void)
+{
+    __sync_lock_release(&rb_hstk_owner);
+}
+
+__attribute__((naked)) static void rb_sigsys(int sig, siginfo_t *info, void *ctxv)
+{
+    /* guest stack frame: [sp]=x29 [sp+8]=x30, then sig/info/ctxv below.
+     * x29 points at the first pair; args at [x29-16](sig) [x29-8](info)
+     * [x29-32](ctxv).  Only a few stores happen on the guest stack. */
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "mov x29, sp\n"
+        "stp x0, x1, [sp, #-16]!\n"
+        "str x2, [sp, #-16]!\n"
+        "bl rb_hstk_acquire\n"              /* x0 = private stack top */
+        "mov x9, sp\n"                      /* x9 = guest sp to restore */
+        "mov sp, x0\n"
+        "sub sp, sp, #16\n"
+        "str x9, [sp]\n"                    /* park guest sp */
+        "ldp x0, x1, [x29, #-16]\n"         /* sig, info */
+        "ldr x2, [x29, #-32]\n"             /* ctxv */
+        "bl rb_sigsys_work\n"
+        "ldr x9, [sp]\n"                    /* guest sp back */
+        "mov sp, x9\n"
+        "bl rb_hstk_release\n"
+        "add sp, sp, #32\n"
+        "ldp x29, x30, [sp], #16\n"
+        "ret\n"
+        ::: "memory");
+}
+
+/* ---------- seccomp filter ---------- */
+
+static const int rb_trapped[] = {
+#ifdef __NR_openat
+    __NR_openat,
+#endif
+#ifdef __NR_openat2
+    __NR_openat2,
+#endif
+#ifdef __NR_newfstatat
+    __NR_newfstatat,
+#endif
+#ifdef __NR_statx
+    __NR_statx,
+#endif
+#ifdef __NR_faccessat
+    __NR_faccessat,
+#endif
+#ifdef __NR_faccessat2
+    __NR_faccessat2,
+#endif
+#ifdef __NR_readlinkat
+    __NR_readlinkat,
+#endif
+#ifdef __NR_unlinkat
+    __NR_unlinkat,
+#endif
+#ifdef __NR_mkdirat
+    __NR_mkdirat,
+#endif
+#ifdef __NR_renameat2
+    __NR_renameat2,
+#endif
+#ifdef __NR_linkat
+    __NR_linkat,
+#endif
+#ifdef __NR_symlinkat
+    __NR_symlinkat,
+#endif
+#ifdef __NR_mknodat
+    __NR_mknodat,
+#endif
+#ifdef __NR_fchmodat
+    __NR_fchmodat,
+#endif
+#ifdef __NR_utimensat
+    __NR_utimensat,
+#endif
+#ifdef __NR_close
+    __NR_close,
+#endif
+#ifdef __NR_brk
+    __NR_brk,
+#endif
+#ifdef __NR_chdir
+    __NR_chdir,
+#endif
+#ifdef __NR_execve
+    __NR_execve,
+#endif
+#ifdef __NR_execveat
+    __NR_execveat,
+#endif
+#ifdef __NR_ioctl
+    __NR_ioctl,
+#endif
+#ifdef __NR_mmap
+    __NR_mmap,
+#endif
+#ifdef __NR_getuid
+    __NR_getuid,
+#endif
+#ifdef __NR_geteuid
+    __NR_geteuid,
+#endif
+#ifdef __NR_getgid
+    __NR_getgid,
+#endif
+#ifdef __NR_getegid
+    __NR_getegid,
+#endif
+#ifdef __NR_setuid
+    __NR_setuid,
+#endif
+#ifdef __NR_setgid
+    __NR_setgid,
+#endif
+#ifdef __NR_setreuid
+    __NR_setreuid,
+#endif
+#ifdef __NR_setregid
+    __NR_setregid,
+#endif
+#ifdef __NR_setresuid
+    __NR_setresuid,
+#endif
+#ifdef __NR_setresgid
+    __NR_setresgid,
+#endif
+#ifdef __NR_setgroups
+    __NR_setgroups,
+#endif
+#ifdef __NR_mount
+    __NR_mount,
+#endif
+#ifdef __NR_umount2
+    __NR_umount2,
+#endif
+#ifdef __NR_pivot_root
+    __NR_pivot_root,
+#endif
+#ifdef __NR_unshare
+    __NR_unshare,
+#endif
+#ifdef __NR_setns
+    __NR_setns,
+#endif
+#ifdef __NR_chroot
+    __NR_chroot,
+#endif
+#ifdef __NR_bind
+    __NR_bind,
+    __NR_connect,
+    __NR_getsockname,
+    __NR_getpeername,
+    __NR_fstat,
+    __NR_fchown,
+    __NR_fchownat,
+    __NR_getresuid,
+    __NR_getresgid,
+    __NR_getgroups,
+    __NR_setfsuid,
+    __NR_setfsgid,
+    __NR_prctl,
+    __NR_capget,
+    __NR_capset,
+    __NR_seccomp,
+    __NR_inotify_add_watch,
+    __NR_statfs,
+    __NR_truncate,
+    __NR_getcwd,
+    __NR_fchdir,
+    __NR_dup,
+    __NR_dup3,
+    __NR_timerfd_create,
+    __NR_reboot,
+    __NR_mlock,
+    __NR_mlockall,
+    __NR_mlock2,
+    __NR_renameat,
+#endif
+#ifdef __NR_dup2
+    __NR_dup2,
+#endif
+#ifdef __NR_setxattr
+    __NR_setxattr,
+#endif
+#ifdef __NR_lsetxattr
+    __NR_lsetxattr,
+#endif
+#ifdef __NR_getxattr
+    __NR_getxattr,
+#endif
+#ifdef __NR_lgetxattr
+    __NR_lgetxattr,
+#endif
+#ifdef __NR_listxattr
+    __NR_listxattr,
+#endif
+#ifdef __NR_llistxattr
+    __NR_llistxattr,
+#endif
+#ifdef __NR_removexattr
+    __NR_removexattr,
+#endif
+#ifdef __NR_lremovexattr
+    __NR_lremovexattr,
+#endif
+#ifdef __NR_rt_sigaction
+    __NR_rt_sigaction,
+#endif
+#ifdef __NR_rt_sigprocmask
+    __NR_rt_sigprocmask,
+#endif
+#ifdef __NR_socket
+    __NR_socket,
+#endif
+#ifdef __NR_setsockopt
+    __NR_setsockopt,
+#endif
+#ifdef __NR_getsockopt
+    __NR_getsockopt,
+#endif
+#ifdef __NR_sendto
+    __NR_sendto,
+#endif
+#ifdef __NR_sendmsg
+    __NR_sendmsg,
+#endif
+};
+
+static int rb_install_filter(void)
+{
+    /* layout: [0]=LD nr; [1..N]=JEQ trapped (jump to trapcheck);
+     * [N+1]=JA allow; trapcheck at T=N+2:
+     *   LD ip_hi; JEQ 0x20 -> win; JEQ 0 -> exec; JA allow;
+     * win:  LD ip_lo; JGE 0x80000000 -> allow; RET TRAP;
+     * exec: LD ip_lo; JGE RB_EXEC_HI -> allow; JGE RB_EXEC_LO -> trap; JA allow; RET TRAP; JA allow;
+     * allow: RET ALLOW */
+    int n = sizeof(rb_trapped) / sizeof(rb_trapped[0]);
+    int T = 1 + n + 1;
+    int ALLOW = T + 12;
+    int total = T + 13;
+    struct sock_filter *f = calloc(total, sizeof(*f));
+    int i;
+    struct sock_fprog prog;
+
+    if (!f) return -1;
+#define F_LD(off) (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (off))
+#define F_JEQ(k, jt, jf) (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (k), (jt), (jf))
+#define F_JGE(k, jt, jf) (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (k), (jt), (jf))
+#define F_JA(off) (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JA, (off), 0, 0)
+#define F_RET(v) (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (v))
+    f[0] = F_LD(offsetof(struct seccomp_data, nr));
+    for (i = 0; i < n; i++) {
+        int idx = 1 + i;
+        f[idx] = F_JEQ(rb_trapped[i], T - idx - 1, 0);
+    }
+    f[1 + n] = F_JA(ALLOW - (1 + n) - 1);
+    f[T + 0] = F_LD(offsetof(struct seccomp_data, instruction_pointer) + 4);
+    f[T + 1] = F_JEQ((unsigned int)(GUEST_BASE >> 32), 2, 0);          /* -> T+4 window */
+    f[T + 2] = F_JEQ(0, 4, 0);                                          /* -> T+7 exec */
+    f[T + 3] = F_JA(ALLOW - (T + 3) - 1);
+    f[T + 4] = F_LD(offsetof(struct seccomp_data, instruction_pointer));
+    f[T + 5] = F_JGE(0x80000000U, ALLOW - (T + 5) - 1, 0);
+    f[T + 6] = F_RET(SECCOMP_RET_TRAP);
+    f[T + 7] = F_LD(offsetof(struct seccomp_data, instruction_pointer));
+    f[T + 8] = F_JGE((unsigned int)RB_EXEC_HI, ALLOW - (T + 8) - 1, 0);
+    f[T + 9] = F_JGE((unsigned int)RB_EXEC_LO, 0, 1);                   /* trap T+10 / JA T+11 */
+    f[T + 10] = F_RET(SECCOMP_RET_TRAP);
+    f[T + 11] = F_JA(0);
+    f[ALLOW] = F_RET(SECCOMP_RET_ALLOW);
+
+    prog.len = total;
+    prog.filter = f;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) { free(f); return -1; }
+    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) < 0) { free(f); return -1; }
+    free(f);
+    return 0;
+}
+
+/* Deterministic jump to the guest entry: AAPCS args x0=entry, x1=sp,
+ * x2=argc, x3=argv, x4=envp.  On exit x0=argc, x1=argv, x2=envp, sp and
+ * pc set — exactly what a guest _start / linker entry expects. */
+__asm__(".text\n"
+        ".globl rb_jump\n"
+        ".type rb_jump, %function\n"
+        "rb_jump:\n"
+        "  mov x16, x0\n"
+        "  mov sp, x1\n"
+        "  mov x0, x2\n"
+        "  mov x1, x3\n"
+        "  mov x2, x4\n"
+        "  br x16\n"
+        ".size rb_jump, .-rb_jump\n");
+extern void rb_jump(uintptr_t entry, uintptr_t sp, long argc, void *argv, void *envp);
+
+/* Fault logger: installed before the jump to the guest.  A guest
+ * SIGSEGV/SIGILL/SIGBUS (or a host-side bug in the trap handler)
+ * otherwise kills the process with no trace in init.out.  Uses raw
+ * syscalls only — at fault time TPIDR_EL0 may be the guest's, so no
+ * host libc here.  If the guest later installs its own handler for
+ * the signal, that disposition replaces this one (normal semantics).
+ * After logging we restore SIG_DFL and re-raise so waitpid status
+ * still reports the real signal. */
+static void rb_puts2(const char *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    HOST_CALL(__NR_write, 2, (long)s, (long)n, 0, 0, 0);
+}
+static void rb_puthex(uintptr_t v)
+{
+    char buf[20];
+    int i = 0;
+    if (!v) { rb_puts2("0"); return; }
+    while (v && i < (int)sizeof(buf)) {
+        int d = (int)(v & 15);
+        buf[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        v >>= 4;
+    }
+    while (i > 0) {
+        char c = buf[--i];
+        HOST_CALL(__NR_write, 2, (long)&c, 1, 0, 0, 0);
+    }
+}
+static void rb_fault(int sig, siginfo_t *info, void *ctxv)
+{
+    ucontext_t *uc = (ucontext_t *)ctxv;
+    greg_t *r = (greg_t *)uc->uc_mcontext.regs;
+    uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+    rb_puts2("\nrbself: FAULT sig=");
+    rb_puthex((uintptr_t)sig);
+    rb_puts2(" addr=0x");
+    rb_puthex((uintptr_t)(info ? info->si_addr : 0));
+    rb_puts2((pc >= GUEST_BASE && pc < GUEST_END) ||
+             (pc >= RB_EXEC_LO && pc < RB_EXEC_HI) ? " guest-pc=0x" : " HOST-pc=0x");
+    rb_puthex(pc);
+    rb_puts2(" lr=0x");
+    rb_puthex((uintptr_t)r[30]);
+    rb_puts2(" sp=0x");
+    rb_puthex((uintptr_t)uc->uc_mcontext.sp);
+    rb_puts2("\nrbself: last traps:\n");
+    {
+        int ti, ttot = rb_trace_pos, tstart = ttot > 64 ? ttot - 64 : 0;
+        for (ti = tstart; ti < ttot; ti++) {
+            struct rb_trace_ent *e = &rb_trace[ti & 1023];
+            rb_puts2("  nr="); rb_puthex((uintptr_t)(unsigned)e->nr);
+            rb_puts2(" pid="); rb_puthex((uintptr_t)(unsigned)e->pid);
+            rb_puts2(" a0="); rb_puthex((uintptr_t)e->a0);
+            rb_puts2(" a1="); rb_puthex((uintptr_t)e->a1);
+            rb_puts2(" a2="); rb_puthex((uintptr_t)e->a2);
+            rb_puts2(" -> "); rb_puthex((uintptr_t)e->res);
+            rb_puts2("\n");
+        }
+    }
+    signal(sig, SIG_DFL);
+    {
+        long mypid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+        long mytid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+        HOST_CALL(__NR_tgkill, mypid, mytid, (long)sig, 0, 0, 0);
+    }
+    HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
+    _exit(128 + sig);
+}
+static void rb_install_fault_logger(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = rb_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+
+/* ---------- main ---------- */
+
+int main(int argc, char **argv, char **envp)
+{
+    struct rb_loaded img;
+    uintptr_t stack_top, sp;
+    int guest_argc, envc = 0;
+    char **guest_argv, **guest_envp;
+    int i;
+
+    /* Default on: rb_log goes to stderr, which GuestRunner pumps into
+     * init.out — the diagnostics zip is how native-mode problems get
+     * reported.  RBSELF_QUIET=1 silences it. */
+    rb_debug_on = getenv("RBSELF_QUIET") == NULL;
+    if (argc < 4 || strcmp(argv[2], "--")) {
+        fprintf(stderr, "usage: %s <tree> -- <guest argv...>\n", argv[0]);
+        return 2;
+    }
+    rb_tree = argv[1];
+    rb_real_uid = getuid();
+    {
+        const char *ap = getenv("GUEST_ABSTRACT");
+        if (ap)
+            snprintf(rb_abstract_prefix, sizeof(rb_abstract_prefix), "%s", ap);
+    }
+    snprintf(rb_props_host, sizeof(rb_props_host), "%s/dev/.rb-props", rb_tree);
+    snprintf(rb_execctx_host, sizeof(rb_execctx_host), "%s/dev/.rb-execctx", rb_tree);
+    {
+        char *slash;
+        snprintf(rb_socks_dir, sizeof(rb_socks_dir), "%s", rb_tree);
+        slash = strrchr(rb_socks_dir, '/');
+        if (slash && slash != rb_socks_dir) {
+            strcpy(slash + 1, "run/socks");
+            mkdir(rb_socks_dir, 0755);
+        } else {
+            rb_socks_dir[0] = 0;
+        }
+    }
+    {
+        int pfd = open(rb_props_host, O_CREAT | O_APPEND | O_WRONLY, 0644);
+        if (pfd >= 0)
+            close(pfd);
+    }
+    guest_argv = argv + 3;
+    guest_argc = argc - 3;
+    while (envp[envc]) envc++;
+    guest_envp = envp;
+
+    /* host-side copies for /proc/self/cmdline */
+    {
+        char **copy = calloc(guest_argc + 1, sizeof(char *));
+        for (i = 0; i < guest_argc; i++) copy[i] = strdup(guest_argv[i]);
+        rb_remember_argv(guest_argc, copy);
+        for (i = 0; i < guest_argc; i++) free(copy[i]);
+        free(copy);
+    }
+
+    /* signal stack for the SIGSYS handler */
+    {
+        void *alt = mmap(NULL, 1024 * 1024, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        stack_t ss;
+        struct sigaction sa;
+        if (alt == MAP_FAILED) return 1;
+        ss.ss_sp = alt;
+        ss.ss_size = 1024 * 1024;
+        ss.ss_flags = 0;
+        sigaltstack(&ss, NULL);
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = rb_sigsys;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGSYS, &sa, NULL) < 0) return 1;
+    }
+
+    rb_install_fault_logger();
+    if (!getenv("RBSELF_NO_TRAP") && rb_install_filter() < 0) {
+        fprintf(stderr, "rbself: seccomp install failed: %s\n", strerror(errno));
+        return 1;
+    }
+
+    {
+        char hpath[PATH_MAX_RB];
+        if (!rb_under_tree(guest_argv[0], hpath, sizeof(hpath)) &&
+            !rb_abs_guest(guest_argv[0], hpath, sizeof(hpath))) {
+            fprintf(stderr, "rbself: guest program path not absolute: %s\n", guest_argv[0]);
+            return 1;
+        }
+        /* guest_argv[0] is guest-form ("/init"); host path is tree + that */
+        {
+            char gpath[PATH_MAX_RB];
+            if (!rb_abs_guest(guest_argv[0], gpath, sizeof(gpath)) ||
+                !rb_under_tree(gpath, hpath, sizeof(hpath))) {
+                fprintf(stderr, "rbself: cannot resolve %s\n", guest_argv[0]);
+                return 1;
+            }
+        }
+        if (!rb_load_program(hpath, &img)) {
+            fprintf(stderr, "rbself: cannot load %s\n", hpath);
+            return 1;
+        }
+        stack_top = rb_new_stack();
+        sp = rb_setup_stack(stack_top, &img, guest_argc, guest_argv, guest_envp, envc, guest_argv[0]);
+    }
+
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(rb_host_tpidr));
+    rb_cap_reset();
+    rb_trace_on = getenv("RBSELF_TRACE") != NULL;
+    rb_ids_put();
+    rb_binder_init();
+    rb_log("rbself: entering guest entry=%lx interp=%d sp=%lx argc=%d",
+           (unsigned long)img.entry, img.has_interp, (unsigned long)sp, guest_argc);
+    {
+        uintptr_t entry = img.has_interp ? img.interp_entry : img.entry;
+        void *argvp = (void *)(sp + sizeof(uintptr_t));
+        void *envp = (void *)((uintptr_t)argvp + (guest_argc + 1) * sizeof(uintptr_t));
+        rb_jump(entry, sp, guest_argc, argvp, envp);
+    }
+    __builtin_unreachable();
+}

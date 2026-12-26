@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RetroBox</string>
+
+    <string name="intro">匯入舊版 Android 的原廠韌體，就能在手機上執行它。可以匯入好幾套，也能同時執行。\n\n實測過 Nexus S 的 2.3.6（soju-grk39f）與 4.1.2（soju-jzo54k）原廠映像。可以直接選下載的 .zip／.tgz 壓縮檔，不必先解壓縮。</string>
+    <string name="firmware_status">%1$s\nAndroid %2$s（%3$s）</string>
+    <string name="untested_firmware">⚠️ 這個版本沒有實測過（只測過 2.3.6 與 4.1.2），可能無法開機。</string>
+    <string name="no_firmware">尚未匯入韌體</string>
+
+    <string name="boot">開機</string>
+    <string name="show_screen">顯示畫面</string>
+    <string name="power_off">關機</string>
+    <string name="import_firmware">匯入韌體</string>
+    <string name="reimport_firmware">重新匯入韌體</string>
+    <string name="reimport_warning">重新匯入會清除客體內的 App 與設定（SD 卡資料夾會保留）。</string>
+    <string name="export_diagnostics">匯出診斷紀錄</string>
+    <string name="diagnostics_saved">診斷紀錄已儲存</string>
+    <string name="allow_network">讓客體連網</string>
+    <string name="bt_host_off">請先開啟手機的藍牙</string>
+    <string name="bt_permission_denied">沒有藍牙權限，客體找不到附近的裝置</string>
+    <string name="verbose_logging">詳細紀錄</string>
+    <string name="verbose_note">回報問題時開啟；下次開機生效。</string>
+
+    <string name="settings">設定</string>
+    <string name="guest_settings">客體設定</string>
+    <string name="native_mode">原生模式</string>
+    <string name="native_mode_note">在 arm64 手機上直接以原生速度執行 arm64 客體，不經 QEMU 翻譯，開機與 dexopt 都快得多。實驗功能：binder 轉譯仍在開發中，可能無法開機到桌面；有問題請關閉它。下次開機生效。</string>
+    <string name="network_note">客體的 WiFi 與行動數據走手機的網路；立即生效。</string>
+    <string name="gpu">GPU 加速</string>
+    <string name="gpu_note">Android 2.3–4.1 適用（尚未在實機上測過）。手機 GPU 缺少需要的功能時自動改用軟體繪圖；客體畫面異常或當掉時請關閉。下次開機生效。</string>
+    <string name="section_background">背景執行限制</string>
+    <string name="section_about">關於</string>
+
+    <string name="new_system">新系統</string>
+    <string name="add_system">新增一套系統（匯入韌體）</string>
+    <string name="more">更多</string>
+    <string name="rename">重新命名</string>
+    <string name="name_hint">名稱（留空使用版本號）</string>
+    <string name="delete">刪除</string>
+    <string name="delete_warning">刪除「%1$s」？裡面的 App、資料和 SD 卡檔案都會清除，無法復原。</string>
+    <string name="delete_failed">刪除失敗：%1$s</string>
+    <string name="state_running">執行中</string>
+    <string name="state_booting">開機中…</string>
+    <string name="second_guest">同時執行多套系統會多用記憶體和電量，手機也比較可能強制結束客體的行程。</string>
+
+    <string name="stage_unpack">解壓縮韌體…</string>
+    <string name="stage_system">取出系統分割區…</string>
+    <string name="stage_boot">取出開機映像…</string>
+    <string name="stage_configure">調整設定…</string>
+    <string name="import_done">已匯入 %1$s（Android %2$s）</string>
+    <string name="import_failed">匯入失敗：%1$s</string>
+
+    <string name="boot_failed">開機失敗：%1$s</string>
+    <string name="guest_powered_off">客體系統已關機</string>
+    <string name="guest_reboot_loop">客體系統一直要求重新開機，已停止。（原因：%1$s）</string>
+    <string name="guest_crashed">客體系統異常結束：%1$s</string>
+    <string name="channel_guest">客體系統</string>
+    <string name="notification_running">舊版 Android 執行中</string>
+    <string name="notification_running_n">%1$d 套舊版 Android 執行中</string>
+    <string name="power_off_all">全部關機</string>
+
+    <string name="not_running">客體系統未開機</string>
+    <string name="booting">開機中…\n第一次開機要幾分鐘</string>
+    <string name="screen_off">螢幕已關閉\n點一下喚醒</string>
+
+    <string name="key_back">返回</string>
+    <string name="key_home">主畫面</string>
+    <string name="key_menu">選單</string>
+    <string name="key_search">搜尋</string>
+    <string name="key_power">電源</string>
+    <string name="key_leave">離開畫面（客體繼續執行）</string>
+    <string name="key_switch">切換到下一套執行中的系統</string>
+
+    <string name="phantom_note">Android 12 以上的系統可能強制結束客體的行程（signal 9），讓客體突然當掉：\n\n• Android 14 以上：開發人員選項 → 開啟「停用子程序限制」（Disable child process restrictions），並讓開發人員選項保持開啟。\n\n• Android 12／13：用電腦執行\nadb shell \"/system/bin/device_config set_sync_disabled_for_tests persistent; /system/bin/device_config put activity_manager max_phantom_processes 2147483647\"\nadb shell settings put global settings_enable_monitor_phantom_procs false</string>
+    <string name="about_note">客體裡的 WiFi 是手機目前的網路，行動數據也走手機網路（沒有通話與簡訊）。客體是多年沒有安全更新的系統，不要在裡面登入重要帳號。\nQEMU（SENSES 修補版）以 GPLv2 授權，完整原始碼隨專案提供。</string>
+</resources>

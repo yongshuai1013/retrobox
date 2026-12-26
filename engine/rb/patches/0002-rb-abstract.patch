@@ -1,0 +1,138 @@
+RetroBox: 抽象命名空間 socket 加上每套客體的前綴（實作在 engine/rb/rb_abstract.c）。
+套在 0001-rb-network.patch 之後。
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -167,6 +167,7 @@
+ #include "guest_binder.h"
+ #include "guest_ids.h"
+ #include "guest_net.h"
++#include "rb_abstract.h"
+ #include "rb_net.h"
+ #include "rb_vpn.h"
+ #include "guest_proc.h"
+@@ -3469,6 +3470,7 @@
+     bool fw_prop = guest_fwinit_prop_path(addr, addrlen);
+ 
+     addrlen = guest_unix_path(addr, addrlen, &unbuf);
++    addrlen = rb_abstract_to_host(addr, addrlen);
+ 
+     ret = get_errno(bind(sockfd, addr, addrlen));
+     if (fw_prop && !is_error(ret)) {
+@@ -3508,6 +3510,7 @@
+         return ret;
+ 
+     addrlen = guest_unix_path(addr, addrlen, &unbuf);   /* см. do_bind выше */
++    addrlen = rb_abstract_to_host(addr, addrlen);
+ 
+     /* VPN 路由的目的地改送到 radiod 的代理埠（本機位址不受斷網閘門影響）。 */
+     int vpn = rb_vpn_route(sockfd, addr, addrlen);
+@@ -3570,7 +3573,8 @@
+ 
+     if (msgp->msg_name) {
+         msg.msg_namelen = tswap32(msgp->msg_namelen);
+-        msg.msg_name = alloca(msg.msg_namelen+1);
++        msg.msg_name = alloca(MAX(msg.msg_namelen + 1,
++                                  sizeof(struct sockaddr_storage)));
+         ret = target_to_host_sockaddr(fd, msg.msg_name,
+                                       tswapal(msgp->msg_name),
+                                       msg.msg_namelen);
+@@ -3584,6 +3588,8 @@
+         } else if (ret) {
+             goto out2;
+         } else if (send) {
++            msg.msg_namelen = rb_abstract_to_host(msg.msg_name,
++                                                  msg.msg_namelen);
+             int vpn = rb_vpn_route(fd, msg.msg_name, msg.msg_namelen);
+ 
+             if (vpn < 0) {
+@@ -3675,6 +3681,12 @@
+         socklen_t namecap = msg.msg_name ? msg.msg_namelen : 0;
+         size_t controlcap = msg.msg_controllen;
+ 
++        /* 抽象名稱加了前綴會變長：讓核心寫得下完整的來源位址。 */
++        if (msg.msg_name && msg.msg_name != (void *)-1 &&
++            namecap < sizeof(struct sockaddr_storage)) {
++            msg.msg_namelen = sizeof(struct sockaddr_storage);
++        }
++
+         ret = get_errno(safe_recvmsg(fd, &msg, flags));
+         if (!is_error(ret) && vec && !(flags & MSG_PEEK)) {
+             guest_fwinit_prop_iov(fd, vec, count, ret);            /* патч 0080 */
+@@ -3688,6 +3700,10 @@
+              * выбрасывается, и следующее чтение не кончается никогда —
+              * повисший `ip rule flush` держал netd и всю загрузку.
+              */
++            if (msg.msg_name && msg.msg_name != (void *)-1) {
++                msg.msg_namelen = rb_abstract_to_guest(msg.msg_name,
++                                                       msg.msg_namelen);
++            }
+             guest_net_from_kernel(fd, msg.msg_name, namecap, &msg.msg_namelen);
+             rb_vpn_recvmsg(fd, &msg, namecap, controlcap);
+             if (msg.msg_name != (void *)-1) {
+@@ -3706,7 +3722,8 @@
+                 msgp->msg_flags = tswap32(msg.msg_flags);
+                 if (msg.msg_name != NULL && msg.msg_name != (void *)-1) {
+                     ret = host_to_target_sockaddr(tswapal(msgp->msg_name),
+-                                    msg.msg_name, msg.msg_namelen);
++                                    msg.msg_name,
++                                    MIN(msg.msg_namelen, namecap));
+                     if (ret) {
+                         goto out;
+                     }
+@@ -3874,6 +3891,7 @@
+     ret = get_errno(safe_accept4(fd, addr, &ret_addrlen, host_flags));
+     if (!is_error(ret)) {
+         ret_addrlen = unix_name_to_guest(addr, ret_addrlen);       /* патч 0093 */
++        ret_addrlen = rb_abstract_to_guest(addr, ret_addrlen);
+         guest_fwinit_prop_accepted(fd, ret);        /* патч 0080 */
+         host_to_target_sockaddr(target_addr, addr, MIN(addrlen, ret_addrlen));
+         if (put_user_u32(ret_addrlen, target_addrlen_addr)) {
+@@ -3908,6 +3926,7 @@
+     ret = get_errno(getpeername(fd, addr, &ret_addrlen));
+     if (!is_error(ret)) {
+         ret_addrlen = unix_name_to_guest(addr, ret_addrlen);       /* патч 0093 */
++        ret_addrlen = rb_abstract_to_guest(addr, ret_addrlen);
+         rb_vpn_restore(addr, ret_addrlen);
+         host_to_target_sockaddr(target_addr, addr, MIN(addrlen, ret_addrlen));
+         if (put_user_u32(ret_addrlen, target_addrlen_addr)) {
+@@ -3942,6 +3961,7 @@
+     ret = get_errno(getsockname(fd, addr, &ret_addrlen));
+     if (!is_error(ret)) {
+         ret_addrlen = unix_name_to_guest(addr, ret_addrlen);       /* патч 0093 */
++        ret_addrlen = rb_abstract_to_guest(addr, ret_addrlen);
+     }
+     /*
+      * ★ Подставной netlink обязан называться netlink'ом: за дескриптором у нас
+@@ -4016,11 +4036,12 @@
+         }
+     }
+     if (target_addr) {
+-        addr = alloca(addrlen+1);
++        addr = alloca(MAX(addrlen + 1, sizeof(struct sockaddr_storage)));
+         ret = target_to_host_sockaddr(fd, addr, target_addr, addrlen);
+         if (ret) {
+             goto fail;
+         }
++        addrlen = rb_abstract_to_host(addr, addrlen);
+         int vpn = rb_vpn_route(fd, addr, addrlen);
+         if (vpn < 0) {
+             ret = vpn;
+@@ -4077,8 +4098,8 @@
+             ret = -TARGET_EINVAL;
+             goto fail;
+         }
+-        addr = alloca(addrlen);
+-        ret_addrlen = addrlen;
++        ret_addrlen = MAX(addrlen, sizeof(struct sockaddr_storage));
++        addr = alloca(ret_addrlen);
+         ret = get_errno(safe_recvfrom(fd, host_msg, len, flags,
+                                       addr, &ret_addrlen));
+     } else {
+@@ -4101,6 +4122,7 @@
+              * отправителя не называет вовсе, и потребитель читает со стека
+              * мусор, а потом выбрасывает наш ответ (см. guest_net.c).
+              */
++            ret_addrlen = rb_abstract_to_guest(addr, ret_addrlen);
+             guest_net_from_kernel(fd, addr, addrlen, &ret_addrlen);
+             /*
+              * ★ Ответ нашего ответчика имён выдаём «от того сервера», которого

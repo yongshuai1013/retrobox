@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 假的 wpa_supplicant。框架（libhardware_legacy + WifiMonitor）透過
+// /dev/socket/wpa_eth0（名稱由啟動設定決定）的資料包 socket 下命令、收事件。
+//
+// 客體看到一個「無線基地台」，就是手機目前的網路；連上它之後框架照常跑
+// DHCP（init.retrobox.rc 的 dhcpcd_eth0 直接填好位址）。實際流量走手機本身。
+#include "radiod.h"
+
+#include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <algorithm>
+
+namespace rb {
+
+namespace {
+enum State { DISCONNECTED = 0, INACTIVE = 1, SCANNING = 2, ASSOCIATING = 3, ASSOCIATED = 4, COMPLETED = 7 };
+const char* kStateNames[] = {"DISCONNECTED", "INACTIVE", "SCANNING", "ASSOCIATING",
+                             "ASSOCIATED", "4WAY_HANDSHAKE", "GROUP_HANDSHAKE", "COMPLETED"};
+const char* kMac = "02:00:5e:10:00:00";
+const char* kNoBssid = "00:00:00:00:00:00";
+
+std::string word(const std::string& s, size_t index) {
+    size_t a = 0;
+    for (size_t i = 0;; i++) {
+        size_t b = s.find(' ', a);
+        if (i == index) return s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        if (b == std::string::npos) return "";
+        a = b + 1;
+    }
+}
+
+std::string rest(const std::string& s, size_t index) {
+    size_t a = 0;
+    for (size_t i = 0; i < index; i++) {
+        a = s.find(' ', a);
+        if (a == std::string::npos) return "";
+        a++;
+    }
+    return s.substr(a);
+}
+
+std::string clean(std::string s) {
+    for (char& c : s)
+        if (c == '\t' || c == '\n' || c == '\r' || c == '"') c = '_';
+    return s.substr(0, 32);
+}
+}  // namespace
+
+std::string Wpa::quotedSsid() const { return "\"" + clean(r_.host.ssid) + "\""; }
+
+bool Wpa::start() {
+    std::string path = r_.cfg.tree + "/dev/socket/" + r_.cfg.wpaSocket;
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (path.size() >= sizeof a.sun_path) {
+        logf("socket 路徑太長：%s", path.c_str());
+        return false;
+    }
+    strcpy(a.sun_path, path.c_str());
+    unlink(path.c_str());
+    fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd_ < 0 || bind(fd_, (sockaddr*)&a, sizeof a) != 0) {
+        logf("無法建立 %s：%s", path.c_str(), strerror(errno));
+        return false;
+    }
+    chmod(path.c_str(), 0660);
+    r_.loop.watch(fd_, POLLIN, [this](short) { onPacket(); });
+    return true;
+}
+
+void Wpa::onPacket() {
+    char buf[4096];
+    sockaddr_un from{};
+    socklen_t flen = sizeof from;
+    ssize_t n = recvfrom(fd_, buf, sizeof buf - 1, 0, (sockaddr*)&from, &flen);
+    if (n <= 0 || flen <= offsetof(sockaddr_un, sun_path)) return;
+    std::string client(from.sun_path, strnlen(from.sun_path, flen - offsetof(sockaddr_un, sun_path)));
+    std::string cmd(buf, strnlen(buf, n));
+    std::string reply = command(cmd, client);
+    debugf("wpa %s → %.60s", cmd.c_str(), reply.c_str());
+    if (sendto(fd_, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0)
+        logf("回覆 wpa 命令失敗：%s", strerror(errno));
+}
+
+void Wpa::event(const std::string& text) {
+    std::string msg = "<3>" + text;
+    for (auto it = monitors_.begin(); it != monitors_.end();) {
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        strncpy(a.sun_path, it->c_str(), sizeof a.sun_path - 1);
+        if (sendto(fd_, msg.data(), msg.size(), 0, (sockaddr*)&a, sizeof a) < 0 &&
+            (errno == ECONNREFUSED || errno == ENOENT)) {
+            it = monitors_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    debugf("wpa 事件 %s", text.c_str());
+}
+
+void Wpa::stateEvent(int state, const std::string& bssid) {
+    state_ = state;
+    char line[160];
+    snprintf(line, sizeof line, "CTRL-EVENT-STATE-CHANGE id=%d state=%d BSSID=%s", current_, state,
+             bssid.c_str());
+    event(line);
+}
+
+Wpa::Network* Wpa::find(int id) {
+    for (auto& n : networks_)
+        if (n.id == id) return &n;
+    return nullptr;
+}
+
+/** 可以連上的網路：啟用中且名稱等於手機目前的網路。 */
+Wpa::Network* Wpa::target() {
+    if (!r_.host.online) return nullptr;
+    for (auto& n : networks_) {
+        auto ssid = n.vars.find("ssid");
+        if (n.enabled && ssid != n.vars.end() && ssid->second == quotedSsid()) return &n;
+    }
+    return nullptr;
+}
+
+void Wpa::evaluate(int delayMs) {
+    r_.loop.cancel(timer_);
+    if (!running_ || !driver_ || userDisconnected_) return;
+    timer_ = r_.loop.after(delayMs, [this]() {
+        timer_ = 0;
+        Network* t = target();
+        if (state_ == COMPLETED && t && t->id == current_) return;
+        if (state_ == COMPLETED) disconnect(true);
+        if (t) {
+            associate(t->id);
+        } else if (state_ != SCANNING) {
+            current_ = -1;
+            stateEvent(SCANNING, kNoBssid);
+        }
+    });
+}
+
+void Wpa::associate(int id) {
+    current_ = id;
+    stateEvent(ASSOCIATING, kNoBssid);
+    stateEvent(ASSOCIATED, r_.host.bssid);
+    timer_ = r_.loop.after(400, [this]() {
+        timer_ = 0;
+        stateEvent(COMPLETED, r_.host.bssid);
+        char line[160];
+        snprintf(line, sizeof line, "CTRL-EVENT-CONNECTED - Connection to %s completed (auth) [id=%d id_str=]",
+                 r_.host.bssid.c_str(), current_);
+        r_.wifiConnected = true;
+        r_.updateGate();
+        event(line);
+        logf("WiFi 已連線（網路 %d）", current_);
+    });
+}
+
+void Wpa::disconnect(bool announce) {
+    r_.loop.cancel(timer_);
+    bool was = state_ == COMPLETED;
+    current_ = -1;
+    if (r_.wifiConnected) {
+        r_.wifiConnected = false;
+        r_.updateGate();
+    }
+    if (announce && state_ != DISCONNECTED) {
+        stateEvent(DISCONNECTED, kNoBssid);
+        if (was) event("CTRL-EVENT-DISCONNECTED - Disconnect event - remove keys");
+    }
+    state_ = DISCONNECTED;
+}
+
+std::string Wpa::command(const std::string& cmd, const std::string& from) {
+    std::string verb = word(cmd, 0);
+    if (verb == "ATTACH") {
+        if (std::find(monitors_.begin(), monitors_.end(), from) == monitors_.end()) monitors_.push_back(from);
+        if (!running_) serviceState(true);
+        return "OK\n";
+    }
+    if (verb == "DETACH") {
+        monitors_.erase(std::remove(monitors_.begin(), monitors_.end(), from), monitors_.end());
+        return "OK\n";
+    }
+    if (verb == "PING") return "PONG\n";
+    if (verb == "STATUS") {
+        std::string s;
+        Network* n = find(current_);
+        if (state_ == COMPLETED && n) {
+            s += "bssid=" + r_.host.bssid + "\n";
+            s += "ssid=" + clean(r_.host.ssid) + "\n";
+            s += "id=" + std::to_string(current_) + "\n";
+            s += "pairwise_cipher=NONE\ngroup_cipher=NONE\nkey_mgmt=NONE\n";
+        }
+        s += std::string("wpa_state=") + kStateNames[state_] + "\n";
+        if (state_ == COMPLETED) s += "ip_address=10.0.2.15\n";
+        s += std::string("address=") + kMac + "\n";
+        return s;
+    }
+    if (verb == "SCAN") {
+        r_.loop.cancel(scanTimer_);
+        scanTimer_ = r_.loop.after(800, [this]() {
+            scanTimer_ = 0;
+            event("CTRL-EVENT-SCAN-RESULTS ");
+        });
+        return "OK\n";
+    }
+    if (verb == "SCAN_RESULTS") {
+        std::string s = "bssid / frequency / signal level / flags / ssid\n";
+        if (r_.host.online && driver_) {
+            char line[256];
+            snprintf(line, sizeof line, "%s\t%d\t%d\t[ESS]\t%s\n", r_.host.bssid.c_str(), r_.host.freq,
+                     r_.host.rssi, clean(r_.host.ssid).c_str());
+            s += line;
+        }
+        return s;
+    }
+    if (verb == "LIST_NETWORKS") {
+        std::string s = "network id / ssid / bssid / flags\n";
+        for (auto& n : networks_) {
+            std::string ssid = n.vars.count("ssid") ? n.vars["ssid"] : "";
+            if (ssid.size() >= 2 && ssid.front() == '"') ssid = ssid.substr(1, ssid.size() - 2);
+            s += std::to_string(n.id) + "\t" + ssid + "\tany\t";
+            if (n.id == current_ && state_ == COMPLETED) s += "[CURRENT]";
+            else if (!n.enabled) s += "[DISABLED]";
+            s += "\n";
+        }
+        return s;
+    }
+    if (verb == "ADD_NETWORK") {
+        Network n;
+        n.id = nextId_++;
+        n.enabled = false;
+        networks_.push_back(n);
+        return std::to_string(n.id) + "\n";
+    }
+    if (verb == "SET_NETWORK" || verb == "GET_NETWORK" || verb == "ENABLE_NETWORK" ||
+        verb == "SELECT_NETWORK" || verb == "DISABLE_NETWORK" || verb == "REMOVE_NETWORK") {
+        std::string arg = word(cmd, 1);
+        if (arg == "all" && (verb == "ENABLE_NETWORK" || verb == "DISABLE_NETWORK")) {
+            for (auto& n : networks_) n.enabled = verb == "ENABLE_NETWORK";
+            userDisconnected_ = false;
+            evaluate(200);
+            return "OK\n";
+        }
+        char* end = nullptr;
+        long id = strtol(arg.c_str(), &end, 10);
+        Network* n = end != arg.c_str() ? find(id) : nullptr;
+        if (!n) return "FAIL\n";
+        if (verb == "SET_NETWORK") {
+            std::string key = word(cmd, 2), value = rest(cmd, 3);
+            if (key.empty() || value.empty()) return "FAIL\n";
+            n->vars[key] = value;
+            return "OK\n";
+        }
+        if (verb == "GET_NETWORK") {
+            std::string key = word(cmd, 2);
+            auto it = n->vars.find(key);
+            if (it == n->vars.end() || key.compare(0, 3, "rb_") == 0) return "FAIL\n";
+            if (key == "psk" || key == "password" || key.compare(0, 7, "wep_key") == 0) return "*";
+            return it->second;
+        }
+        if (verb == "ENABLE_NETWORK") {
+            n->enabled = true;
+        } else if (verb == "SELECT_NETWORK") {
+            for (auto& other : networks_) other.enabled = other.id == n->id;
+            userDisconnected_ = false;
+        } else if (verb == "DISABLE_NETWORK") {
+            n->enabled = false;
+        } else {
+            int removed = n->id;
+            networks_.erase(std::remove_if(networks_.begin(), networks_.end(),
+                                           [&](const Network& x) { return x.id == removed; }),
+                            networks_.end());
+        }
+        evaluate(200);
+        return "OK\n";
+    }
+    if (verb == "SAVE_CONFIG") {
+        save();
+        return "OK\n";
+    }
+    if (verb == "RECONNECT" || verb == "REASSOCIATE" || verb == "RECONFIGURE") {
+        if (verb == "RECONFIGURE") {
+            disconnect(true);
+            load();
+        }
+        userDisconnected_ = false;
+        evaluate(200);
+        return "OK\n";
+    }
+    if (verb == "DISCONNECT") {
+        userDisconnected_ = true;
+        disconnect(true);
+        return "OK\n";
+    }
+    if (verb == "TERMINATE") {
+        disconnect(true);
+        return "OK\n";
+    }
+    if (verb == "DRIVER") {
+        std::string sub = word(cmd, 1);
+        char line[96];
+        if (sub == "MACADDR") {
+            snprintf(line, sizeof line, "Macaddr = %s\n", kMac);
+            return line;
+        }
+        if (sub == "LINKSPEED") {
+            snprintf(line, sizeof line, "LinkSpeed %d\n", r_.host.speed);
+            return line;
+        }
+        if (sub == "RSSI" || sub == "RSSI-APPROX") {
+            if (state_ != COMPLETED) return "OK\n";
+            snprintf(line, sizeof line, "%s rssi %d\n", clean(r_.host.ssid).c_str(), r_.host.rssi);
+            return line;
+        }
+        if (sub == "GETPOWER") return "powermode = 0\n";
+        if (sub == "STOP" && driver_) {
+            driver_ = false;
+            r_.loop.after(100, [this]() {
+                disconnect(true);
+                event("CTRL-EVENT-DRIVER-STATE STOPPED");
+            });
+        } else if (sub == "START" && !driver_) {
+            driver_ = true;
+            r_.loop.after(100, [this]() {
+                event("CTRL-EVENT-DRIVER-STATE STARTED");
+                evaluate(300);
+            });
+        }
+        return "OK\n";
+    }
+    // BLACKLIST、AP_SCAN、SCAN_MODE、SET 等設定指令。
+    return "OK\n";
+}
+
+void Wpa::serviceState(bool running) {
+    if (running) {
+        if (running_) return;
+        running_ = true;
+        driver_ = true;
+        userDisconnected_ = false;
+        state_ = DISCONNECTED;
+        current_ = -1;
+        load();
+        // 第一次使用：預先記住手機目前的網路，開啟 WiFi 就直接連上。
+        if (networks_.empty()) {
+            Network n;
+            n.id = nextId_++;
+            n.vars["ssid"] = quotedSsid();
+            n.vars["key_mgmt"] = "NONE";
+            n.vars["rb_auto"] = "1";
+            networks_.push_back(n);
+            save();
+        }
+        evaluate(1500);
+        return;
+    }
+    if (!running_) return;
+    disconnect(true);
+    event("CTRL-EVENT-TERMINATING - signal 15 received");
+    monitors_.clear();
+    r_.loop.cancel(scanTimer_);
+    running_ = false;
+}
+
+void Wpa::hostChanged() {
+    bool renamed = false;
+    for (auto& n : networks_) {
+        if (n.vars.count("rb_auto") && n.vars["ssid"] != quotedSsid()) {
+            n.vars["ssid"] = quotedSsid();
+            renamed = true;
+        }
+    }
+    if (renamed) save();
+    if (!running_ || !driver_) return;
+    if (!r_.host.online && state_ == COMPLETED) disconnect(true);
+    evaluate(renamed ? 100 : 800);
+    event("CTRL-EVENT-SCAN-RESULTS ");
+}
+
+/** 沿用 wpa_supplicant.conf 格式。 */
+void Wpa::load() {
+    networks_.clear();
+    std::string path = r_.cfg.tree + "/data/misc/wifi/wpa_supplicant.conf";
+    FILE* f = fopen(path.c_str(), "re");
+    if (!f) return;
+    char buf[512];
+    Network n;
+    bool inside = false;
+    while (fgets(buf, sizeof buf, f)) {
+        std::string line = buf;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        line = line.substr(b);
+        if (line == "network={") {
+            inside = true;
+            n = Network{};
+            n.id = nextId_++;
+        } else if (inside && line == "}") {
+            inside = false;
+            networks_.push_back(n);
+        } else if (inside) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+            if (key == "disabled") n.enabled = value == "0";
+            else if (key == "#rb_auto") n.vars["rb_auto"] = value;
+            else n.vars[key] = value;
+        }
+    }
+    fclose(f);
+}
+
+void Wpa::save() {
+    std::string dir = r_.cfg.tree + "/data/misc/wifi";
+    mkdir(dir.c_str(), 0770);
+    std::string path = dir + "/wpa_supplicant.conf", tmp = path + ".rb";
+    FILE* f = fopen(tmp.c_str(), "we");
+    if (!f) {
+        logf("無法寫入 %s：%s", tmp.c_str(), strerror(errno));
+        return;
+    }
+    fputs("ctrl_interface=eth0\nupdate_config=1\n", f);
+    for (auto& n : networks_) {
+        fputs("network={\n", f);
+        for (auto& [k, v] : n.vars) fprintf(f, "\t%s%s=%s\n", k == "rb_auto" ? "#" : "", k.c_str(), v.c_str());
+        if (!n.enabled) fputs("\tdisabled=1\n", f);
+        fputs("}\n", f);
+    }
+    fclose(f);
+    chmod(tmp.c_str(), 0660);
+    rename(tmp.c_str(), path.c_str());
+}
+
+}  // namespace rb

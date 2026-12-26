@@ -1,0 +1,72 @@
+7.1: дом стенда без метки /files/ — карта владельцев тоже служебная.
+
+Симптом (24.12, прошивка 7.1.1, API 25). Зигота запускается, прогревается и умирает
+на первом же ветвлении:
+
+  E Zygote: Not whitelisted : /…/owners
+  F art: … Zygote.cpp:481: Unable to construct file descriptor table.
+  F libc: Fatal signal 6 (SIGABRT) … (zygote)
+
+и по кругу: system_server не стартует, экран чёрный.
+
+Причина. Зигота 7.1 обходит /proc/self/fd и сверяет описатели с белым списком (патч
+0094 прячет служебные). Служебным считается всё в доме стенда, а дом искался только
+по метке «/files/» в пути корня. У переносимого набора этой метки нет
+(<угол>/tree, <угол>/owners, <угол>/run) — дом оставался пустым, карта владельцев
+(её описатель транслятор держит открытым) не пряталась, и сверка убивала зиготу.
+
+Лечение. Если метки нет, домом считаем каталог, в котором лежат опознавательные
+файлы набора (firmware.properties или owners). Дерево и общая папка по-прежнему
+разбираются РАНЬШЕ дома (проверка r100, К-1), так что описатели гостя не задеваются.
+
+--- a/util/path.c
++++ b/util/path.c
+@@ -346,16 +346,45 @@
+ {
+     const char *f = strstr(root, "/files/");
+     int i;
++    char *home;
+ 
+-    if (!f || f == root) {
+-        return;
++    if (f && f != root) {
++        home = g_strndup(root, f - root);
++    } else {
++        /*
++         * ★★ 7.1: дом стенда БЕЗ метки /files/. Переносимый набор раскладывает
++         * систему как <угол>/tree, <угол>/owners, <угол>/run — метки нет, и дом
++         * оставался пустым. Тогда карта владельцев (<угол>/owners) не считалась
++         * служебной, гость видел её описатель в /proc/self/fd, и зигота 7.1
++         * умирала на сверке с белым списком:
++         *
++         *   E Zygote: Not whitelisted : /…/owners
++         *   F art: … Zygote.cpp:481: Unable to construct file descriptor table.
++         *
++         * Домом считаем каталог, в котором лежат опознавательные файлы набора, —
++         * по имени, а не «на глаз»: чужой каталог так не опознать.
++         */
++        char *up = g_path_get_dirname(root);
++        char *mark1 = g_build_filename(up, "firmware.properties", NULL);
++        char *mark2 = g_build_filename(up, "owners", NULL);
++
++        home = (g_file_test(mark1, G_FILE_TEST_EXISTS) ||
++                g_file_test(mark2, G_FILE_TEST_EXISTS)) ? up : NULL;
++        if (!home) {
++            g_free(up);
++        }
++        g_free(mark1);
++        g_free(mark2);
++        if (!home) {
++            return;
++        }
+     }
+     for (i = 0; i < 2 && stand_home[i]; i++) {
+     }
+     if (i == 2) {
+         return;
+     }
+-    stand_home[i] = g_strndup(root, f - root);
++    stand_home[i] = home;
+     if (!stand_apk) {
+         const char *pkg = strrchr(stand_home[i], '/');
+ 
