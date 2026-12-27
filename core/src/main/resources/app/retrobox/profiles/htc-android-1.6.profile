@@ -54,6 +54,7 @@ key 217 SEARCH WAKE
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
+key 143 WAKEUP WAKE
 END
 system/etc/rb-wlan-unloader.sh <<END
 #!/system/bin/sh

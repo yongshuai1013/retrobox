@@ -45,6 +45,7 @@ enum Request {
 enum Unsolicited {
     UNSOL_RADIO_STATE_CHANGED = 1000, UNSOL_NETWORK_STATE_CHANGED = 1002, UNSOL_SIGNAL_STRENGTH = 1009,
     UNSOL_DATA_CALL_LIST_CHANGED = 1010, UNSOL_SIM_STATUS_CHANGED = 1019, UNSOL_RIL_CONNECTED = 1034,
+    UNSOL_RESPONSE_NEW_SMS = 1003,
 };
 
 enum { SUCCESS = 0, GENERIC_FAILURE = 2, REQUEST_NOT_SUPPORTED = 6 };
@@ -205,6 +206,55 @@ void Ril::hostChanged() {
     Parcel list;
     format_->dataCallChanged(list, r_.dataConnected);
     unsolicited(UNSOL_DATA_CALL_LIST_CHANGED, list);
+}
+
+
+void Ril::injectSms(const std::string& from, const std::string& text) {
+    if (client_ < 0) { logf("模擬簡訊：電話程式未連上，略過"); return; }
+    // GSM SMS-DELIVER TPDU（UCS2，DCS=0x08）：中文與 ASCII 都走這條，
+    // 上限 70 個 UTF-16 code unit。RILJ 以 responseString 讀 PDU hex，
+    // SmsMessage.newFromCMT 解析（a[0]=SMSC 為 null、a[1]=本 PDU）。
+    std::string digits;
+    for (char c : from) if (c >= '0' && c <= '9') digits += c;
+    if (digits.empty()) digits = "10086";
+    if (digits.size() > 20) digits.resize(20);
+    // UTF-8 -> UTF-16BE
+    std::vector<uint8_t> ud;
+    for (size_t i = 0; i < text.size() && ud.size() < 140;) {
+        uint32_t cp; unsigned char c = text[i];
+        if (c < 0x80) { cp = c; i += 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < text.size()) { cp = ((c & 0x1F) << 6) | (text[i+1] & 0x3F); i += 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < text.size()) { cp = ((c & 0x0F) << 12) | ((text[i+1] & 0x3F) << 6) | (text[i+2] & 0x3F); i += 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < text.size()) { cp = ((c & 0x07) << 18) | ((text[i+1] & 0x3F) << 12) | ((text[i+2] & 0x3F) << 6) | (text[i+3] & 0x3F); i += 4; }
+        else { cp = '?'; i += 1; }
+        if (cp >= 0x10000) { // surrogate pair
+            cp -= 0x10000;
+            uint32_t hi = 0xD800 + (cp >> 10), lo = 0xDC00 + (cp & 0x3FF);
+            ud.push_back(hi >> 8); ud.push_back(hi & 0xFF);
+            if (ud.size() < 140) { ud.push_back(lo >> 8); ud.push_back(lo & 0xFF); }
+        } else { ud.push_back(cp >> 8); ud.push_back(cp & 0xFF); }
+    }
+    std::vector<uint8_t> pdu;
+    pdu.push_back(0x04); // FO: SMS-DELIVER
+    pdu.push_back((uint8_t)digits.size());
+    pdu.push_back(0x91); // international
+    for (size_t i = 0; i < digits.size(); i += 2) {
+        int lo = digits[i] - '0';
+        int hi = (i + 1 < digits.size()) ? digits[i+1] - '0' : 0x0F;
+        pdu.push_back((uint8_t)((hi << 4) | lo));
+    }
+    pdu.push_back(0x00); // PID
+    pdu.push_back(0x08); // DCS UCS2
+    // SCTS：固定 2026-01-01 12:00:00 +08（BCD nibble 交換）
+    const uint8_t scts[] = {0x62,0x10,0x10,0x21,0x00,0x00,0x32};
+    pdu.insert(pdu.end(), scts, scts + 7);
+    pdu.push_back((uint8_t)ud.size()); // UDL (bytes for UCS2)
+    pdu.insert(pdu.end(), ud.begin(), ud.end());
+    static const char* hex = "0123456789ABCDEF";
+    std::string h;
+    for (uint8_t b : pdu) { h += hex[b >> 4]; h += hex[b & 15]; }
+    logf("模擬簡訊 from=%s len=%zu", digits.c_str(), ud.size() / 2);
+    unsolicited(UNSOL_RESPONSE_NEW_SMS, Parcel().str(h.c_str()));
 }
 
 void Ril::handle(const std::vector<uint8_t>& frame) {

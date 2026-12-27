@@ -278,6 +278,8 @@ int main(int argc, char** argv) {
             radio.updateGate();
         } else if (words[0] == "bt") {
             bluez.hostEvent(verb, args);
+        } else if (words[0] == "sms") {
+            ril.injectSms(args["from"], args["text"]);
         } else {
             logf("未知的主機訊息：%s", line.c_str());
         }

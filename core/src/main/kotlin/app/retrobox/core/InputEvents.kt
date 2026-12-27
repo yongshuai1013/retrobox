@@ -15,6 +15,9 @@ object InputEvents {
     const val KEY_VOLUMEDOWN = 114
     const val KEY_VOLUMEUP = 115
     const val KEY_POWER = 116
+    /** 1.1 PMS preprocess 喚醒假鍵：keylayout 映射 WAKEUP WAKE，
+     *  觸控 DOWN 前先送，讓 PMS 認螢幕開著、觸控不被整批丟。 */
+    const val KEY_WAKEUP = 143
 
     private const val EV_SYN = 0
     private const val EV_KEY = 1
@@ -95,8 +98,8 @@ object InputEvents {
     private fun encode(events: List<Triple<Int, Int, Int>>, timeNanos: Long, eventBytes: Int): ByteArray {
         require(eventBytes == 16 || eventBytes == 24) { "input_event 大小只能是 16 或 24，給的是 $eventBytes" }
         val out = ByteArray(events.size * eventBytes)
-        val sec = timeNanos / 1_000_000_000
-        val usec = (timeNanos % 1_000_000_000) / 1000
+        val sec = Math.floorDiv(timeNanos, 1_000_000_000L).coerceIn(0, Int.MAX_VALUE.toLong())
+        val usec = Math.floorMod(timeNanos, 1_000_000_000L) / 1000
         events.forEachIndexed { i, (type, code, value) ->
             val o = i * eventBytes
             if (eventBytes == 16) {

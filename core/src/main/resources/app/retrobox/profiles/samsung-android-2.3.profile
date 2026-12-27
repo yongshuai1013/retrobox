@@ -47,3 +47,62 @@ END
 dbdata/system/.keep <<END
 seeded by RetroBox: Samsung dbdata system directory
 END
+
+[engine]
+# Galaxy S Wi-Fi 模組名是 dhd（bcm4329/dhd.ko），Samsung
+# libhardware_legacy 載驅動後在 /proc/modules 找 dhd；宿主掃描
+# 只看 system/lib/modules，Samsung 模組在 ramdisk /lib/modules
+# 掃不到退回 bcm4329，framework 找 dhd 不到判 Failed to load
+# Wi-Fi driver（永帥 2026-12-27 目視 Wi-Fi 無法打開）。
+GUEST_WIFI_MODULE = dhd
+
+[wifi]
+# macloader 是 Samsung 原廠 oneshot（定義可能在 herring rc，
+# ro.hardware=retrobox 不 import 就不存在）；dhcpcd 通用名同理，
+# 共用檔只重定義 dhcpcd_eth0。兩支都補，disabled 佔位惰性，
+# 同名原廠定義自動移除不重複。
+init += <<END
+
+service macloader /system/bin/sh /system/etc/rb-macloader.sh
+    disabled
+    oneshot
+
+service dhcpcd /system/bin/sh /system/etc/rb-dhcp.sh eth0
+    disabled
+    oneshot
+END
+
+[bluetooth]
+# radiod 連客體真 dbus-daemon 的 /dev/socket/dbus 註冊 org.bluez；
+# dbus 服務若定義在 herring rc 就整格斷。照 AOSP 形狀補定義。
+init += <<END
+
+service dbus /system/bin/dbus-daemon --system --nofork
+    socket dbus stream 660 bluetooth bluetooth
+    user bluetooth
+    group bluetooth net_bt_admin
+    disabled
+    oneshot
+END
+
+[telephony]
+# Samsung 資料介面原廠 pdp0，radiod 回 rmnet0；net.pdp0.* 一併種，
+# framework 硬認 pdp0 時路由/DNS 也對得上。
+init += <<END
+
+on boot
+    setprop net.pdp0.gw 10.0.2.2
+    setprop net.pdp0.dns1 10.0.2.3
+    setprop net.pdp0.dns2 10.0.2.4
+END
+
+[prop]
+mobiledata.interfaces = pdp0,rmnet0,eth0,gprs,ppp0
+
+[files]
+system/etc/rb-macloader.sh <<END
+#!/system/bin/sh
+mkdir -p /data/wifi /efs/wifi
+setprop wlan.driver.status ok
+exec /system/bin/sleep 2
+END

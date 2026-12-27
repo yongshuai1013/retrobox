@@ -837,35 +837,42 @@ bool rb_bt_open(const char *path, int flags, int *ret)
                !strcmp(path, "/dev/ttyMSM2") ||
                !strcmp(path, "/dev/ttyS0") || !strcmp(path, "/dev/ttyS1") ||
                !strcmp(path, "/dev/ttyS2") || !strcmp(path, "/dev/ttyS3") ||
-               !strcmp(path, "/dev/tihci") || !strcmp(path, "/dev/btips")) {
+               !strcmp(path, "/dev/tihci") || !strcmp(path, "/dev/btips") ||
+               !strcmp(path, "/dev/s3c2410_serial0") ||
+               !strcmp(path, "/dev/s3c2410_serial1")) {
         /* UART 世代的 BT 晶片節點名各廠不同：HTC Tattoo 的 TI BTIPS
          * daemon（/system/bin/bts）開的不是 ttyHS0，節點不存在就
          * abort、藍牙停在 Turning on（diag 20261227-1309）。同形狀
          * H4 假控制器一併接住。 */
         mode = RB_HCI_H4;
     } else if (getenv("GUEST_HCI_TI") && getenv("GUEST_HCI_TI")[0] == '1' &&
-               strstr(path, "TIInit_") && strstr(path, ".bts")) {
-        /* TI 初始化腳本（diag 20261227-1834：/etc/firmware/
-         * TIInit_6.2.31.bts stat ENOENT，bts 切 baud 後 abort、
-         * 藍牙停 Turning on）。假 HCI 不需要真腳本下載的 vendor
-         * 指令序列；給 bts 一份最小 BTS（單一 REMARKS action，
-         * type=6 size=0）讓它走完下載段往下初始化，不把原廠
-         * firmware 檔塞進公開倉、也不靠客體樹裡有沒有這檔。 */
-        FILE *f = tmpfile();
-        if (!f) {
+               (strstr(path, "TIInit_") || strstr(path, "tiinit_")) &&
+               strstr(path, ".bts")) {
+        /* TI 初始化腳本（diag 20261227-1834 ENOENT、-1856 stub
+         * 沒觸發）：tmpfile() 在宿主 app 行程試 /data/local/tmp
+         * 與 /tmp 都寫不了、靜默回 ENOENT，外觀像沒命中。改
+         * memfd_create（rb_memfd 已覆蓋舊核心），進分支與每個
+         * 失敗路徑都入誌。內容給合法 BTS 形狀：BTSB 32B 檔頭
+         * ＋單一 REMARKS action（type=6,size=0，各 u16 小端），
+         * bts 驗檔頭也過得去；不塞原廠 firmware 進公開倉。 */
+        static const unsigned char bts[] = {
+            'B','T','S','B',
+            0,0,0,0, 0,0,0,0, 0,0,0,0,
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+            6,0, 0,0
+        };
+        int fd;
+        rb_hci_log("[rb-hci] TIInit stub enter %s", path);
+        fd = memfd_create("tiinit", 0);
+        if (fd < 0) {
+            rb_hci_log("[rb-hci] TIInit stub memfd failed errno=%d", errno);
             *ret = -TARGET_ENOENT;
             return true;
         }
-        static const unsigned char remarks[] = { 6, 0, 0 };
-        if (fwrite(remarks, 1, sizeof remarks, f) != sizeof remarks ||
-            fflush(f) != 0 || fseek(f, 0, SEEK_SET) != 0) {
-            fclose(f);
-            *ret = -TARGET_EIO;
-            return true;
-        }
-        int fd = dup(fileno(f));
-        fclose(f);
-        if (fd < 0) {
+        if (write(fd, bts, sizeof bts) != (ssize_t)sizeof bts ||
+            lseek(fd, 0, SEEK_SET) != 0) {
+            rb_hci_log("[rb-hci] TIInit stub write failed errno=%d", errno);
+            close(fd);
             *ret = -TARGET_EIO;
             return true;
         }
@@ -878,7 +885,8 @@ bool rb_bt_open(const char *path, int flags, int *ret)
     } else {
         /* HTC 1.6 bts abort 前開哪個節點 diag 看不到（20261227-1435）：
          * tty 類近失入誌，下一場直接看得出沒接住的是哪個名。 */
-        if (!strncmp(path, "/dev/tty", 8) || !strncmp(path, "/dev/bt", 7))
+        if (!strncmp(path, "/dev/tty", 8) || !strncmp(path, "/dev/bt", 7) ||
+            !strncmp(path, "/dev/s3c", 8))
             rb_hci_log("[rb-hci] open MISS %s flags=0x%x", path, flags);
         if (rb_bts_pid && getpid() == rb_bts_pid) {
             /* 結果一併入誌：TIInit 腳本是開到還是 ENOENT，

@@ -128,7 +128,7 @@ volatile int g_last_reply = 0;
 const char* volatile g_last_stage = "init";
 
 void fatal_signal(int sig, siginfo_t* info, void* uc) {
-    const char* name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" : "SIGBUS";
+    const char* name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" : sig == SIGSYS ? "SIGSYS" : "SIGBUS";
     unsigned long pc = 0;
     if (uc) {
 #if defined(__aarch64__)
@@ -1623,6 +1623,7 @@ int main(int argc, char** argv) {
         sigaction(SIGSEGV, &sa, nullptr);
         sigaction(SIGABRT, &sa, nullptr);
         sigaction(SIGBUS, &sa, nullptr);
+        sigaction(SIGSYS, &sa, nullptr);
     }
     signal(SIGUSR1, [](int) { g_dump = 1; });
     setvbuf(stderr, nullptr, _IOLBF, 0);

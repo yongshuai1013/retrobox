@@ -115,6 +115,11 @@ class Guest internal constructor(private val app: Context, val id: String) {
         runner?.sendInput(data)
     }
 
+    /** 傳一行給 radiod（簡訊模擬等宿主選單用）。 */
+    fun sendRadio(line: String) {
+        runner?.radioSend(line)
+    }
+
     fun start(recovery: Boolean = false) {
         synchronized(lock) {
             if (state != State.STOPPED) return

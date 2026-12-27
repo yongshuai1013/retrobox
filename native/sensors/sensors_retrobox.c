@@ -1,18 +1,25 @@
-/* RetroBox 假 sensors HAL（Donut 世代 sensors.h 形狀）。
+/* RetroBox 假 sensors HAL（Donut 世代 control/data 雙裝置形狀）。
  *
- * HTC Tattoo 1.6：原廠 sensors.bahamas.so 被 common 的 keep-hal 清掉
- * （只留 gralloc/keystore），SensorService 載不到任何 sensors 模組、
- * SensorManager found sensor: null，system_server 隨後 signal 11
- * 整輪重拉、開機動畫重播（diag 20261227-1657，#52 第三次重啟同形狀）。
- * 已刪的原廠檔 keep-hal 留名單也救不回，裝自家假 HAL：
- * 一顆加速度計（靜止、z=9.81），poll 阻塞回事件，不假裝有真硬體。
- * ro.hardware=retrobox 讓 libhardware 先命中 sensors.retrobox.so。
+ * HTC Tattoo 1.6：原廠 sensors.bahamas.so 被 keep-hal 清掉，
+ * SensorService 載不到模組、system_server signal 11 重拉。
+ * 第一版誤用 Gingerbread 的 sensors_poll_device_t{activate,
+ * setDelay,poll}，Donut 根本沒有 poll device：control 裝置是
+ * open_data_source/activate/set_delay/wake，data 裝置是
+ * data_open/data_close/poll，函式指標錯位一格以上——
+ * activate 收到垃圾參數、wake() 跳去執行 enabled 的值，
+ * 方向未指定的 App（簡訊/瀏覽器）退出停用感測器就崩
+ * （diag 20261227-1857/1900，rb-sensors.log 垃圾值逐格對上）。
  *
- * ABI 照 Donut/Gingerbread 的 hardware/sensors.h：
- * sensor_t = name/vendor/version/handle/type/maxRange/resolution/
- * power/minDelay/reserved[8]；sensors_poll_device_t =
- * hw_device_t + activate/setDelay/poll。只用舊 bionic 有的符號
- * （malloc/free/nanosleep/clock_gettime），symbol gate 會擋新符號。
+ * 本版照 Donut sensors.h + goldfish 2009 實作形狀：
+ * - sensor_t 無 minDelay，reserved[9] 全零，handle=0。
+ * - control 住 system_server，open_data_source 建 socketpair，
+ *   一端回傳 fd（經 ParcelFileDescriptor 跨行程給 app），
+ *   activate/set_delay/wake 以小訊息廣播給所有 data 端。
+ * - data 住 app，data_open(fd) 後 poll：select 以 delay 為
+ *   逾時，enabled 時回靜止加速度事件（回傳 handle=0，
+ *   data.sensor=1<<handle），收到 wake 回 0x7FFFFFFF。
+ * 一顆靜止加速度計（z=9.81），不假裝有真硬體。
+ * 只用舊 bionic 有的符號，symbol gate 會擋新符號。
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -21,6 +28,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <errno.h>
 
 struct hw_module_t;
 struct hw_device_t;
@@ -31,7 +41,7 @@ typedef struct hw_module_methods_t {
 } hw_module_methods_t;
 
 typedef struct hw_module_t {
-    uint32_t tag;               /* HARDWARE_MODULE_TAG 'HWMT' */
+    uint32_t tag;
     uint16_t module_api_version;
     uint16_t hal_api_version;
     const char *id;
@@ -43,7 +53,7 @@ typedef struct hw_module_t {
 } hw_module_t;
 
 typedef struct hw_device_t {
-    uint32_t tag;               /* HARDWARE_DEVICE_TAG 'HWDT' */
+    uint32_t tag;
     uint32_t version;
     hw_module_t *module;
     uint32_t reserved[12];
@@ -59,35 +69,41 @@ typedef struct sensor_t {
     float maxRange;
     float resolution;
     float power;
-    int32_t minDelay;
-    void *reserved[8];
+    void *reserved[9];
 } sensor_t;
 
-typedef struct sensors_event_t {
-    int32_t version;
-    int32_t sensor;
-    int32_t type;
-    int32_t reserved0;
-    int64_t timestamp;
+typedef struct sensors_data_t {
+    int sensor;
     union {
         float v[3];
         struct { float x, y, z; };
+        struct { float temperature; };
+        struct { float distance; };
+        struct { float light; };
     };
     int8_t status;
-    uint8_t reserved1[3];
+    uint8_t reserved[3];
+    int64_t time;
     uint32_t reserved2[4];
-} sensors_event_t;
+} sensors_data_t;
 
-struct sensors_poll_device_t;
-typedef struct sensors_poll_device_t {
+struct sensors_control_device_t;
+typedef struct sensors_control_device_t {
     hw_device_t common;
-    int (*activate)(struct sensors_poll_device_t *dev, int handle,
+    int (*open_data_source)(struct sensors_control_device_t *dev);
+    int (*activate)(struct sensors_control_device_t *dev, int handle,
                     int enabled);
-    int (*setDelay)(struct sensors_poll_device_t *dev, int handle,
-                    int64_t ns);
-    int (*poll)(struct sensors_poll_device_t *dev,
-                sensors_event_t *data, int count);
-} sensors_poll_device_t;
+    int (*set_delay)(struct sensors_control_device_t *dev, int32_t ms);
+    int (*wake)(struct sensors_control_device_t *dev);
+} sensors_control_device_t;
+
+struct sensors_data_device_t;
+typedef struct sensors_data_device_t {
+    hw_device_t common;
+    int (*data_open)(struct sensors_data_device_t *dev, int fd);
+    int (*data_close)(struct sensors_data_device_t *dev);
+    int (*poll)(struct sensors_data_device_t *dev, sensors_data_t *data);
+} sensors_data_device_t;
 
 typedef struct sensors_module_t {
     hw_module_t common;
@@ -97,12 +113,8 @@ typedef struct sensors_module_t {
 
 #define SENSOR_TYPE_ACCELEROMETER 1
 #define ID_ACCELEROMETER 0
+#define SENSORS_HANDLE_WAKE 0x7FFFFFFF
 
-/* 量測入誌（diag 20261227-1837：按簡訊編輯進 Compose，
- * WindowManager needSensorRunning 後 system_server signal 11；
- * activate/setDelay/poll 這條路從沒被真機走過，死在哪一支
- * 分不開）。寫客體 /data/rb-sensors.log，diag 打包帶回；
- * poll 封頂行數免洗版。只用舊 bionic 有的 open/write。 */
 static int rb_log_count;
 static void rb_log(const char *what, int a, long long b)
 {
@@ -125,10 +137,9 @@ static const sensor_t rb_sensors[] = {
         .version = 1,
         .handle = ID_ACCELEROMETER,
         .type = SENSOR_TYPE_ACCELEROMETER,
-        .maxRange = 39.24f,     /* 4g */
+        .maxRange = 39.24f,
         .resolution = 0.01f,
         .power = 0.5f,
-        .minDelay = 10000,      /* 10ms */
         .reserved = { 0 },
     },
 };
@@ -141,69 +152,152 @@ static int rb_get_sensors_list(sensors_module_t *module,
     return (int)(sizeof(rb_sensors) / sizeof(rb_sensors[0]));
 }
 
-typedef struct rb_sensors_device {
-    sensors_poll_device_t dev;
-    int enabled;
-    int64_t delay_ns;
-} rb_sensors_device;
+/* control -> data 訊息：'E' enabled(int) / 'D' delay_ms(int) / 'W' wake */
+struct rb_msg { char kind; int value; };
 
-static int rb_activate(sensors_poll_device_t *dev, int handle, int enabled)
+#define RB_MAX_DATA 16
+static int rb_data_fds[RB_MAX_DATA];
+static int rb_enabled;
+static int rb_delay_ms = 200;
+
+static void rb_broadcast(char kind, int value)
 {
-    rb_sensors_device *d = (rb_sensors_device *)dev;
-    rb_log("activate", handle, enabled);
-    if (!d) return -22; /* -EINVAL */
-    /* handle 不挑：SensorService 傳的 handle 若與列舉值對不上，
-     * 回錯誤會讓 enable 路徑走沒人測過的分支；假 HAL 只有一顆，
-     * 任何 handle 都當它。 */
-    d->enabled = enabled;
-    return 0;
-}
-
-static int rb_set_delay(sensors_poll_device_t *dev, int handle, int64_t ns)
-{
-    rb_sensors_device *d = (rb_sensors_device *)dev;
-    rb_log("setDelay", handle, (long long)ns);
-    if (!d) return -22;
-    if (ns < 10000000LL) ns = 10000000LL;
-    d->delay_ns = ns;
-    return 0;
-}
-
-static int rb_poll(sensors_poll_device_t *dev, sensors_event_t *data,
-                   int count)
-{
-    rb_sensors_device *d = (rb_sensors_device *)dev;
-    struct timespec ts;
-    int64_t delay = d->delay_ns > 0 ? d->delay_ns : 200000000LL;
-
-    /* poll 常駐迴圈：只記前幾筆與啟用後前幾筆，activate 的
-     * 額度不能被開機後的空轉 poll 吃光。 */
-    {
-        static int poll_logged, poll_enabled_logged;
-        if (poll_logged < 4 || (d && d->enabled && poll_enabled_logged < 8)) {
-            if (d && d->enabled) poll_enabled_logged++; else poll_logged++;
-            rb_log("poll", count, d ? d->enabled : -1);
+    struct rb_msg m;
+    int i;
+    m.kind = kind; m.value = value;
+    for (i = 0; i < RB_MAX_DATA; i++) {
+        if (rb_data_fds[i] > 0) {
+            if (write(rb_data_fds[i], &m, sizeof m) < 0) {
+                close(rb_data_fds[i]);
+                rb_data_fds[i] = 0;
+            }
         }
     }
-    if (!d || !data || count <= 0) return 0;
-    /* 沒啟用時也要阻塞，不能回 0 讓 SensorService 空轉燒 CPU；
-     * 啟用時照 delay 節奏回一筆靜止事件。 */
-    ts.tv_sec = (time_t)(delay / 1000000000LL);
-    ts.tv_nsec = (long)(delay % 1000000000LL);
-    nanosleep(&ts, NULL);
-    if (!d->enabled) return 0;
+}
 
+typedef struct rb_control_device {
+    sensors_control_device_t dev;
+} rb_control_device;
+
+static int rb_open_data_source(sensors_control_device_t *dev)
+{
+    int sv[2], i;
+    (void)dev;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) return -errno;
+    for (i = 0; i < RB_MAX_DATA; i++) {
+        if (rb_data_fds[i] == 0) { rb_data_fds[i] = sv[0]; break; }
+    }
+    if (i == RB_MAX_DATA) { close(sv[0]); close(sv[1]); return -24; }
+    /* 先送當前狀態快照，app 後開不漏 enabled/delay。 */
+    {
+        struct rb_msg m;
+        m.kind = 'E'; m.value = rb_enabled;
+        (void)write(sv[0], &m, sizeof m);
+        m.kind = 'D'; m.value = rb_delay_ms;
+        (void)write(sv[0], &m, sizeof m);
+    }
+    rb_log("open_data_source", sv[1], rb_enabled);
+    return sv[1];
+}
+
+static int rb_activate(sensors_control_device_t *dev, int handle, int enabled)
+{
+    (void)dev;
+    rb_log("activate", handle, enabled);
+    rb_enabled = enabled ? 1 : 0;
+    rb_broadcast('E', rb_enabled);
+    return 0;
+}
+
+static int rb_set_delay(sensors_control_device_t *dev, int32_t ms)
+{
+    (void)dev;
+    rb_log("set_delay", (int)ms, 0);
+    if (ms < 10) ms = 10;
+    if (ms > 1000) ms = 1000;
+    rb_delay_ms = ms;
+    rb_broadcast('D', ms);
+    return 0;
+}
+
+static int rb_wake(sensors_control_device_t *dev)
+{
+    (void)dev;
+    rb_log("wake", 0, 0);
+    rb_broadcast('W', 0);
+    return 0;
+}
+
+typedef struct rb_data_device {
+    sensors_data_device_t dev;
+    int fd;
+    int enabled;
+    int delay_ms;
+} rb_data_device;
+
+static int rb_data_open(sensors_data_device_t *dev, int fd)
+{
+    rb_data_device *d = (rb_data_device *)dev;
+    rb_log("data_open", fd, 0);
+    d->fd = fd;
+    return 0;
+}
+
+static int rb_data_close(sensors_data_device_t *dev)
+{
+    rb_data_device *d = (rb_data_device *)dev;
+    if (d->fd >= 0) close(d->fd);
+    d->fd = -1;
+    return 0;
+}
+
+static int rb_poll(sensors_data_device_t *dev, sensors_data_t *data)
+{
+    rb_data_device *d = (rb_data_device *)dev;
+    struct timespec ts;
+    if (!d || !data) return -22;
+    for (;;) {
+        fd_set rf;
+        struct timeval tv;
+        int delay = d->delay_ms > 0 ? d->delay_ms : 200;
+        int maxfd = d->fd;
+        int r;
+        FD_ZERO(&rf);
+        if (d->fd >= 0) FD_SET(d->fd, &rf);
+        tv.tv_sec = delay / 1000;
+        tv.tv_usec = (delay % 1000) * 1000;
+        r = select(maxfd + 1, d->fd >= 0 ? &rf : NULL, NULL, NULL, &tv);
+        if (r > 0 && d->fd >= 0 && FD_ISSET(d->fd, &rf)) {
+            struct rb_msg m;
+            ssize_t n = read(d->fd, &m, sizeof m);
+            if (n == (ssize_t)sizeof m) {
+                if (m.kind == 'E') d->enabled = m.value;
+                else if (m.kind == 'D') d->delay_ms = m.value;
+                else if (m.kind == 'W') return SENSORS_HANDLE_WAKE;
+                continue;
+            }
+            if (n <= 0) { /* control 端關了，阻塞避免空轉 */
+                ts.tv_sec = 1; ts.tv_nsec = 0;
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            continue;
+        }
+        if (r == 0 && d->enabled) break; /* 逾時且啟用：回一筆事件 */
+        if (r < 0 && errno != EINTR) {
+            ts.tv_sec = 0; ts.tv_nsec = 10000000L;
+            nanosleep(&ts, NULL);
+        }
+    }
     memset(data, 0, sizeof(*data));
-    data->version = (int32_t)sizeof(*data);
-    data->sensor = ID_ACCELEROMETER;
-    data->type = SENSOR_TYPE_ACCELEROMETER;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    data->timestamp = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    data->sensor = 1 << ID_ACCELEROMETER;
     data->x = 0.0f;
     data->y = 0.0f;
     data->z = 9.81f;
-    data->status = 3;           /* SENSOR_STATUS_ACCURACY_HIGH */
-    return 1;
+    data->status = 3;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    data->time = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return ID_ACCELEROMETER;
 }
 
 static int rb_close(hw_device_t *device)
@@ -215,29 +309,42 @@ static int rb_close(hw_device_t *device)
 static int rb_open(const hw_module_t *module, const char *id,
                    hw_device_t **device)
 {
-    rb_sensors_device *d;
-    (void)id;
-    d = calloc(1, sizeof(*d));
-    if (!d) return -12;         /* -ENOMEM */
-    d->dev.common.tag = 0x48574454;     /* 'HWDT' */
-    d->dev.common.version = 0;
-    d->dev.common.module = (hw_module_t *)module;
-    d->dev.common.close = rb_close;
-    d->dev.activate = rb_activate;
-    d->dev.setDelay = rb_set_delay;
-    d->dev.poll = rb_poll;
-    d->delay_ns = 200000000LL;
-    rb_log("open", 0, 0);
-    *device = &d->dev.common;
-    return 0;
+    rb_log("open", id ? (int)id[0] : -1, 0);
+    if (id && strcmp(id, "control") == 0) {
+        rb_control_device *d = calloc(1, sizeof(*d));
+        if (!d) return -12;
+        d->dev.common.tag = 0x48574454;
+        d->dev.common.module = (hw_module_t *)module;
+        d->dev.common.close = rb_close;
+        d->dev.open_data_source = rb_open_data_source;
+        d->dev.activate = rb_activate;
+        d->dev.set_delay = rb_set_delay;
+        d->dev.wake = rb_wake;
+        *device = &d->dev.common;
+        return 0;
+    }
+    if (id && strcmp(id, "data") == 0) {
+        rb_data_device *d = calloc(1, sizeof(*d));
+        if (!d) return -12;
+        d->dev.common.tag = 0x48574454;
+        d->dev.common.module = (hw_module_t *)module;
+        d->dev.common.close = rb_close;
+        d->dev.data_open = rb_data_open;
+        d->dev.data_close = rb_data_close;
+        d->dev.poll = rb_poll;
+        d->fd = -1;
+        d->delay_ms = 200;
+        *device = &d->dev.common;
+        return 0;
+    }
+    return -22;
 }
 
 static hw_module_methods_t rb_methods = { .open = rb_open };
 
-/* libhardware 用 dlsym("HMI") 找這個符號，id 必須是 "sensors" */
 __attribute__((visibility("default"))) sensors_module_t HMI = {
     .common = {
-        .tag = 0x48574d54,      /* 'HWMT' */
+        .tag = 0x48574d54,
         .module_api_version = 0,
         .hal_api_version = 0,
         .id = "sensors",

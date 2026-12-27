@@ -2516,6 +2516,7 @@ static void rb_log_maps_range(uintptr_t addr)
     fclose(f);
 }
 
+static volatile int rb_sigsys_depth;
 static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -2525,6 +2526,55 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 
     uintptr_t saved_tpidr;
     (void)sig;
+    /* 159 無誌診斷（diag 20261227-1854）：宿主 app filter 對名單外
+     * syscall 回 RET_TRAP 不是 RET_KILL，handler 本來就該進得來；
+     * 無誌代表 handler 沒進去（SIGSYS 被 block/ignore 時 kernel
+     * force-kill）或死在 handler 內（巢狀 SIGSYS 同樣 force-kill，
+     * 原本無 SA_NODEFER）。入口先記 depth 與首見 nr：有 entry
+     * 無後續＝死在該 nr case 內，連 entry 都沒有＝mask/disposition
+     * 格。hstk owner 序列化 handler，depth 全域計數不會誤判併發。 */
+    {
+        static unsigned char rb_entry_seen[512];
+        int depth = __sync_add_and_fetch(&rb_sigsys_depth, 1);
+        if (depth > 1) {
+            char buf[96]; int n = 0;
+            const char *pre = "rbself: SIGSYS nested entry nr=";
+            long v = nr; char tmp[20]; int ti = 0;
+            while (pre[n]) { buf[n] = pre[n]; n++; }
+            if (!v) tmp[ti++] = '0';
+            while (v > 0) { tmp[ti++] = '0' + (v % 10); v /= 10; }
+            while (ti > 0) buf[n++] = tmp[--ti];
+            buf[n++] = '\n';
+            HOST_CALL(__NR_write, rb_log_fd, (long)buf, (long)n, 0, 0, 0);
+            _exit(70);
+        }
+        if (nr >= 0 && nr < 512 && !rb_entry_seen[nr]) {
+            rb_entry_seen[nr] = 1;
+            char buf[160]; int n = 0;
+            const char *pre = "rbself: SIGSYS entry nr=";
+            long vals[3]; const char *names[3] = { "", " pc=0x", " call=0x" };
+            int vi;
+            vals[0] = nr; vals[1] = (long)uc->uc_mcontext.pc;
+            vals[2] = *(long *)((char *)info + 32); /* si_call_addr offset */
+            while (pre[n]) { buf[n] = pre[n]; n++; }
+            for (vi = 0; vi < 3; vi++) {
+                const char *nm = names[vi];
+                unsigned long v = (unsigned long)vals[vi];
+                char tmp[20]; int ti = 0;
+                while (*nm && n < 140) buf[n++] = *nm++;
+                if (vi > 0) {
+                    if (!v) tmp[ti++] = '0';
+                    while (v) { int d = v & 15; tmp[ti++] = d < 10 ? '0' + d : 'a' + d - 10; v >>= 4; }
+                } else {
+                    if (!v) tmp[ti++] = '0';
+                    while (v) { tmp[ti++] = '0' + (v % 10); v /= 10; }
+                }
+                while (ti > 0 && n < 150) buf[n++] = tmp[--ti];
+            }
+            buf[n++] = '\n';
+            HOST_CALL(__NR_write, rb_log_fd, (long)buf, (long)n, 0, 0, 0);
+        }
+    }
     if (!rb_is_guest_pc((uintptr_t)uc->uc_mcontext.pc)) {
         /* init 本體死亡入誌（diag 20261227-1629：init 結束 159
          * =128+SIGSYS，init.out 卻無死因行）。host pc 的 SIGSYS
@@ -4541,7 +4591,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (!r[1]) { res = HOST_CALL(nr, r[0], 0, r[2], r[3], 0, 0); break; }
         {
             unsigned long m = *(const unsigned long *)(uintptr_t)r[1];
-            m &= ~(1UL << 30);
+            /* SIG_UNBLOCK(1) 時清 bit30 是反的：把要解除的 SIGSYS
+             * 從集合拿掉就永遠解不開，之後 trap 被 block 直接
+             * force-kill 159 無誌。只有 BLOCK/SETMASK 才清。 */
+            if (r[0] != 1) m &= ~(1UL << 30);
             res = HOST_CALL(nr, r[0], (long)&m, r[2], r[3], 0, 0);
         }
         break;
@@ -4940,6 +4993,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                (unsigned long)uc->uc_mcontext.pc);
 #endif
 done:
+    __sync_sub_and_fetch(&rb_sigsys_depth, 1);
     rb_reassert_host_altstack();
 #ifdef __NR_munmap
     /* Last handler touch before the trampoline returns into
@@ -5375,6 +5429,13 @@ static const int rb_trapped[] = {
     459, 460, 461, /* lsm_* */
     462 /* mseal */,
     463, 464, 465, 466, /* *xattrat */
+    /* 第三批漏網（ENOSYS 安全）：robust_list/splice 家族/time64/
+     * clone3。clone/futex/epoll/wait4 不納，handler 內形狀不成立。 */
+    75, 76, 77, 99, 100, 213, 240, 244, 267,
+    285, 286, 287,
+    403, 404, 405, 406, 407, 408, 409, 410, 411, 412,
+    413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423,
+    435 /* clone3 */,
     /* virtualised altstack/tid_addr + early-init passthroughs */
 #ifdef __NR_sigaltstack
     __NR_sigaltstack,
@@ -5723,7 +5784,7 @@ static void rb_install_fault_logger(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = rb_fault;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; /* 巢狀 SIGSYS 要進得來入誌，否則 force-kill 159 無誌 */
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
@@ -5876,7 +5937,7 @@ int main(int argc, char **argv, char **envp)
         rb_host_tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = rb_sigsys;
-        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; /* 巢狀 SIGSYS 要進得來入誌，否則 force-kill 159 無誌 */
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGSYS, &sa, NULL) < 0) return 1;
     }

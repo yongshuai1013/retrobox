@@ -165,6 +165,8 @@ public:
     ~Ril();
     bool start();
     void hostChanged();
+    /** 宿主選單模擬一封收到的簡訊（UCS2 PDU，UNSOL 1003）。 */
+    void injectSms(const std::string& from, const std::string& text);
 
 private:
     void onAccept();

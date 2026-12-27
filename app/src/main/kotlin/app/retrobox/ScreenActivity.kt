@@ -1,6 +1,7 @@
 package app.retrobox
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
@@ -11,6 +12,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -134,9 +136,59 @@ class ScreenActivity : Activity() {
         key("⌕", R.string.key_search, InputEvents.KEY_SEARCH)
         key("⏻", R.string.key_power, InputEvents.KEY_POWER)
         switchKey = button("⇄", R.string.key_switch) { if (it.actionMasked == MotionEvent.ACTION_UP) showNext() }
-        button("✕", R.string.key_leave) { if (it.actionMasked == MotionEvent.ACTION_UP) finish() }
+        button("✕", R.string.key_host_menu) { if (it.actionMasked == MotionEvent.ACTION_UP) showHostMenu() }
         bar.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         return bar
+    }
+
+
+    /** 下巴列 ✕ 的宿主選單（照 App 現有深色對話框形狀）：
+     *  簡訊模擬、切換系統、離開畫面。 */
+    private fun showHostMenu() {
+        val items = arrayOf(
+            getString(R.string.host_menu_sms),
+            getString(R.string.key_switch),
+            getString(R.string.key_leave),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.host_menu_title)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showSmsDialog()
+                    1 -> showNext()
+                    2 -> finish()
+                }
+            }
+            .show()
+    }
+
+    private fun showSmsDialog() {
+        val pad = dp(16)
+        val from = EditText(this).apply {
+            hint = getString(R.string.host_sms_from_hint)
+            setText("10086")
+        }
+        val text = EditText(this).apply {
+            hint = getString(R.string.host_sms_text_hint)
+            setText(R.string.host_sms_default_text)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(from)
+            addView(text)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.host_menu_sms)
+            .setView(box)
+            .setPositiveButton(R.string.host_sms_send) { _, _ ->
+                val line = "sms from=" + HostLink.encode(from.text.toString().trim()) +
+                    " text=" + HostLink.encode(text.text.toString())
+                guest.sendRadio(line)
+                Toast.makeText(this, R.string.host_sms_sent, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     /** 系統的返回手勢／返回鍵轉給客體。 */
