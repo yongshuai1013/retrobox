@@ -183,7 +183,10 @@ class GuestRunner(
             // 種 dev/socket 與 proc、rbself 假 mount/kmsg/selinuxfs 並種
             // property area、/system 與 /vendor 本來就在樹裡，所以直接
             // 以第二階段形狀啟動就是原生路的第一階段等價物；第二階段
-            // 自己會 unsetenv，不漏給服務。QEMU 路第一階段跑得通，不動。
+            // 自己會 unsetenv，不漏給服務。第一階段另交接的
+            // INIT_STARTED_AT／INIT_SELINUX_TOOK 由 rbself 在 guest
+            // entry 補齊（缺了第二階段 property_set getenv 結果
+            // 直接 null 解引用）。QEMU 路第一階段跑得通，不動。
             pb.environment()["INIT_SECOND_STAGE"] = "true"
         }
         val p = pb.start()
@@ -380,9 +383,12 @@ class GuestRunner(
             // 原生路不是 qemu：cmdline 帶 qemu=1 會讓 8.0 init 的
             // process_kernel_cmdline 跑第二遍 for_emulator，把每個鍵
             // 再 property_set 成 ro.kernel.<key>（含
-            // ro.kernel.androidboot.hardware 這種形狀），Build #32
-            // 真機正是第二遍讀完 /proc/cmdline 後 null 解引用
-            // （guest-pc 0x4d5520、x0=0），第一遍的 ro.boot.* 已通。
+            // ro.kernel.androidboot.hardware 這種形狀），實機形狀
+            // 不該有。Build #32/#33 cmdline 讀完後 null 解引用
+            // （guest-pc 0x4d5520、x0=0）後來定讞不是 cmdline 解析：
+            // 是第二階段 property_set("ro.boottime.init",
+            // getenv("INIT_STARTED_AT")) 缺第一階段交接變數、null
+            // 餵 std::string，rbself 已補齊交接變數。
             // 原生 cmdline 改實機形狀：只給 androidboot.*，補齊
             // export_kernel_boot_props 要的 serialno/mode/baseband/
             // bootloader/hardware/revision 與 bootdevice，值用

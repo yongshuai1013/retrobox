@@ -50,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -4780,6 +4781,25 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
         rb_puts2("\n");
     }
     {
+        /* x1 as a would-be C string: the 8.0 cmdline-era 139 had
+         * x0=0/x1=stack and no way to tell which call it was from
+         * regs alone.  Printable bytes verbatim, rest as '.'. */
+        char sbuf[65];
+        long n = r[1] ? rb_peek((uintptr_t)r[1], sbuf, 64) : -1;
+        int i;
+        rb_puts2("rbself: x1-str read="); rb_puthex((uintptr_t)n);
+        if (n > 0) {
+            rb_puts2(" [");
+            for (i = 0; i < n && sbuf[i]; i++) {
+                char one[2] = { (sbuf[i] >= 32 && sbuf[i] < 127)
+                                ? sbuf[i] : '.', 0 };
+                rb_puts2(one);
+            }
+            rb_puts2("]");
+        }
+        rb_puts2("\n");
+    }
+    {
         /* TLS state at fault time: whose TCB is installed, and what
          * its first slots hold (slot0=self, 1=thread id, 2=errno,
          * 5=stack-guard slot on bionic layouts that reserve it). */
@@ -4964,6 +4984,44 @@ int main(int argc, char **argv, char **envp)
     guest_argc = argc - 3;
     while (envp[envc]) envc++;
     guest_envp = envp;
+    if (getenv("INIT_SECOND_STAGE") && !getenv("INIT_STARTED_AT")) {
+        /* 8.0/8.1 second-stage init unconditionally does
+         * property_set("ro.boottime.init", getenv("INIT_STARTED_AT"))
+         * and the same for INIT_SELINUX_TOOK: both are set by the
+         * first stage before it execs the second, and a missing
+         * variable is a null const char* fed to a std::string
+         * constructor -- strlen(NULL), guest-pc in char_traits,
+         * x0=0, right after the /proc/cmdline read with no syscall
+         * in between (Build #32/#33 139, misread as a cmdline-parse
+         * death; empty/one-key cmdline bisection would have died
+         * at the same pc).  Native mode bypasses the first stage,
+         * so supply its two hand-off variables here: start time is
+         * CLOCK_BOOTTIME milliseconds, the shape first stage
+         * passes; selinux took 0 because native mode loads no
+         * policy in a first stage.  Guest env is a copy so the
+         * host environ (and later guest execve env, which init
+         * itself unsets these from) stays untouched. */
+        static char started_at[64];
+        struct timespec ts;
+        long long boot_ms = 0;
+        char **copy;
+        if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+            boot_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        snprintf(started_at, sizeof(started_at),
+                 "INIT_STARTED_AT=%lld", boot_ms);
+        copy = calloc(envc + 3, sizeof(char *));
+        if (copy) {
+            memcpy(copy, envp, envc * sizeof(char *));
+            copy[envc++] = started_at;
+            if (!getenv("INIT_SELINUX_TOOK"))
+                copy[envc++] = (char *)"INIT_SELINUX_TOOK=0";
+            copy[envc] = NULL;
+            guest_envp = copy;
+            rb_log("rbself: supplied first-stage hand-off %s "
+                   "INIT_SELINUX_TOOK=%s", started_at,
+                   getenv("INIT_SELINUX_TOOK") ? "(inherited)" : "0");
+        }
+    }
 
     /* host-side copies for /proc/self/cmdline */
     {
