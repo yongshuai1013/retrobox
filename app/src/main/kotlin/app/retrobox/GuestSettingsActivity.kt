@@ -119,13 +119,8 @@ class GuestSettingsActivity : Activity() {
         uploadRecoveryButton.isEnabled = enabled
         recoveryStatus.text = if (Recovery.present(guest.paths) ||
             guest.paths.recoveryImage.isFile) {
-            val (kindText, source) = Recovery.classify(guest.paths)
-            val sourceText = getString(when (source) {
-                Recovery.Source.FIRMWARE -> R.string.recovery_source_firmware
-                Recovery.Source.UPLOAD -> R.string.recovery_source_upload
-                Recovery.Source.UNKNOWN -> R.string.recovery_source_unknown
-            })
-            getString(R.string.recovery_present_kind, kindText, sourceText)
+            val (kindText, _) = Recovery.classify(guest.paths)
+            getString(R.string.recovery_present_kind, kindText)
         } else {
             getString(R.string.recovery_absent)
         }
