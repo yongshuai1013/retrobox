@@ -1043,9 +1043,22 @@ class GuestRunner(
             val g = renderer
             if (g != null && !alive(g)) result = StopReason.CRASHED to "GPU 渲染器結束（${g.exitValue()}），可到設定關閉 GPU 加速"
             else if (b != null && !alive(b)) result = StopReason.CRASHED to "binderd 結束（${b.exitValue()}）"
-            else if (p != null && !alive(p)) result = StopReason.CRASHED to
-                (if (config.recoveryMode) "recovery 結束（${p.exitValue()}）"
-                 else "init 結束（${p.exitValue()}）")
+            else if (p != null && !alive(p)) {
+                // init 本體死亡入誌：exitValue>128 是 128+signal
+                // （159=SIGSYS），寫進 init.out 尾巴，diag 不用靠
+                // info.txt 的一句話猜死因；pc 在 rbself FAULT/
+                // SIGSYS host-pc death 行（native/runner/rbself.c）。
+                val code = p.exitValue()
+                runCatching {
+                    File(paths.run, "init.out").appendText(
+                        "retrobox: init process exited code=$code" +
+                            if (code > 128) " signal=${code - 128}\n" else "\n"
+                    )
+                }
+                result = StopReason.CRASHED to
+                    (if (config.recoveryMode) "recovery 結束（$code）"
+                     else "init 結束（$code）")
+            }
             else if (reboot.length() > 0) result = parseReboot(reboot.readText())
             runCatching { screenPower?.poll() }
             if (++ticks % 50 == 0) trimLogs()

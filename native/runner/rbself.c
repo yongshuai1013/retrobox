@@ -152,6 +152,7 @@ static uid_t rb_fsuid, rb_fsgid;
 static unsigned int rb_cap_eff[2], rb_cap_perm[2], rb_cap_inh[2];
 static unsigned int rb_cap_bset[2], rb_cap_amb[2];
 static int rb_keepcaps;
+static unsigned int rb_securebits; /* PR_SET_SECUREBITS record; SECBIT_KEEP_CAPS=1<<4 */
 static int rb_trace_on;
 struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, a3, res; uintptr_t pc, lr; char path[96]; };
 /* Main image extent as loaded (for the fake /proc/self/maps: parsers
@@ -2525,6 +2526,42 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     uintptr_t saved_tpidr;
     (void)sig;
     if (!rb_is_guest_pc((uintptr_t)uc->uc_mcontext.pc)) {
+        /* init 本體死亡入誌（diag 20261227-1629：init 結束 159
+         * =128+SIGSYS，init.out 卻無死因行）。host pc 的 SIGSYS
+         * （宿主 app seccomp 攔到 host 路徑的 syscall）以前在這裡
+         * 靜默 _exit(70)。TLS 還沒換、不能用 libc：raw write
+         * 寫 sig/nr/pc/lr/sp/pid/tid 再退，下一場直接判。 */
+        char buf[256];
+        int n = 0;
+        const char *pre = "rbself: SIGSYS host-pc death sig=";
+        while (pre[n]) { buf[n] = pre[n]; n++; }
+        {
+            long vals[7];
+            const char *names[7] = { "", " nr=", " pc=0x", " lr=0x",
+                                     " sp=0x", " pid=", " tid=" };
+            int vi;
+            vals[0] = sig; vals[1] = nr;
+            vals[2] = (long)uc->uc_mcontext.pc; vals[3] = (long)r[30];
+            vals[4] = (long)uc->uc_mcontext.sp;
+            vals[5] = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+            vals[6] = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+            for (vi = 0; vi < 7; vi++) {
+                const char *nm = names[vi];
+                unsigned long v = (unsigned long)vals[vi];
+                char tmp[20]; int ti = 0;
+                while (*nm && n < 240) buf[n++] = *nm++;
+                if (vi >= 2 && vi <= 4) {
+                    if (!v) tmp[ti++] = '0';
+                    while (v) { int d = v & 15; tmp[ti++] = d < 10 ? '0' + d : 'a' + d - 10; v >>= 4; }
+                } else {
+                    if (!v) tmp[ti++] = '0';
+                    while (v) { tmp[ti++] = '0' + (v % 10); v /= 10; }
+                }
+                while (ti > 0 && n < 250) buf[n++] = tmp[--ti];
+            }
+        }
+        if (n < 255) buf[n++] = '\n';
+        HOST_CALL(__NR_write, rb_log_fd, (long)buf, (long)n, 0, 0, 0);
         _exit(70);
     }
     /* Swap host TLS in: everything below is host libc code, and the
@@ -4000,7 +4037,26 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 if (ninh[i] & ~(rb_cap_inh[i] | rb_cap_perm[i])) bad = 1;
             }
         }
-        if (bad) { res = -EPERM; break; }
+        if (bad) {
+            /* 代答成功（diag 20261227-1629：logd drop_privs capset
+             * 吃 EPERM -> "failed to set CAP_SETGID, CAP_SYSLOG or
+             * CAP_AUDIT_CONTROL" exit 255，logcat 全空）。perm 被
+             * setuid/exec 清掉是我們 cap 模型的漏（init 8.0 用
+             * PR_SET_SECUREBITS SECBIT_KEEP_CAPS 保 perm，見 prctl
+             * 27/28 修復），不是客體越權：請求的 caps 本來就是
+             * rc capabilities 給它的。把 perm/bset 補到請求形狀
+             * 再照常套用，capget 之後讀回一致。入誌留判準。 */
+            rb_log("capset forgive pid=%d euid=%u perm=%x,%x -> req perm=%x,%x eff=%x,%x inh=%x,%x bset=%x,%x",
+                   (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+                   (unsigned)v_euid, rb_cap_perm[0], rb_cap_perm[1],
+                   nperm[0], nperm[1], data[0], nsets > 1 ? data[3] : 0,
+                   ninh[0], ninh[1], rb_cap_bset[0], rb_cap_bset[1]);
+            for (i = 0; i < nsets; i++) {
+                rb_cap_perm[i] |= nperm[i];
+                rb_cap_bset[i] |= nperm[i];
+                rb_cap_inh[i] |= ninh[i];
+            }
+        }
         for (i = 0; i < nsets; i++) {
             rb_cap_perm[i] = nperm[i];
             rb_cap_inh[i] = ninh[i];
@@ -4016,7 +4072,23 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         long opt = r[0];
         if (opt == 1) { rb_fake_pdeathsig = (int)r[1]; res = 0; }           /* SET_PDEATHSIG: host one is supervisor's */
         else if (opt == 2) { if (r[1]) *(int *)(uintptr_t)r[1] = rb_fake_pdeathsig; res = 0; }
-        else if (opt == 8) { rb_keepcaps = r[1] != 0; res = 0; }                 /* SET_KEEPCAPS */
+        else if (opt == 8) { /* SET_KEEPCAPS: same bit as securebits */
+            rb_keepcaps = r[1] != 0;
+            if (rb_keepcaps) rb_securebits |= 16u; else rb_securebits &= ~16u;
+            res = 0;
+        } else if (opt == 27) { /* PR_GET_SECUREBITS */
+            res = (long)rb_securebits;
+        } else if (opt == 28) { /* PR_SET_SECUREBITS (was swallowed as
+                                 * "SET_TSC": init 8.0 SetProcessAttributes
+                                 * sets SECBIT_KEEP_CAPS here before
+                                 * setuid to keep permitted caps for
+                                 * rc capabilities; ignoring it cleared
+                                 * perm on setuid and logd capset died
+                                 * 255, diag 20261227-1629) */
+            rb_securebits = (unsigned int)r[1];
+            rb_keepcaps = (rb_securebits & 16u) != 0;
+            res = 0;
+        }
         else if (opt == 7) {                                                 /* GET_KEEPCAPS */
             if (r[1]) *(int *)(uintptr_t)r[1] = rb_keepcaps;
             res = 0;
@@ -4050,7 +4122,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 else { rb_cap_amb[c >> 5] &= ~(1u << (c & 31)); res = 0; }
             } else if (sub == 4) { rb_cap_amb[0] = rb_cap_amb[1] = 0; res = 0; }
             else res = -EINVAL;
-        } else if (opt == 22 || opt == 38 || opt == 28) {
+        } else if (opt == 22 || opt == 38 || opt == 26) {
             res = 0;   /* SET_SECCOMP / SET_NO_NEW_PRIVS / SET_TSC: never host */
         } else
             res = HOST_CALL(__NR_prctl, r[0], r[1], r[2], r[3], r[4], 0);
@@ -5374,6 +5446,8 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
     uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
     rb_puts2("\nrbself: FAULT sig=");
     rb_puthex((uintptr_t)sig);
+    rb_puts2(" pid="); rb_puthex((uintptr_t)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
+    rb_puts2(" tid="); rb_puthex((uintptr_t)HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0));
     rb_puts2(" addr=0x");
     rb_puthex((uintptr_t)(info ? info->si_addr : 0));
     rb_puts2((pc >= GUEST_BASE && pc < GUEST_END) ||

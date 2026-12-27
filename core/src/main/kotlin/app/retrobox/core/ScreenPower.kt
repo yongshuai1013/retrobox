@@ -31,7 +31,17 @@ class ScreenPower(
 
     // 從目前長度讀起：上一場結束時留下的 power_screen_state 不算這一場的。
     private var pos = events.length()
-    private var delivered = true
+    // 1.1（legacy）SF 開 wait_for_fb_wake 期望核心語意：螢幕醒著時
+    // read 立刻回 "awake"。fifo 初始是空的、delivered 又預設已送達，
+    // 宿主永遠不寫 wake，客體那端就一直等在「還沒醒」——PMS/
+    // preprocessEvent 認為螢幕關著，觸控與下巴鍵整批丟（diag
+    // 20261227-1626：宿主送、引擎轉、EventHub 讀走，SetupWizard
+    // 無分發；device id 0x10000 對 KeyInputQueue id=0 是該代
+    // publicID 映射，1.6 同形狀觸控活，id 不是死因）。legacy
+    // 初始 delivered=false，第一次 poll 就把 wake 寫進去同步
+    // 「螢幕開著」；非 legacy 維持原形狀（2.3 SF 先讀 sleep，
+    // 預寫 wake 會讓關屏後立刻誤醒）。
+    private var delivered = !legacy
 
     @Volatile
     var on = true

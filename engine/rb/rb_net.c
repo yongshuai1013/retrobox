@@ -459,6 +459,7 @@ typedef enum {
 typedef struct {
     int fd;
     RbHciMode mode;
+    bool ti;                            /* GUEST_HCI_TI：TI BTIPS 身份 */
     uint8_t name[248];
     uint8_t cod[3];
     uint8_t scan_enable;
@@ -516,10 +517,28 @@ static int hci_reply_params(RbHciConn *c, uint16_t opcode,
                   * （diag 20261227-1600：Reset 後 0x1001 再 abort，
                   * 回應 len=20 超出標準形狀），照標準只回 status。 */
         return 0;
-    case 0x1001: /* Read Local Version：HCI 4.0、Qualcomm (0x001D) */
-        out[0] = 6;
-        out[3] = 6;
-        out[4] = 0x1D;
+    case 0x1001: /* Read Local Version Information（不是 BD_ADDR，
+                  * 那是 0x1009）。回傳參數形狀：status 之後
+                  * HCI_Version(1) HCI_Revision(2 LE) LMP_Version(1)
+                  * Manufacturer(2 LE) LMP_Subversion(2 LE)，共 8。
+                  * HTC 1.6 bts 是 TI BTIPS：它拿 manufacturer +
+                  * LMP subversion 選 .bts 初始化腳本，回 Qualcomm
+                  * (0x001D) HCI 4.0 選不到腳本就 signal 11 abort
+                  * （diag 20261227-1627）。TI 形狀照 BRF6350 真機
+                  * 形狀：HCI 2.1(4) rev 0、LMP 2.1(4)、
+                  * manufacturer Texas Instruments (13)、
+                  * LMP subversion 0x191F。 */
+        if (c->ti) {
+            out[0] = 4;
+            out[3] = 4;
+            out[4] = 13;
+            out[6] = 0x1F;
+            out[7] = 0x19;
+        } else {
+            out[0] = 6;
+            out[3] = 6;
+            out[4] = 0x1D;
+        }
         return 8;
     case 0x1002: /* Read Local Supported Commands */
         memset(out, 0xFF, 64);
@@ -543,7 +562,8 @@ static int hci_reply_params(RbHciConn *c, uint16_t opcode,
         out[3] = 8;
         out[5] = 1;
         return 7;
-    case 0x1009: /* Read BD Addr */
+    case 0x1009: /* Read BD_ADDR：status 之後 6 bytes，LSB 先行
+                  * （local_bdaddr 已反序，wire 上是位址反著讀）。 */
         local_bdaddr(out);
         return 6;
     case 0x0C14: /* Read Local Name */
@@ -618,6 +638,13 @@ static int hci_reply_params(RbHciConn *c, uint16_t opcode,
     case 0x2007: /* LE Read Advertising Channel TX Power */
         return 1;
     default:
+        /* TI .bts 初始化腳本的 vendor 指令（0xFC00-0xFFFF，如
+         * Write BD_ADDR／硬體暫存器寫入）Command Complete 只有
+         * status；多帶 16 bytes 零跟 Reset 多帶一樣會讓舊 BTIPS
+         * 解析錯位 abort。非 TI 維持原形狀。 */
+        if (c->ti && opcode >= 0xFC00) {
+            return 0;
+        }
         return 16;
     }
 }
@@ -660,6 +687,17 @@ static bool hci_handle_cmd(RbHciConn *c, uint16_t opcode,
     params[2] = opcode >> 8;
     params[3] = 0;                      /* status */
     n = hci_reply_params(c, opcode, req, req_len, params + 4);
+    if (opcode == 0x1001 || opcode == 0x1009 || opcode >= 0xFC00) {
+        /* 判準入誌：回應位元組逐 byte 可核（TI 身份／BD_ADDR 序）。 */
+        char hex[3 * 16 + 1];
+        int i, m = n < 16 ? n : 16;
+        for (i = 0; i < m; i++) {
+            snprintf(hex + i * 3, 4, "%02x ", params[4 + i]);
+        }
+        hex[m * 3] = 0;
+        rb_hci_log("[rb-hci] reply opcode=0x%04x ti=%d params=%s",
+                   opcode, (int)c->ti, hex);
+    }
     return hci_send_evt(c, 0x0E, params, 4 + n);
 }
 
@@ -798,6 +836,10 @@ bool rb_bt_open(const char *path, int flags, int *ret)
     }
     conn->fd = sv[1];
     conn->mode = mode;
+    {
+        const char *ti = getenv("GUEST_HCI_TI");
+        conn->ti = ti && *ti == '1';
+    }
     memcpy(conn->name, "RetroBox", 9);
     conn->cod[0] = 0x0C;
     conn->cod[1] = 0x02;

@@ -52,6 +52,12 @@ exec /system/bin/sleep 2
 END
 
 [engine]
+# HTC Tattoo 藍牙晶片是 TI（BTIPS /system/bin/bts），假 HCI 的
+# Read Local Version 必須回 TI 身份（manufacturer 13、HCI/LMP
+# 2.1），回 Qualcomm HCI 4.0 形狀 bts 選不到初始化腳本就
+# signal 11 abort、停 Turning on（diag 20261227-1627：Reset
+# len4、0x1001 len12 後 abort）。引擎 rb_net.c 認此變數切形狀。
+GUEST_HCI_TI = 1
 # Donut framework 真的等 supplicant stopped 才判關閉成功；4.4 的
 # ctl.stop 改寫（guest_fwinit）套到這裡會 Unable to stop Wi-Fi
 # （diag 20261227-1600）。HTC 1.6 放行真 stop，下面的佔位腳本

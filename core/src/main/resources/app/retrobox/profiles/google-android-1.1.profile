@@ -14,6 +14,9 @@ sdk = 2
 # 時靠韌體 qwerty.kl fallback，BACK/MENU 若 WAKE_DROPPED 或
 # 映射缺失，客體 PMS 認為螢幕關時 preprocessEvent 整批丟。
 # 種 WAKE（非 DROPPED）專屬 keylayout，鍵能喚醒、觸控跟著活。
+# Build54 WAKE 已載入仍全死、brand=google 自癒落盤：死因轉螢幕
+# 狀態同步——宿主 ScreenPower legacy 初始未寫 wait_for_fb_wake，
+# 客體認螢幕關著整批丟事件（見 ScreenPower.delivered）。
 [files]
 system/usr/keylayout/guest-touch.kl <<END
 key 158 BACK WAKE
