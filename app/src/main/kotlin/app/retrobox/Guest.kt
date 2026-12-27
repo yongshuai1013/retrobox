@@ -170,6 +170,7 @@ class Guest internal constructor(private val app: Context, val id: String) {
                 nativeRunner = File(lib, "librbself.so").takeIf { it.isFile },
                 nativeMode = info.nativeMode && Build.SUPPORTED_64_BIT_ABIS.contains("arm64-v8a"),
                 recoveryMode = recovery,
+                gpuPresent = Guests.gpuPresent(app, this),
             )
             val r = GuestRunner(AndroidSys, paths, config, info)
             synchronized(lock) {

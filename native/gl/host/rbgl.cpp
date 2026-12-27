@@ -462,9 +462,187 @@ int64_t nowNs() {
     return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+
+// ---------------------------------------------------------------------------
+// GPU 直接呈現（4.x）：宿主 app 送兩支 HardwareBuffer handle 過來，
+// post 時直接 blit ColorBuffer 紋理進去，跳過 readback/RGB565/
+// framebuffer 檔/Bitmap 三段。舊路保留：present 未連/失敗走
+// readback；present 成功時每秒仍 readback 一幀進 fb 供診斷截圖。
+// 形狀借 AE-Plus OP_PRESENT_FRAMEBUFFER 設計，不搬碼。
+
+struct Present {
+    const char* socketPath = nullptr;
+    const char* statePath = nullptr;
+    void* pending[2] = {nullptr, nullptr};  // AHardwareBuffer*
+    int pendingCount = 0;
+    void* buffers[2] = {nullptr, nullptr};
+    EGLImageKHR images[2] = {EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR};
+    GLuint tex[2] = {0, 0}, fbo[2] = {0, 0};
+    bool ready = false;
+    bool failed = false;
+    int64_t lastDiagFb = 0;
+    unsigned posts = 0;
+    int64_t statStart = 0;
+    unsigned statPosts = 0;
+} g_present;
+
+void presentState(const char* s) {
+    if (!g_present.statePath) return;
+    int fd = open(g_present.statePath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) return;
+    (void)!write(fd, s, strlen(s));
+    close(fd);
+}
+
+void presentListener() {
+    // AHardwareBuffer_recvHandleFromUnixSocket 為 API 29，dlopen 取，
+    // 宿主舊版沒有就 present 不啟用、舊路照常。
+    void* lib = dlopen("libandroid.so", RTLD_NOW);
+    using RecvFn = int (*)(int, void**);
+    using RelFn = void (*)(void*);
+    RecvFn recvFn = lib ? reinterpret_cast<RecvFn>(
+        dlsym(lib, "AHardwareBuffer_recvHandleFromUnixSocket")) : nullptr;
+    RelFn relFn = lib ? reinterpret_cast<RelFn>(
+        dlsym(lib, "AHardwareBuffer_release")) : nullptr;
+    if (!recvFn) { logf("present: 無 AHardwareBuffer recv，走舊路"); return; }
+    sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    if (strlen(g_present.socketPath) >= sizeof(addr.sun_path)) return;
+    strcpy(addr.sun_path, g_present.socketPath);
+    unlink(g_present.socketPath);
+    int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (server < 0 || bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(server, 4) != 0) {
+        logf("present: 監聽失敗 %s", strerror(errno));
+        return;
+    }
+    chmod(g_present.socketPath, 0666);
+    logf("present: 監聽 %s", g_present.socketPath);
+    for (;;) {
+        int fd = accept4(server, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) continue;
+        void* hb = nullptr;
+        int rc = recvFn(fd, &hb);
+        close(fd);
+        if (rc != 0 || !hb) { logf("present: recv handle 失敗 rc=%d", rc); continue; }
+        std::lock_guard<std::mutex> l(g_lock);
+        if (g_present.pendingCount >= 2) {
+            // 新一輪（切換客體/重開）：舊 pending 釋放，ready 失效重建。
+            for (int i = 0; i < 2; i++) {
+                if (g_present.pending[i] && relFn) relFn(g_present.pending[i]);
+                g_present.pending[i] = nullptr;
+            }
+            g_present.pendingCount = 0;
+            g_present.ready = false;
+            g_present.failed = false;
+        }
+        g_present.pending[g_present.pendingCount++] = hb;
+        logf("present: 收到 buffer %d/2", g_present.pendingCount);
+    }
+}
+
+/** 呼叫前持有 g_lock 且已 BindFb。把 pending buffers 建成 EGLImage FBO。 */
+bool presentSetup() {
+    if (g_present.ready) return true;
+    if (g_present.failed || g_present.pendingCount < 2) return false;
+    for (int i = 0; i < 2; i++) {
+        if (g_present.images[i] != EGL_NO_IMAGE_KHR) {
+            egl.eglDestroyImageKHR(g_dpy, g_present.images[i]);
+            g_present.images[i] = EGL_NO_IMAGE_KHR;
+        }
+        if (g_present.fbo[i]) { gl1.glDeleteFramebuffersOES(1, &g_present.fbo[i]); g_present.fbo[i] = 0; }
+        if (g_present.tex[i]) { gl1.glDeleteTextures(1, &g_present.tex[i]); g_present.tex[i] = 0; }
+        g_present.buffers[i] = g_present.pending[i];
+        // EGL_NATIVE_BUFFER_ANDROID = 0x3140
+        g_present.images[i] = egl.eglCreateImageKHR(
+            g_dpy, EGL_NO_CONTEXT, 0x3140, g_present.buffers[i], nullptr);
+        if (g_present.images[i] == EGL_NO_IMAGE_KHR) {
+            logf("present: eglCreateImageKHR 失敗 0x%x，走舊路", egl.eglGetError());
+            g_present.failed = true;
+            presentState("off eglimage\n");
+            return false;
+        }
+        gl1.glGenTextures(1, &g_present.tex[i]);
+        gl1.glBindTexture(GL_TEXTURE_2D, g_present.tex[i]);
+        gl1.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl1.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl1.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, g_present.images[i]);
+        gl1.glGenFramebuffersOES(1, &g_present.fbo[i]);
+        gl1.glBindFramebufferOES(GL_FRAMEBUFFER_OES, g_present.fbo[i]);
+        gl1.glFramebufferTexture2DOES(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES,
+                                      GL_TEXTURE_2D, g_present.tex[i], 0);
+        if (gl1.glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) != GL_FRAMEBUFFER_COMPLETE_OES ||
+            gl1.glGetError() != GL_NO_ERROR) {
+            logf("present: FBO 不完整，走舊路");
+            g_present.failed = true;
+            presentState("off fbo\n");
+            return false;
+        }
+    }
+    gl1.glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+    g_present.ready = true;
+    presentState("on\n");
+    logf("present: 直接呈現啟用 %dx%d", g_screen.width, g_screen.height);
+    return true;
+}
+
+/** 呼叫前持有 g_lock。blit cb 紋理到 present page，成功回 true。 */
+bool presentBlit(ColorBuffer& cb, uint32_t page) {
+    BindFb bind;
+    if (!bind.ok || !presentSetup()) return false;
+    int w = g_screen.width, h = g_screen.height;
+    gl1.glBindFramebufferOES(GL_FRAMEBUFFER_OES, g_present.fbo[page]);
+    gl1.glViewport(0, 0, w, h);
+    gl1.glBindTexture(GL_TEXTURE_2D, cb.tex);
+    gl1.glEnable(GL_TEXTURE_2D);
+    gl1.glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    static const GLfloat verts[] = {-1, -1, -1, 1, 1, -1, 1, 1};
+    static const GLfloat coords[] = {0, 1, 0, 0, 1, 1, 1, 0};
+    gl1.glClientActiveTexture(GL_TEXTURE0);
+    gl1.glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    gl1.glTexCoordPointer(2, GL_FLOAT, 0, coords);
+    gl1.glEnableClientState(GL_VERTEX_ARRAY);
+    gl1.glVertexPointer(2, GL_FLOAT, 0, verts);
+    gl1.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl1.glFinish();  // flip 前保證 GPU 寫完，app 讀到的不是半幀
+    GLenum e = gl1.glGetError();
+    gl1.glBindFramebufferOES(GL_FRAMEBUFFER_OES, 0);
+    if (e != GL_NO_ERROR) {
+        logf("present: blit err=0x%x，退回舊路", e);
+        g_present.failed = true;
+        g_present.ready = false;
+        presentState("off blit\n");
+        return false;
+    }
+    g_present.posts++;
+    int64_t now = nowNs();
+    if (!g_present.statStart) g_present.statStart = now;
+    g_present.statPosts++;
+    if (now - g_present.statStart >= 5000000000LL) {
+        logf("present: %.1f fps（%u 幀/5s）",
+             g_present.statPosts * 1e9 / double(now - g_present.statStart),
+             g_present.statPosts);
+        g_present.statStart = now;
+        g_present.statPosts = 0;
+    }
+    return true;
+}
+
 /** 呼叫前必須持有 g_lock。 */
 void postColorBuffer(ColorBuffer& cb) {
     int w = g_screen.width, h = g_screen.height;
+    uint32_t presentPage = (g_screen.seq + 1) & 1;
+    if (g_present.socketPath && presentBlit(cb, presentPage)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        g_screen.flip[1] = presentPage;
+        g_screen.flip[3] = 2;
+        __atomic_store_n(&g_screen.flip[2], ++g_screen.seq, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_screen.flip[0], FLIP_MAGIC, __ATOMIC_RELEASE);
+        // 診斷截圖後備：每秒 readback 一幀進 fb（不動 flip）。
+        int64_t now = nowNs();
+        if (now - g_present.lastDiagFb < 1000000000LL) return;
+        g_present.lastDiagFb = now;
+    }
     g_screen.rgba.resize(static_cast<size_t>(w) * h * 4);
     {
         BindFb bind;
@@ -492,11 +670,13 @@ void postColorBuffer(ColorBuffer& cb) {
     for (int i = 0, n = w * h; i < n; i++, in += 4) {
         out[i] = static_cast<uint16_t>(((in[0] & 0xf8) << 8) | ((in[1] & 0xfc) << 3) | (in[2] >> 3));
     }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    g_screen.flip[1] = page;
-    g_screen.flip[3] = 2;
-    __atomic_store_n(&g_screen.flip[2], ++g_screen.seq, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_screen.flip[0], FLIP_MAGIC, __ATOMIC_RELEASE);
+    if (!g_present.ready) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        g_screen.flip[1] = page;
+        g_screen.flip[3] = 2;
+        __atomic_store_n(&g_screen.flip[2], ++g_screen.seq, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_screen.flip[0], FLIP_MAGIC, __ATOMIC_RELEASE);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,6 +1561,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--height")) g_screen.height = atoi(next());
         else if (!strcmp(argv[i], "--fps")) g_screen.fps = atoi(next());
         else if (!strcmp(argv[i], "--dpi")) g_screen.dpi = atoi(next());
+        else if (!strcmp(argv[i], "--present")) g_present.socketPath = next();
+        else if (!strcmp(argv[i], "--present-state")) g_present.statePath = next();
         else if (!strcmp(argv[i], "-v")) g_verbose = true;
     }
     if (!socketPath || !fbPath || !flipPath || g_screen.width <= 0 || g_screen.height <= 0 || g_screen.fps <= 0) {
@@ -1405,6 +1587,7 @@ int main(int argc, char** argv) {
         logf("無法對應 framebuffer");
         return 1;
     }
+    if (g_present.socketPath) std::thread(presentListener).detach();
     int server = listenUnix(socketPath);
     if (server < 0) {
         logf("無法監聽 %s: %s", socketPath, strerror(errno));

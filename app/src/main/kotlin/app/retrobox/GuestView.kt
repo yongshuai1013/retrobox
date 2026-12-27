@@ -5,7 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.hardware.HardwareBuffer
+import android.os.Build
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -138,6 +141,17 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
 
         private var bitmap = Bitmap.createBitmap(guestW, guestH, Bitmap.Config.RGB_565)
         private var pixels = ByteBuffer.allocateDirect(guestW * guestH * 2).order(ByteOrder.nativeOrder())
+        // GPU 直接呈現：兩支 HardwareBuffer，rbgl blit 進來，
+        // wrapHardwareBuffer 零拷貝呈現；present.state=on 才用，
+        // 否則舊 framebuffer/Bitmap 路（開關關閉/失敗自動退回）。
+        private var presentBitmaps: Array<Bitmap>? = null
+        private var presentBuffers: Array<HardwareBuffer>? = null
+        private var presentOn = false
+        private var presentSeq = -1
+        private var presentPage = 0
+        private var lastPresentCheck = 0L
+        private var presentFrames = 0
+        private var presentStatStart = 0L
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.LTGRAY
@@ -180,10 +194,48 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
                         source = FrameSource(paths.framebuffer, paths.flip, guestW, guestH, bpp)
                         generation = guest.generation
                         haveFrame = false
+                        setupPresent(paths.run.path)
                     }
                     var draw = dirty
                     dirty = false
-                    if (state == Guest.State.RUNNING && source != null && source.poll(pixels, force = draw)) {
+                    if (state == Guest.State.RUNNING && presentBitmaps != null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastPresentCheck > 500) {
+                            lastPresentCheck = now
+                            presentOn = runCatching {
+                                File(guest.paths.run, "present.state").readText().startsWith("on")
+                            }.getOrDefault(false)
+                        }
+                        if (presentOn) {
+                            val flip = runCatching {
+                                java.io.RandomAccessFile(guest.paths.flip, "r").use { f ->
+                                    val b = ByteArray(16); f.readFully(b)
+                                    val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+                                    bb.getInt(4) to bb.getInt(8)
+                                }
+                            }.getOrNull()
+                            if (flip != null && flip.second != presentSeq) {
+                                presentPage = flip.first and 1
+                                presentSeq = flip.second
+                                haveFrame = true
+                                draw = true
+                                presentFrames++
+                                if (presentStatStart == 0L) presentStatStart = now
+                                if (now - presentStatStart >= 5000) {
+                                    val fps = presentFrames * 1000.0 / (now - presentStatStart)
+                                    runCatching {
+                                        File(guest.paths.run, "present.log").appendText(
+                                            "present fps=%.1f frames=%d\n".format(fps, presentFrames))
+                                    }
+                                    presentFrames = 0
+                                    presentStatStart = now
+                                }
+                            }
+                        }
+                    }
+                    if (state == Guest.State.RUNNING && source != null &&
+                        !(presentOn && presentBitmaps != null) &&
+                        source.poll(pixels, force = draw)) {
                         bitmap.copyPixelsFromBuffer(pixels)
                         haveFrame = true
                         draw = true
@@ -196,13 +248,47 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
             }
         }
 
+        private fun setupPresent(runDir: String) {
+            presentBitmaps = null
+            presentOn = false
+            presentSeq = -1
+            val sdk = guest.info?.sdk ?: 0
+            if (guest.recoveryMode || sdk !in 14..19 ||
+                Build.VERSION.SDK_INT < 29 || !PresentBridge.available() ||
+                !Guests.gpuPresent(context, guest)) return
+            runCatching {
+                val buffers = Array(2) {
+                    HardwareBuffer.create(
+                        guestW, guestH, PixelFormat.RGBA_8888, 1,
+                        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
+                            HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or
+                            HardwareBuffer.USAGE_COMPOSER_OVERLAY)
+                }
+                val bitmaps = Array(2) { Bitmap.wrapHardwareBuffer(buffers[it], null) }
+                if (bitmaps.any { it == null }) return
+                presentBuffers = buffers
+                @Suppress("UNCHECKED_CAST")
+                presentBitmaps = bitmaps as Array<Bitmap>
+                val socket = File(runDir, "present.sock").path
+                Thread {
+                    // rbgl 可能還沒起 listener，重試送兩支 buffer。
+                    for (buffer in buffers) {
+                        for (attempt in 0 until 50) {
+                            if (PresentBridge.send(socket, buffer)) break
+                            Thread.sleep(200)
+                        }
+                    }
+                }.apply { isDaemon = true; name = "present-send"; start() }
+            }
+        }
+
         private fun render(frame: Boolean, screenOn: Boolean) {
             // SurfaceHolder.lockHardwareCanvas() 要 API 26；Surface 的版本 API 23 就有。
             val canvas: Canvas = surface.surface.lockHardwareCanvas() ?: return
             try {
                 canvas.drawColor(Color.BLACK)
                 if (frame && screenOn) {
-                    canvas.drawBitmap(bitmap, null, area, paint)
+                    canvas.drawBitmap(if (presentOn) presentBitmaps?.get(presentPage) ?: bitmap else bitmap, null, area, paint)
                 } else {
                     val message = context.getString(
                         when {

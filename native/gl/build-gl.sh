@@ -118,4 +118,8 @@ mkdir -p "$HOST_OUT"
     "$HERE/aosp/dec/GL2Decoder.cpp" "$GEN"/dec_*/*_dec.cpp "$GEN"/dec_*/*_server_context.cpp \
     -ldl -llog -o "$HOST_OUT/librbgl.so"
 "$BIN/llvm-strip" "$HOST_OUT/librbgl.so"
+# GPU 直接呈現橋（app 行程 JNI，API 29+ HardwareBuffer handle 傳送）
+"$BIN/aarch64-linux-android29-clang++" -O2 -std=c++17 -fPIC -shared -w \
+    "$HERE/host/rbpresent.cpp" -landroid -o "$HOST_OUT/librbpresent.so"
+"$BIN/llvm-strip" "$HOST_OUT/librbpresent.so"
 ls -l "$OUT" "$HOST_OUT/librbgl.so"

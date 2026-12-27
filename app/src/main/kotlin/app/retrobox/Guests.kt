@@ -96,6 +96,13 @@ object Guests {
 
     fun gpuEnabled(context: Context) = prefs(context).getBoolean("gpu", true)
 
+    /** GPU 直接呈現（每客體開關，預設開；關閉走舊 readback 路）。 */
+    fun gpuPresent(context: Context, guest: Guest) =
+        prefs(context).getBoolean("gpu_present_" + guest.id, true)
+
+    fun setGpuPresent(context: Context, guest: Guest, on: Boolean) =
+        prefs(context).edit().putBoolean("gpu_present_" + guest.id, on).apply()
+
     fun setGpuEnabled(context: Context, on: Boolean) = prefs(context).edit().putBoolean("gpu", on).apply()
 
     fun networkAllowed(context: Context) = prefs(context).getBoolean("network", true)

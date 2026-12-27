@@ -51,6 +51,15 @@ class GuestSettingsActivity : Activity() {
             setOnCheckedChangeListener { _, on -> Guests.setNativeMode(guest, on) }
         }, row(0))
         column.addView(note(R.string.native_mode_note), row(4))
+        column.addView(Switch(this).apply {
+            setText(R.string.gpu_present)
+            textSize = 16f
+            isChecked = Guests.gpuPresent(this@GuestSettingsActivity, guest)
+            setOnCheckedChangeListener { _, on ->
+                Guests.setGpuPresent(this@GuestSettingsActivity, guest, on)
+            }
+        }, row(16))
+        column.addView(note(R.string.gpu_present_note), row(4))
         column.addView(TextView(this).apply {
             setText(R.string.recovery_section)
             textSize = 16f

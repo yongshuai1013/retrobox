@@ -37,6 +37,9 @@ data class RunConfig(
     val nativeMode: Boolean = false,
     /** 恢復模式：換 recovery 樹拉它的 /init，一律走 QEMU（原生路缺假 fb）。 */
     val recoveryMode: Boolean = false,
+    /** GPU 直接呈現（4.x 客體）：rbgl blit 到宿主 HardwareBuffer，
+     *  跳過 readback/RGB565/framebuffer/Bitmap；關閉走舊路。 */
+    val gpuPresent: Boolean = true,
 )
 
 enum class StopReason { REQUESTED, GUEST_POWER_OFF, GUEST_REBOOT, CRASHED }
@@ -423,6 +426,10 @@ class GuestRunner(
             "--flip", paths.flip.path, "--width", info.width.toString(), "--height", info.height.toString(),
             "--fps", config.fps.toString(), "--dpi", info.density.toString(),
         )
+        if (config.gpuPresent && info.sdk in 14..19) {
+            args.add("--present"); args.add(File(paths.run, "present.sock").path)
+            args.add("--present-state"); args.add(File(paths.run, "present.state").path)
+        }
         if (config.verbose) args.add("-v")
         val p = try {
             ProcessBuilder(args).start()
