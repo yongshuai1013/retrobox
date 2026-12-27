@@ -27,12 +27,33 @@ object InputEvents {
     private const val ABS_MT_POSITION_Y = 0x36
     private const val ABS_MT_TRACKING_ID = 0x39
     private const val ABS_MT_PRESSURE = 0x3a
+    private const val ABS_X = 0x00
+    private const val ABS_Y = 0x01
+    private const val ABS_PRESSURE = 0x18
 
     data class Pointer(val id: Int, val x: Int, val y: Int)
 
-    /** 目前所有按著的手指；空清單代表全部放開。[timeNanos] 為單調時鐘。 */
-    fun touchFrame(pointers: List<Pointer>, timeNanos: Long, eventBytes: Int = 16): ByteArray {
+    /**
+     * 目前所有按著的手指；空清單代表全部放開。[timeNanos] 為單調時鐘。
+     * [singleTouch] 給 Android 1.6 以前（sdk<=4）：那代 EventHub 不認
+     * ABS_MT_*，裝置會被判成鍵盤（classes=0x1），觸控全死（1.1 diag
+     * 20261227-1128）。單指形狀 ABS_X/ABS_Y+BTN_TOUCH，引擎端靠
+     * GUEST_INPUT_ST=1 宣告同一形狀，兩邊必須一起切。
+     */
+    fun touchFrame(pointers: List<Pointer>, timeNanos: Long, eventBytes: Int = 16,
+                   singleTouch: Boolean = false): ByteArray {
         val ev = ArrayList<Triple<Int, Int, Int>>()
+        if (singleTouch) {
+            val p = pointers.firstOrNull()
+            if (p != null) {
+                ev.add(Triple(EV_ABS, ABS_X, p.x))
+                ev.add(Triple(EV_ABS, ABS_Y, p.y))
+                ev.add(Triple(EV_ABS, ABS_PRESSURE, 50))
+            }
+            ev.add(Triple(EV_KEY, BTN_TOUCH, if (p == null) 0 else 1))
+            ev.add(Triple(EV_SYN, SYN_REPORT, 0))
+            return encode(ev, timeNanos, eventBytes)
+        }
         for (p in pointers) {
             ev.add(Triple(EV_ABS, ABS_MT_TRACKING_ID, p.id and 31))
             ev.add(Triple(EV_ABS, ABS_MT_POSITION_X, p.x))

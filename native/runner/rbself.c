@@ -260,6 +260,67 @@ static uintptr_t rb_last_tpidr;
 static int rb_last_tpidr_pid;
 static int rb_tls_log_count;
 
+/* Exec supervisor stub.  Fork-on-exec makes the new program a child
+ * of the pid init/zygote recorded; if that pid exits at once, init
+ * sees every service die instantly (8.0: 105x "exited with status
+ * 0", critical servicemanager 4x -> panic, Build #40).  So the
+ * parent stays alive as a stub mirroring the real child's lifetime
+ * and death: wait for it, forward terminating signals init sends
+ * to the recorded pid, then die the same way (same exit code, or
+ * same signal).  Runs after sigreturn on a fresh stack with host
+ * TLS -- never inside the SIGSYS handler, whose handler-stack lock
+ * and altstack must be released first. */
+static volatile int rb_sup_child;
+static void rb_sup_forward(int sig)
+{
+    if (rb_sup_child > 0)
+        HOST_CALL(129 /* kill */, rb_sup_child, sig, 0, 0, 0, 0);
+}
+static void __attribute__((used, noreturn)) rb_exec_supervise(long child)
+{
+    static const int fwd[] = { SIGHUP, SIGINT, SIGQUIT, SIGUSR1,
+                               SIGUSR2, SIGPIPE, SIGALRM, SIGTERM };
+    rb_sup_child = (int)child;
+    for (unsigned i = 0; i < sizeof(fwd) / sizeof(fwd[0]); i++) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = rb_sup_forward;
+        sigemptyset(&sa.sa_mask);
+        sigaction(fwd[i], &sa, NULL);
+    }
+    for (;;) {
+        int status = 0;
+        long w = HOST_CALL(260 /* wait4 */, child, (long)&status, 0, 0, 0, 0);
+        if (w == child) {
+            if ((status & 0x7f) == 0) {
+                rb_log("exec supervisor: child %ld exited %d; stub exits same",
+                       child, (status >> 8) & 0xff);
+                HOST_CALL(__NR_exit_group, (status >> 8) & 0xff, 0, 0, 0, 0, 0);
+            }
+            int sig = status & 0x7f;
+            rb_log("exec supervisor: child %ld killed by signal %d; stub re-raises",
+                   child, sig);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = SIG_DFL;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sig, &sa, NULL);
+            sigset_t set;
+            sigemptyset(&set);
+            sigaddset(&set, sig);
+            sigprocmask(SIG_UNBLOCK, &set, NULL);
+            HOST_CALL(129 /* kill */, HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+                      sig, 0, 0, 0, 0);
+            HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
+        }
+        if (w != -EINTR) {
+            rb_log("exec supervisor: wait4 child %ld -> %ld; stub exits 70",
+                   child, w);
+            HOST_CALL(__NR_exit_group, 70, 0, 0, 0, 0, 0);
+        }
+    }
+}
+
 static const char *rb_tpidr_class(uintptr_t t)
 {
     if (!t) return "zero";
@@ -3189,15 +3250,22 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             goto done;         /* sigreturn in the child */
         }
         if (pid > 0) {
-            /* parent thread: the child is the new program now.
-             * Log it: if this was the monitored /init self-exec
-             * (first->second stage), the host sees "init exit(0)"
-             * while the real init continues as the orphan child —
-             * indistinguishable from a clean return without this. */
-            rb_log("execve %s forked child pid=%ld; parent pid=%d exiting(0)",
+            /* Parent: stay as supervisor stub (see rb_exec_supervise).
+             * The pid init/zygote recorded is this one, so its
+             * lifetime and death must mirror the real child's --
+             * exiting(0) here made 8.0 init restart every service
+             * four times and panic on critical servicemanager.
+             * Redirect the trapped context to the stub on a fresh
+             * stack with host TLS; goto done releases the handler
+             * stack lock via the trampoline first. */
+            rb_log("execve %s forked child pid=%ld; parent pid=%d supervising",
                    ag, pid, (int)getpid());
-            HOST_CALL(__NR_exit, 0, 0, 0, 0, 0, 0);
-            _exit(70);
+            memset(r, 0, 31 * sizeof(greg_t));
+            r[0] = (greg_t)pid;
+            uc->uc_mcontext.pc = (greg_t)(uintptr_t)rb_exec_supervise;
+            uc->uc_mcontext.sp = rb_new_stack();
+            saved_tpidr = rb_host_tpidr;
+            goto done;
         }
         if (!rb_load_program(hpath, &img)) { res = -ENOEXEC; break; }
         rb_remember_argv(argc, hargv);

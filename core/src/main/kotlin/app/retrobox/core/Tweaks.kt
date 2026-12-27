@@ -256,6 +256,10 @@ object Tweaks {
         val nodes = linkedMapOf(
             "$ps/ac/type" to "Mains\n",
             "$ps/ac/online" to "1\n",
+            // Android 1.1 BatteryService 讀 usb/online（不是 ac/online），
+            // 缺了就 Could not open、狀態列電池變問號（diag 20261227-1128）。
+            "$ps/usb/type" to "USB\n",
+            "$ps/usb/online" to "0\n",
             "$ps/battery/type" to "Battery\n",
             "$ps/battery/status" to "Charging\n",
             "$ps/battery/health" to "Good\n",

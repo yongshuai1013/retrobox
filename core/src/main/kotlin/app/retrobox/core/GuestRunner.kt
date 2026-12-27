@@ -440,6 +440,12 @@ class GuestRunner(
             env["HOME"] = "/"
         }
         env.putAll(config.extraEnv)
+        // Android 1.6 以前 EventHub 不認 ABS_MT_*（裝置判成鍵盤、
+        // classes=0x1，1.1 diag 20261227-1128）：引擎宣告單指
+        // ABS_X/ABS_Y，宿主 InputEvents 同步送單指形狀（GuestView
+        // 以 sdk<=4 切換）。recovery 的 TWRP 吃 MT 形狀，不切。
+        // 放在 extraEnv 之後強制寫回，宣告與事件形狀必須一致。
+        env["GUEST_INPUT_ST"] = if (info.sdk <= 4 && !config.recoveryMode) "1" else "0"
         // fb 格式必須與畫面端（GuestView）與 fb0 檔案大小（prepareRuntime）
         // 三邊一致：recovery 的 TWRP/minui 只在 32bpp 活（AE 形狀），系統路
         // 固定 RGB565。profile／extraEnv 若帶了 GUEST_FB_BPP 會把這格蓋掉、

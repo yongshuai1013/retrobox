@@ -98,7 +98,8 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
                 pointers.add(InputEvents.Pointer(event.getPointerId(i), x, y))
             }
         }
-        guest.sendInput(InputEvents.touchFrame(pointers, System.nanoTime(), evBytes))
+        guest.sendInput(InputEvents.touchFrame(pointers, System.nanoTime(), evBytes,
+            singleTouch = (info?.sdk ?: 99) <= 4 && !guest.recoveryMode))
         return true
     }
 
