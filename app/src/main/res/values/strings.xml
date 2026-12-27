@@ -30,10 +30,6 @@
     <string name="recovery_section">恢復模式</string>
     <string name="recovery_note">以 recovery 開機。App 不內建 recovery／TWRP 映像：請自己下載與客體位元數一致的 recovery.img 上載（或匯入含 recovery.img 的韌體）。客體必須關機，上載後從系統卡片「更多」選單的「恢復模式」進入。段 0 先判畫面與觸控，掛載分區尚未接通。</string>
     <string name="recovery_present_kind">目前 recovery 映像：%1$s（%2$s）</string>
-    <string name="recovery_kind_stock">原廠</string>
-    <string name="recovery_kind_twrp">TWRP</string>
-    <string name="recovery_kind_third">第三方</string>
-    <string name="recovery_kind_unknown">第三方/未知</string>
     <string name="recovery_source_firmware">韌體匯入</string>
     <string name="recovery_source_upload">用戶上載</string>
     <string name="recovery_source_unknown">來源未知</string>

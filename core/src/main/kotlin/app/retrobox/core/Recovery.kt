@@ -19,17 +19,16 @@ object Recovery {
      * （32 位元 ARM／64 位元 AArch64），不一致誠實報錯、不動舊樹。
      * 成功後映像本體存到客體目錄 recovery.img，供日後重建與辨識來源。
      */
-    enum class Kind { STOCK, TWRP, THIRD_PARTY, UNKNOWN }
     enum class Source { FIRMWARE, UPLOAD, UNKNOWN }
 
     /**
-     * 判 recovery 種類與來源，供客體設定顯示（不只寫「已上載」）。
-     * 來源靠 install 時寫的 recovery.source 標記（韌體匯入／用戶上載）；
-     * 種類靠映像特徵：twres/twrp.fstab/ro.twrp.* 是 TWRP，OrangeFox/
-     * PitchBlack/CWM 等第三方特徵歸第三方，韌體匯入且無第三方特徵
-     * 歸原廠；判不出寫第三方/未知，不冒充原廠。
+     * 識別 recovery 實際名稱與來源，供客體設定顯示（不只寫「已上載」、
+     * 不填「第三方」泛稱）：解 ramdisk 特徵直接識別——twres/twrp.fstab/
+     * ro.twrp.* 是 TWRP，OrangeFox/PitchBlack/CWM/SHRP/Lineage 各認
+     * 自己的特徵與 prop，recovery.fstab＋res 且無上述特徵是原廠；
+     * 判不出才「未知」，不冒充。來源靠 install 寫的 recovery.source。
      */
-    fun classify(paths: GuestPaths): Pair<Kind, Source> {
+    fun classify(paths: GuestPaths): Pair<String, Source> {
         val tree = paths.recovery
         val source = when (runCatching {
             File(paths.root, "recovery.source").readText().trim()
@@ -42,21 +41,19 @@ object Recovery {
         val props = listOf("prop.default", "default.prop", "system/build.prop")
             .map { File(tree, it) }.filter { it.isFile }
             .joinToString("\n") { runCatching { it.readText() }.getOrDefault("") }
-        val thirdParty = has("twres", "res/twres") &&
-            (props.contains("orangefox", true) || props.contains("pitchblack", true) ||
-             has("sbin/foxstart.sh", "etc/orangefox.fstab")) ||
-            props.contains("clockworkmod", true) || has("sbin/nandroid") ||
-            props.contains("ro.lineage", true)
-        val kind = when {
-            thirdParty -> Kind.THIRD_PARTY
-            has("twres", "etc/twrp.fstab", "system/twres") ||
-                props.contains("ro.twrp.") -> Kind.TWRP
-            source == Source.FIRMWARE -> Kind.STOCK
-            has("etc/recovery.fstab", "res/images", "system/bin/recovery",
-                "sbin/recovery") && source == Source.UPLOAD -> Kind.UNKNOWN
-            else -> Kind.UNKNOWN
+        fun propHas(s: String) = props.contains(s, ignoreCase = true)
+        val name = when {
+            propHas("orangefox") || has("sbin/foxstart.sh", "etc/orangefox.fstab") -> "OrangeFox"
+            propHas("pitchblack") || propHas("pbrp") -> "PitchBlack"
+            propHas("shrp") || has("sbin/shrp") -> "SHRP"
+            propHas("clockworkmod") || has("sbin/nandroid") -> "CWM"
+            propHas("ro.lineage") || propHas("lineageos") -> "Lineage Recovery"
+            has("twres", "etc/twrp.fstab", "system/twres") || propHas("ro.twrp.") -> "TWRP"
+            has("etc/recovery.fstab") && has("res/images", "res") -> "原廠"
+            source == Source.FIRMWARE -> "原廠"
+            else -> "未知"
         }
-        return kind to source
+        return name to source
     }
 
     fun install(paths: GuestPaths, sys: Sys, image: ByteArray, guest64Bit: Boolean? = null,
