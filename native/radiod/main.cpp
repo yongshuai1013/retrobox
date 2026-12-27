@@ -191,6 +191,7 @@ int main(int argc, char** argv) {
         else if (a == "--ril" && i + 1 < argc) radio.cfg.ril = atoi(argv[++i]);
         else if (a == "--plmn" && i + 1 < argc) radio.cfg.plmn = argv[++i];
         else if (a == "--wpa" && i + 1 < argc) radio.cfg.wpaSocket = argv[++i];
+        else if (a == "--operator-fields" && i + 1 < argc) radio.cfg.operatorFields = atoi(argv[++i]);
         else {
             fprintf(stderr, "用法：radiod [-v] --tree <dir> --run <dir> --bdaddr <addr> [--ril N] [--plmn MCCMNC] [--wpa 名稱]\n");
             return 2;

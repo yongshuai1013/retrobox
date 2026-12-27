@@ -119,6 +119,11 @@ class BootProfile private constructor(
         if (!it.matches(Regex("\\d{5,6}"))) throw ProfileException("$id：telephony.plmn 應為 5 或 6 位數字（寫的是 $it）")
     }
 
+    /** QUERY_AVAILABLE_NETWORKS 每 operator 的字串欄數；AOSP 4、HTC 5。 */
+    val availableNetworkFields: Int get() = (int("telephony.available-networks-fields") ?: 4).also {
+        if (it != 4 && it != 5) throw ProfileException("$id：telephony.available-networks-fields 只能是 4 或 5（寫的是 $it）")
+    }
+
     /** 加進 apns-conf.xml 的測試 APN；`@MCC@`、`@MNC@` 換成 [plmn] 的內容。 */
     val apn: String? get() = values["telephony.apn"]?.trim()?.takeIf { it.isNotEmpty() }
         ?.replace("@MCC@", plmn.take(3))?.replace("@MNC@", plmn.drop(3))

@@ -77,12 +77,13 @@ END
 # dbus 服務若定義在 herring rc 就整格斷。照 AOSP 形狀補定義。
 init += <<END
 
+on boot
+    start dbus
+
 service dbus /system/bin/dbus-daemon --system --nofork
     socket dbus stream 660 bluetooth bluetooth
     user bluetooth
     group bluetooth net_bt_admin
-    disabled
-    oneshot
 END
 
 [telephony]

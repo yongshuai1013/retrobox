@@ -348,6 +348,7 @@ static const unsigned in_keys[] = {
     KEY_VOLUMEDOWN,    /* 114 */
     KEY_VOLUMEUP,      /* 115 */
     KEY_POWER,         /* 116 */
+    143,               /* 假喚醒鍵（keylayout UNKNOWN WAKE_DROPPED） */
 };
 
 /* Ответ на EVIOCG* — 1, если обработали. arg — ГОСТЕВОЙ адрес. */

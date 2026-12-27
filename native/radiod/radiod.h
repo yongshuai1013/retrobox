@@ -59,6 +59,7 @@ struct Config {
     int ril = 0;                       // RIL 協定版本；0 = 不扮演數據機
     std::string plmn = "00101";        // 測試 SIM 的 MCC+MNC
     std::string wpaSocket = "wpa_eth0";  // wpa_ctrl 連到的 /dev/socket/<名稱>
+    int operatorFields = 4;              // QUERY_AVAILABLE_NETWORKS 每 operator 欄數（HTC 5、其餘 4）
 };
 
 /** 主機（手機）回報的網路狀態。 */

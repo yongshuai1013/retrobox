@@ -336,7 +336,7 @@ class GuestRunner(
             exe.path, "--tree", paths.tree.path, "--run", paths.run.path, "--bdaddr", bluetoothAddress(),
             "--wpa", profile.wpaSocket,
         )
-        profile.rilVersion?.let { args.addAll(listOf("--ril", it.toString(), "--plmn", profile.plmn)) }
+        profile.rilVersion?.let { args.addAll(listOf("--ril", it.toString(), "--plmn", profile.plmn, "--operator-fields", profile.availableNetworkFields.toString())) }
         if (config.verbose) args.add("-v")
         val p = ProcessBuilder(args).start()
         pump(p.errorStream, File(paths.run, "radiod.log"))

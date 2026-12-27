@@ -83,7 +83,7 @@ emul "$OUT/gralloc.retrobox.so" "-DLOG_TAG=\"gralloc_rbgl\"" "$A/gralloc.cpp"
 # 未解析符號執行時由客體的 libcrypto 解析。
 echo 'void rb_crypto_stub(void) {}' | $CC -shared -fPIC -x c - \
     -Wl,-soname,libcrypto.so -o "$O/libcrypto.so"
-$CC -O2 -fPIC -shared -Wall \
+$CC -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -fPIC -shared -Wall \
     -Wl,--hash-style=sysv -Wl,--allow-shlib-undefined \
     -Wl,-z,max-page-size=4096 -Wl,-soname,keystore.retrobox.so \
     -o "$OUT/keystore.retrobox.so" \
@@ -91,7 +91,7 @@ $CC -O2 -fPIC -shared -Wall \
 # 假 sensors HAL（HTC 1.6 用，見 native/sensors/）：原廠
 # sensors.bahamas.so 被 keep-hal 清掉後 SensorService 載不到模組，
 # system_server signal 11 重拉。只用舊 bionic 符號。
-$CC -O2 -fPIC -shared -Wall \
+$CC -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -fPIC -shared -Wall \
     -Wl,--hash-style=sysv -Wl,--no-undefined \
     -Wl,-z,max-page-size=4096 -Wl,-soname,sensors.retrobox.so \
     -o "$OUT/sensors.retrobox.so" \
@@ -102,7 +102,7 @@ $CC -O2 -fPIC -shared -Wall \
 # referencing either is a dlopen failure on old guests (Build #20
 # wallpaper crash handler broke 2.3+4.4 SF exactly this way).
 for f in "$OUT"/*.so; do
-    if "$BIN/llvm-nm" -D --undefined-only "$f" | grep -Ew 'signal|sigemptyset|sigfillset|sigaddset|sigdelset|sigismember|__libc_current_sigrtmin|__libc_current_sigrtmax|__[a-z_]+_chk'; then
+    if "$BIN/llvm-nm" -D --undefined-only "$f" | grep -Ew 'signal|sigemptyset|sigfillset|sigaddset|sigdelset|sigismember|__libc_current_sigrtmin|__libc_current_sigrtmax|__[A-Za-z0-9_]+_chk'; then
         echo "old-bionic-missing symbol in $f"; exit 1
     fi
 done

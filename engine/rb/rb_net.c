@@ -996,7 +996,11 @@ abi_long rb_module_insert(void)
     cur = slurp(list);
     tag = g_strdup_printf("%s ", name);
     if (cur && (g_str_has_prefix(cur, tag) || strstr(cur, tag))) {
-        return -TARGET_EEXIST;
+        /* 冪等：已載入即成功。Samsung libhardware_legacy 無
+         * is_loaded 守衛，EEXIST 會被當致命錯誤、Wi-Fi 進
+         * Error（diag 20261227-1949）。假驅動的期望終態
+         * （模組在 /proc/modules 裡）已經成立。 */
+        return 0;
     }
     next = g_strdup_printf("%s%s 424000 0 - Live 0x00000000\n",
                            cur ? cur : "", name);

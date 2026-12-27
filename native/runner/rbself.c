@@ -5484,7 +5484,12 @@ static int rb_install_filter(void)
      * exec: LD ip_lo; JGE RB_EXEC_HI -> allow; JGE RB_EXEC_LO -> trap; JA allow; RET TRAP; JA allow;
      * allow: RET ALLOW */
     int n = sizeof(rb_trapped) / sizeof(rb_trapped[0]);
-    int T = 1 + n + 1;
+    /* 每號 JEQ+JA 一對：classic BPF 的 jt/jf 是 __u8，偏移上限
+     * 255；舊形狀單 JEQ 直跳 trapcheck，n=258 時前三條 jt
+     * 截斷、openat/newfstatat 靜默變 ALLOW 不翻譯路徑，init
+     * 早期 exit_group(1)（Build #66）。JA 偏移在 32 位元 k
+     * 欄位、不受限。 */
+    int T = 1 + 2 * n + 1;
     int ALLOW = T + 12;
     int total = T + 13;
     struct sock_filter *f = calloc(total, sizeof(*f));
@@ -5499,10 +5504,11 @@ static int rb_install_filter(void)
 #define F_RET(v) (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (v))
     f[0] = F_LD(offsetof(struct seccomp_data, nr));
     for (i = 0; i < n; i++) {
-        int idx = 1 + i;
-        f[idx] = F_JEQ(rb_trapped[i], T - idx - 1, 0);
+        int idx = 1 + 2 * i;
+        f[idx] = F_JEQ(rb_trapped[i], 0, 1);
+        f[idx + 1] = F_JA(T - (idx + 1) - 1);
     }
-    f[1 + n] = F_JA(ALLOW - (1 + n) - 1);
+    f[1 + 2 * n] = F_JA(ALLOW - (1 + 2 * n) - 1);
     f[T + 0] = F_LD(offsetof(struct seccomp_data, instruction_pointer) + 4);
     f[T + 1] = F_JEQ((unsigned int)(GUEST_BASE >> 32), 2, 0);          /* -> T+4 window */
     f[T + 2] = F_JEQ(0, 4, 0);                                          /* -> T+7 exec */
@@ -5784,7 +5790,7 @@ static void rb_install_fault_logger(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = rb_fault;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; /* 巢狀 SIGSYS 要進得來入誌，否則 force-kill 159 無誌 */
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);

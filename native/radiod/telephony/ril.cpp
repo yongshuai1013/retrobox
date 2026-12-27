@@ -235,6 +235,8 @@ void Ril::injectSms(const std::string& from, const std::string& text) {
         } else { ud.push_back(cp >> 8); ud.push_back(cp & 0xFF); }
     }
     std::vector<uint8_t> pdu;
+    pdu.push_back(0x00); // SMSC 長度 0：parsePdu 先讀此欄，a[0]=null 不能省
+                         // （缺此 byte 全欄錯位，diag 20261227-1948）
     pdu.push_back(0x04); // FO: SMS-DELIVER
     pdu.push_back((uint8_t)digits.size());
     pdu.push_back(0x91); // international
@@ -301,10 +303,14 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
             out.ints({0});
             break;
         case QUERY_AVAILABLE_NETWORKS:
-            // 每個 operator 五欄（long/short/numeric/status/RAT）：
-            // HTC 1.6 RILJ 要求字串數是 5 的倍數，回四欄被判
-            // invalid response、網路選擇報錯（diag 20261227-1435）。
-            out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current", "UMTS"});
+            // 每個 operator 的欄數由 profile 決定：HTC RILJ 要五欄
+            // （long/short/numeric/status/RAT，diag 20261227-1435），
+            // AOSP/Samsung 要四欄（diag 20261227-1950）；兩者 ril
+            // 同版分不開，只能靠 profile 傳 operatorFields。
+            if (r_.cfg.operatorFields == 5)
+                out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current", "UMTS"});
+            else
+                out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current"});
             break;
         case OEM_HOOK_STRINGS:
             // HTC phone 反覆送 OEM hook 字串（diag 20261227-1309 全場

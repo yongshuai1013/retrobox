@@ -29,7 +29,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/socket.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <errno.h>
 
 struct hw_module_t;
@@ -257,17 +257,15 @@ static int rb_poll(sensors_data_device_t *dev, sensors_data_t *data)
     struct timespec ts;
     if (!d || !data) return -22;
     for (;;) {
-        fd_set rf;
-        struct timeval tv;
+        /* poll 不用 select：API21 頭檔把 FD_SET 展開成
+         * __FD_SET_chk，Donut libc 沒有、dlopen 直接失敗
+         * （diag 20261227-1943）。 */
+        struct pollfd pfd;
         int delay = d->delay_ms > 0 ? d->delay_ms : 200;
-        int maxfd = d->fd;
         int r;
-        FD_ZERO(&rf);
-        if (d->fd >= 0) FD_SET(d->fd, &rf);
-        tv.tv_sec = delay / 1000;
-        tv.tv_usec = (delay % 1000) * 1000;
-        r = select(maxfd + 1, d->fd >= 0 ? &rf : NULL, NULL, NULL, &tv);
-        if (r > 0 && d->fd >= 0 && FD_ISSET(d->fd, &rf)) {
+        pfd.fd = d->fd; pfd.events = POLLIN; pfd.revents = 0;
+        r = poll(d->fd >= 0 ? &pfd : NULL, d->fd >= 0 ? 1 : 0, delay);
+        if (r > 0 && d->fd >= 0 && (pfd.revents & POLLIN)) {
             struct rb_msg m;
             ssize_t n = read(d->fd, &m, sizeof m);
             if (n == (ssize_t)sizeof m) {

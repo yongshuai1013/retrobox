@@ -54,7 +54,7 @@ key 217 SEARCH WAKE
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
-key 143 WAKEUP WAKE
+key 143 UNKNOWN WAKE_DROPPED
 END
 system/etc/rb-wlan-unloader.sh <<END
 #!/system/bin/sh
@@ -89,3 +89,8 @@ END
 # system_server signal 11 重拉、開機重播動畫（diag 20261227-1657）。
 # 裝自家假 sensors HAL（sensors.retrobox.so，見 SensorsHal）。
 sensors-software = true
+
+[telephony]
+# HTC RILJ 的 responseOperatorInfos 要求每 operator 五欄（多 RAT 欄），
+# AOSP/Samsung 是四欄；兩者 ril 同為 3，只能在這裡分（diag 20261227-1435）。
+available-networks-fields = 5

@@ -27,7 +27,7 @@ key 217 SEARCH WAKE
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
-key 143 WAKEUP WAKE
+key 143 UNKNOWN WAKE_DROPPED
 END
 system/usr/keylayout/guest-keys.kl <<END
 key 158 BACK WAKE
@@ -38,7 +38,7 @@ key 217 SEARCH WAKE
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
-key 143 WAKEUP WAKE
+key 143 UNKNOWN WAKE_DROPPED
 END
 # 觸控裝置在 KeyInputQueue 裡 name=null、guest-touch.kl 拆分後
 # 不再被載（diag 20261227-1831：EventHub name=guest-touch 有登記，
@@ -54,5 +54,5 @@ key 217 SEARCH WAKE
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
-key 143 WAKEUP WAKE
+key 143 UNKNOWN WAKE_DROPPED
 END
