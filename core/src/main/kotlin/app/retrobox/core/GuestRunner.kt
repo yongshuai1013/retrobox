@@ -104,6 +104,12 @@ class GuestRunner(
                 "--fifo", File(paths.tree, ScreenPower.SLEEP).path,
                 "--fifo", File(paths.tree, ScreenPower.WAKE).path,
             )
+            if (info.sdk <= 3) {
+                cmd += listOf(
+                    "--fifo", File(paths.tree, ScreenPower.LEGACY_SLEEP).path,
+                    "--fifo", File(paths.tree, ScreenPower.LEGACY_WAKE).path,
+                )
+            }
         }
         cmd += paths.binderSocket.path
         val b = ProcessBuilder(cmd)
@@ -120,7 +126,8 @@ class GuestRunner(
 
         // 螢幕狀態追蹤全版本都開（覆蓋層與點按喚醒靠它）；具名管道只有
         // screenWait 的版本建，4.2+ 只追蹤、不寫管道（見 ScreenPower）。
-        if (!config.recoveryMode) screen = ScreenPower(paths.tree, profile.screenWait).also { it.open() }
+        if (!config.recoveryMode) screen =
+            ScreenPower(paths.tree, profile.screenWait, legacy = info.sdk <= 3).also { it.open() }
         if (!config.recoveryMode) {
             startGpu()
             Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)
@@ -553,6 +560,22 @@ class GuestRunner(
         }
         File(tree, "proc").mkdirs()
         File(tree, "proc/modules").writeText("")
+        // gapps 的 gservices.db 檔頭壞掉（或零長度殘檔）時，
+        // ServicesWatcher 查 GoogleSettingsProvider 直接
+        // SQLiteDiskIOException 崩掉 com.google.process.gapps
+        // （diag 20261227-1321）。檔頭不是 SQLite 格式就刪掉
+        // db+journal，provider 下次開啟會重建；好檔不動。
+        if (!config.recoveryMode) {
+            val db = File(tree, "data/data/com.google.android.providers.settings/databases/gservices.db")
+            if (db.isFile) {
+                val head = ByteArray(16)
+                val n = runCatching { db.inputStream().use { it.read(head) } }.getOrDefault(0)
+                if (n < 16 || !String(head, Charsets.US_ASCII).startsWith("SQLite format 3")) {
+                    db.delete()
+                    File(db.path + "-journal").delete()
+                }
+            }
+        }
         File(paths.run, "netgate").writeText("0")
         val (fbW, fbH) = fbSize()
         RandomAccessFile(paths.framebuffer, "rw").use { it.setLength(fbW.toLong() * fbH * if (config.recoveryMode) 8L else 4L) }
@@ -892,10 +915,20 @@ class GuestRunner(
     private fun engine(): File? = if (info.is64Bit) config.qemu64 else config.qemu
 
     /** 韌體 WiFi 驅動模組的名稱（libhardware_legacy 會在 /proc/modules 找它）。 */
-    private fun wifiModule(): String =
-        listOf("system/lib/modules", "system/lib64/modules", "vendor/lib/modules", "vendor/lib64/modules")
-            .firstNotNullOfOrNull { d -> File(paths.tree, d).list()?.firstOrNull { it.endsWith(".ko") } }
-            ?.removeSuffix(".ko") ?: "bcm4329"
+    private fun wifiModule(): String {
+        val modules = listOf(
+            "system/lib/modules", "system/lib64/modules",
+            "vendor/lib/modules", "vendor/lib64/modules",
+        ).flatMap { d -> File(paths.tree, d).list()?.filter { it.endsWith(".ko") } ?: emptyList() }
+        // 挑名字像 WiFi 的，不要隨便拿第一個 .ko：Tattoo 的模組
+        // 目錄裡第一個未必是 tiwlan，名字對不上 libhardware_legacy
+        // 在 /proc/modules 找不到就判 Failed to load Wi-Fi driver。
+        val wifi = modules.firstOrNull { name ->
+            listOf("wlan", "wifi", "bcm43", "ath", "ar6", "sd8", "dhd")
+                .any { name.contains(it, ignoreCase = true) }
+        }
+        return (wifi ?: modules.firstOrNull())?.removeSuffix(".ko") ?: "bcm4329"
+    }
 
     /**
      * 原生模式 sdk>=26 補根目錄 /property_contexts：Treble 樹把內容拆在

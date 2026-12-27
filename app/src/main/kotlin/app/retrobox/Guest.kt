@@ -53,7 +53,33 @@ class Guest internal constructor(private val app: Context, val id: String) {
         private set
     private val main = Handler(Looper.getMainLooper())
 
-    val info: FirmwareInfo? get() = FirmwareInfo.load(paths.info)
+    private var infoCache: Pair<Long, FirmwareInfo?>? = null
+
+    /**
+     * 韌體資訊。舊版匯入時 build.prop 的密度鍵帶空格沒解析到
+     * （HTC Tattoo「ro.sf.lcd_density = 120」），存檔密度退回
+     * profile 的 160、QVGA 被開成 HVGA；這裡照樹裡的 build.prop
+     * 重讀一次對版自癒，不必重新匯入。快取以兩檔 mtime 為鍵。
+     */
+    val info: FirmwareInfo?
+        get() {
+            val prop = File(paths.tree, "system/build.prop")
+            val stamp = paths.info.lastModified() * 31 + prop.lastModified()
+            infoCache?.let { if (it.first == stamp) return it.second }
+            var loaded = FirmwareInfo.load(paths.info)
+            if (loaded != null && prop.isFile) {
+                val declared = runCatching {
+                    FirmwareInfo.parseBuildProp(prop.readText()).density
+                }.getOrDefault(0)
+                val profile = loaded.profile
+                if (declared > 0 && declared != loaded.density && profile != null) {
+                    loaded = loaded.copy(density = declared).withDisplay(profile)
+                        .copy(nativeMode = loaded.nativeMode, proxy = loaded.proxy)
+                }
+            }
+            infoCache = stamp to loaded
+            return loaded
+        }
 
     private val nameFile get() = File(paths.root, "name")
 

@@ -58,8 +58,13 @@ data class FirmwareInfo(
         /** 我們能跑的客體 ABI：32 位元 armeabi 與 64 位元 arm64-v8a。 */
         val SUPPORTED_ABIS = setOf("armeabi", "armeabi-v7a", "arm64-v8a")
 
-        private fun defaultWidth(density: Int) = if (density <= 160) 320 else if (density <= 240) 480 else 720
-        private fun defaultHeight(density: Int) = if (density <= 160) 480 else if (density <= 240) 800 else 1280
+        // ldpi（120）是 QVGA 世代（HTC Tattoo 240x320）：給 HVGA
+        // 尺寸 Sense 版面與固定寬鍵盤全溢出（20261227 截圖底欄
+        // 被擠、鍵盤右邊白塊正好 80px）。
+        private fun defaultWidth(density: Int) =
+            if (density in 1..120) 240 else if (density <= 160) 320 else if (density <= 240) 480 else 720
+        private fun defaultHeight(density: Int) =
+            if (density in 1..120) 320 else if (density <= 160) 480 else if (density <= 240) 800 else 1280
 
         fun load(file: File): FirmwareInfo? {
             if (!file.isFile) return null
@@ -84,7 +89,10 @@ data class FirmwareInfo(
             val map = text.lineSequence()
                 .map { it.trim() }
                 .filter { !it.startsWith("#") && it.contains('=') }
-                .associate { it.substringBefore('=') to it.substringAfter('=').trim() }
+                // HTC Tattoo 的 build.prop 寫「ro.sf.lcd_density = 120」
+                // （等號兩邊有空格）：鍵不 trim 就對不上、密度被當未
+                // 宣告退回 profile 的 160，QVGA 客體被開成 HVGA。
+                .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
             return FirmwareInfo(
                 model = map["ro.product.model"] ?: "?",
                 release = map["ro.build.version.release"] ?: "?",

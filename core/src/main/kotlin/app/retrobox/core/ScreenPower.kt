@@ -17,10 +17,17 @@ import java.io.RandomAccessFile
  * 引擎假代答），但 events 日誌照讀，螢幕開關照樣追蹤。之前追蹤綁在
  * screen-wait 上，4.4 按電源關屏後宿主不知道、畫面全黑也點不醒。
  */
-class ScreenPower(private val tree: File, private val fifo: Boolean = true) : Closeable {
+class ScreenPower(
+    private val tree: File,
+    private val fifo: Boolean = true,
+    /** 1.1 以前 SF 用改名前的 /sys/android_power/wait_for_fb_*。 */
+    private val legacy: Boolean = false,
+) : Closeable {
     private val events = File(tree, "dev/log/events")
     private var sleep: RandomAccessFile? = null
     private var wake: RandomAccessFile? = null
+    private var legacySleep: RandomAccessFile? = null
+    private var legacyWake: RandomAccessFile? = null
 
     // 從目前長度讀起：上一場結束時留下的 power_screen_state 不算這一場的。
     private var pos = events.length()
@@ -35,6 +42,10 @@ class ScreenPower(private val tree: File, private val fifo: Boolean = true) : Cl
         if (!fifo) return
         sleep = RandomAccessFile(File(tree, SLEEP), "rw")
         wake = RandomAccessFile(File(tree, WAKE), "rw")
+        if (legacy) {
+            legacySleep = RandomAccessFile(File(tree, LEGACY_SLEEP), "rw")
+            legacyWake = RandomAccessFile(File(tree, LEGACY_WAKE), "rw")
+        }
     }
 
     /** 讀新的事件並在狀態改變時通知 SurfaceFlinger。 */
@@ -53,6 +64,7 @@ class ScreenPower(private val tree: File, private val fifo: Boolean = true) : Cl
         }
         if (on != delivered) {
             (if (on) wake else sleep)?.write('0'.code)
+            (if (on) legacyWake else legacySleep)?.write('0'.code)
             delivered = on
         }
     }
@@ -60,11 +72,19 @@ class ScreenPower(private val tree: File, private val fifo: Boolean = true) : Cl
     override fun close() {
         sleep?.close()
         wake?.close()
+        legacySleep?.close()
+        legacyWake?.close()
     }
 
     companion object {
         const val SLEEP = "sys/power/wait_for_fb_sleep"
         const val WAKE = "sys/power/wait_for_fb_wake"
+        // 1.1 SF 先 access() 探測舊路徑、不存在就放棄，引擎的 open
+        // 別名永遠觸發不到（diag 20261227-1318 queue=0 客體讀了
+        // 觸控卻不反應、Couldn't open 還在）。真 fifo 種進樹，
+        // access/stat/open 全通，形狀與 sys/power 同一套。
+        const val LEGACY_SLEEP = "sys/android_power/wait_for_fb_sleep"
+        const val LEGACY_WAKE = "sys/android_power/wait_for_fb_wake"
         private const val RECORD = 11
 
         /** events 紀錄：標籤 2728（小端）、清單 4 項、第一項是 int：1 開、0 關。 */

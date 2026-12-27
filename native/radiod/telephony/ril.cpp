@@ -35,6 +35,7 @@ enum Request {
     SET_MUTE = 53, GET_MUTE = 54, QUERY_CLIP = 55, LAST_DATA_CALL_FAIL_CAUSE = 56,
     DATA_CALL_LIST = 57, SCREEN_STATE = 61, SET_SUPP_SVC_NOTIFICATION = 62, SET_BAND_MODE = 65,
     SET_PREFERRED_NETWORK_TYPE = 73, GET_PREFERRED_NETWORK_TYPE = 74, GET_NEIGHBORING_CELL_IDS = 75,
+    OEM_HOOK_STRINGS = 60,
     SET_LOCATION_UPDATES = 76, SET_TTY_MODE = 80, QUERY_TTY_MODE = 81, GSM_GET_BROADCAST_CONFIG = 89,
     GSM_SET_BROADCAST_CONFIG = 90, GSM_BROADCAST_ACTIVATION = 91, DEVICE_IDENTITY = 98,
     GET_SMSC_ADDRESS = 100, SET_SMSC_ADDRESS = 101, REPORT_SMS_MEMORY_STATUS = 102,
@@ -251,6 +252,12 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
             break;
         case QUERY_AVAILABLE_NETWORKS:
             out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current"});
+            break;
+        case OEM_HOOK_STRINGS:
+            // HTC phone 反覆送 OEM hook 字串（diag 20261227-1309 全場
+            // 56 次 REQUEST_NOT_SUPPORTED），網路選擇那格也走這條。
+            // 回空字串陣列成功，框架當「沒有額外資訊」繼續，不再報錯。
+            out.i32(0);
             break;
         case RADIO_POWER: {
             in.i32();

@@ -743,7 +743,13 @@ bool rb_bt_open(const char *path, int flags, int *ret)
         mode = RB_HCI_MCT_CMD;      /* APPS_RIVA_BT_CMD */
     } else if (!strcmp(path, "/dev/smd2")) {
         mode = RB_HCI_MCT_ACL;      /* APPS_RIVA_BT_ACL */
-    } else if (!strcmp(path, "/dev/ttyHS0")) {
+    } else if (!strcmp(path, "/dev/ttyHS0") || !strcmp(path, "/dev/ttyHS1") ||
+               !strcmp(path, "/dev/ttyMSM0") || !strcmp(path, "/dev/ttyMSM1") ||
+               !strcmp(path, "/dev/ttyS1") || !strcmp(path, "/dev/ttyS2")) {
+        /* UART 世代的 BT 晶片節點名各廠不同：HTC Tattoo 的 TI BTIPS
+         * daemon（/system/bin/bts）開的不是 ttyHS0，節點不存在就
+         * abort、藍牙停在 Turning on（diag 20261227-1309）。同形狀
+         * H4 假控制器一併接住。 */
         mode = RB_HCI_H4;
     } else {
         return false;

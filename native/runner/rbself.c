@@ -2862,6 +2862,18 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * into a different syscall). */
         if (ag && rb_is_fake_path(ag))
             res = 0;
+        else if (ag && !strncmp(ag, "/dev/socket/", 12) && ag[12] &&
+                 !strchr(ag + 12, '/') && rb_is_bound_socket_base(ag + 12))
+            /* bind() 已在 tree 路徑成功建立這個 socket（init 也印了
+             * Created socket），客體 faccessat 翻譯後卻回 ENOENT
+             * （8.0 diag 20261227-1317：logdw 6662 次 -2、logcat
+             * 全空、服務 abort 原因看不到）。bound 名單是 bind
+             * 成功當下記的，名單上有就答存在，liblog 探測過了
+             * 會 connect，connect 翻譯走 tree 路徑本來就對。
+             * /dev/pmsg0 同理答存在，免 liblog 每筆 log 先撞牆。 */
+            res = 0;
+        else if (ag && !strcmp(ag, "/dev/pmsg0"))
+            res = 0;
         else if (rb_is_host_random(ag))
             res = HOST_CALL(nr, AT_FDCWD, (long)rb_host_random_path(ag), r[2], r[3], 0, 0);
         else if (rb_is_props_path(ag)) {
