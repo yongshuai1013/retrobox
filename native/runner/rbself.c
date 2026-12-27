@@ -2375,8 +2375,15 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             char pbuf[PATH_MAX_RB];
             const char *phost = rb_props_host_for(ag, pbuf, sizeof(pbuf));
             rb_props_ensure_path(phost);
+            /* Strip O_EXCL: ensure() above already seeded the fresh
+             * area file (stat/access paths seed it too), so init's
+             * O_CREAT|O_EXCL per-context create would EEXIST on all
+             * 41 contexts and AreaInit fatals ("Failed to initialize
+             * property area", Build #31).  Handing back the seeded
+             * fresh area is the same state a successful exclusive
+             * create presents; init ftruncates/memsets it itself. */
             res = HOST_CALL(__NR_openat, AT_FDCWD, (long)phost,
-                            (flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+                            (flags & ~O_TRUNC & ~O_EXCL) | O_CREAT, 0644, 0, 0);
             if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_PROPS;
             rb_log("props: open %s flags=%lx -> fd=%ld", ag,
                    (unsigned long)flags, res);
@@ -2435,8 +2442,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 char pbuf[PATH_MAX_RB];
                 const char *phost = rb_props_host_for(ag, pbuf, sizeof(pbuf));
                 rb_props_ensure_path(phost);
+                /* O_EXCL stripped: see openat props path. */
                 res = HOST_CALL(__NR_openat, AT_FDCWD, (long)phost,
-                                ((long)how->flags & ~O_TRUNC) | O_CREAT, 0644, 0, 0);
+                                ((long)how->flags & ~O_TRUNC & ~O_EXCL) | O_CREAT, 0644, 0, 0);
                 is_props = 1;
                 if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_PROPS;
                 rb_log("props: openat2 %s flags=%lx -> fd=%ld", ag,
