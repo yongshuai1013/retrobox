@@ -1460,6 +1460,24 @@ int main(int argc, char** argv) {
     // 宿主端需要的具名管道（例如模擬 /sys/power/wait_for_fb_*）。在監聽之前
     // 建好：宿主看到 socket 出現就代表管道也就緒了。Java 沒有 mkfifo。
     for (const char* f : fifos) {
+        // 父目錄不保證存在：1.1 的 sys/android_power/ 是 Build #48
+        // 新加的舊路徑，樹裡沒有這個目錄，mkfifo 直接 ENOENT，
+        // binderd 開機就退（1.1 回歸）。逐段 mkdir -p 父目錄，
+        // 已存在（EEXIST）不算錯。
+        std::string parent(f);
+        size_t slash = parent.rfind('/');
+        if (slash != std::string::npos && slash > 0) {
+            parent.resize(slash);
+            for (size_t i = 1; i <= parent.size(); i++) {
+                if (i == parent.size() || parent[i] == '/') {
+                    std::string dir = parent.substr(0, i);
+                    if (mkdir(dir.c_str(), 0777) < 0 && errno != EEXIST) {
+                        fprintf(stderr, "mkdir %s: %s\n", dir.c_str(), strerror(errno));
+                        return 1;
+                    }
+                }
+            }
+        }
         unlink(f);
         if (mkfifo(f, 0666) < 0 || chmod(f, 0666) < 0) {
             fprintf(stderr, "mkfifo %s: %s\n", f, strerror(errno));

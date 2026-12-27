@@ -100,6 +100,11 @@ class GuestRunner(
         val cmd = mutableListOf(config.binderd.path)
         if (info.is64Bit) cmd += "--binder64" // 交易資料裡的 flat_binder_object 是 64 位元佈局
         if (profile.screenWait && !config.recoveryMode) {
+            // fifo 父目錄先建好：sys/android_power/ 樹裡本來沒有，
+            // binderd mkfifo 會 ENOENT 開機就退（1.1 Build #48 回歸）。
+            // binderd 那邊也逐段 mkdir，兩層都擋。
+            File(paths.tree, "sys/power").mkdirs()
+            if (info.sdk <= 3) File(paths.tree, "sys/android_power").mkdirs()
             cmd += listOf(
                 "--fifo", File(paths.tree, ScreenPower.SLEEP).path,
                 "--fifo", File(paths.tree, ScreenPower.WAKE).path,
