@@ -95,6 +95,21 @@
 #ifndef MADV_DONTNEED
 #define MADV_DONTNEED 4
 #endif
+/* Same pinning for the create_socket path family: if a build header
+ * ever lacked __NR_fchmodat, both the trap-table entry and the
+ * handler case would compile out silently and guest fchmodat would
+ * reach the host's own /dev/socket (ENOENT, no log) -- exactly the
+ * Build #35 property_service death shape.  Pin the asm-generic
+ * aarch64 numbers so that can never be the explanation again. */
+#ifndef __NR_fchmodat
+#define __NR_fchmodat 53
+#endif
+#ifndef __NR_fchownat
+#define __NR_fchownat 54
+#endif
+#ifndef __NR_unlinkat
+#define __NR_unlinkat 35
+#endif
 
 #define GUEST_BASE   (0x20ULL << 32)
 #define GUEST_SPAN   (256UL << 20)            /* main + interp */
@@ -1848,6 +1863,82 @@ static bool rb_socket_fallback(const char *ag, char *out, size_t outsz)
     return snprintf(out, outsz, "%s/%s.sock", rb_socks_dir, base) < (int)outsz;
 }
 
+/* Basenames of filesystem sockets bind() actually created for the
+ * guest, in creation order.  init's create_socket chmods the socket
+ * right after a successful bind; if that fchmodat still cannot find
+ * the file through our path translation, the miss is our alignment,
+ * not a guest error, and the basename match is the proof. */
+static char rb_bound_socks[64][128];
+static int rb_bound_socks_n;
+
+static void rb_note_bound_socket(const char *host_path)
+{
+    const char *base = strrchr(host_path, '/');
+    int i;
+    base = base ? base + 1 : host_path;
+    if (!base[0] || strlen(base) >= sizeof(rb_bound_socks[0]))
+        return;
+    for (i = 0; i < rb_bound_socks_n; i++)
+        if (!strcmp(rb_bound_socks[i], base))
+            return;
+    if (rb_bound_socks_n < 64)
+        snprintf(rb_bound_socks[rb_bound_socks_n++],
+                 sizeof(rb_bound_socks[0]), "%s", base);
+}
+
+static bool rb_is_bound_socket_base(const char *base)
+{
+    int i;
+    if (!base || !base[0])
+        return false;
+    for (i = 0; i < rb_bound_socks_n; i++)
+        if (!strcmp(rb_bound_socks[i], base))
+            return true;
+    return false;
+}
+
+/* Absolute guest path for an *at-family call: absolute paths and
+ * AT_FDCWD go through the guest cwd as before, but a relative path
+ * with a real dirfd must resolve against that fd's directory, not
+ * the cwd.  Build #35: bind created tree/dev/socket/property_service
+ * yet the following fchmodat died ENOENT with neither fallback log
+ * line -- the shape that fits is dirfd=<fd of /dev/socket> plus
+ * raw="property_service", which cwd-joining turned into
+ * /property_service (no /dev/socket/ prefix, no fallback, no log).
+ * Guest fd numbers are host fd numbers here, so /proc/self/fd/<n>
+ * names the real directory; map it back to guest form and join. */
+static const char *rb_abs_guest_at(long dirfd, const char *path,
+                                   char *out, size_t outsz)
+{
+    char linkpath[64], hostdir[PATH_MAX_RB], guestdir[PATH_MAX_RB];
+    char joined[PATH_MAX_RB];
+    const char *gd;
+    ssize_t n;
+    size_t hl;
+
+    if (!path || !path[0])
+        return NULL;
+    if (path[0] == '/' || dirfd == AT_FDCWD)
+        return rb_abs_guest(path, out, outsz);
+    snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%ld", dirfd);
+    n = HOST_CALL(__NR_readlinkat, AT_FDCWD, (long)linkpath,
+                  (long)hostdir, sizeof(hostdir) - 1, 0, 0);
+    if (n <= 0)
+        return rb_abs_guest(path, out, outsz);
+    hostdir[n] = 0;
+    hl = strlen(hostdir);
+    if (hl > 10 && !strcmp(hostdir + hl - 10, " (deleted)"))
+        hostdir[hl - 10] = 0;
+    gd = rb_to_guest(hostdir, guestdir, sizeof(guestdir));
+    if (!gd && rb_socks_dir[0] && !strcmp(hostdir, rb_socks_dir))
+        gd = "/dev/socket";
+    if (!gd)
+        return rb_abs_guest(path, out, outsz);
+    if (snprintf(joined, sizeof(joined), "%s/%s", gd, path) >= (int)sizeof(joined))
+        return NULL;
+    return rb_norm(joined, out, outsz);
+}
+
 static long rb_unix_addr(long nr, long fd, const void *addr, long len,
                          struct sockaddr_un *out, socklen_t *outlen)
 {
@@ -1855,8 +1946,11 @@ static long rb_unix_addr(long nr, long fd, const void *addr, long len,
     if (t == 1) {
         long res = HOST_CALL(nr, fd, (long)out, (long)*outlen, 0, 0, 0);
 #ifdef __NR_bind
-        if (nr == __NR_bind && out->sun_path[0] == '/')
+        if (nr == __NR_bind && out->sun_path[0] == '/') {
             rb_log("bind %s -> %ld", out->sun_path, res);
+            if (res == 0)
+                rb_note_bound_socket(out->sun_path);
+        }
 #endif
         return res;
     }
@@ -2702,7 +2796,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_unlinkat
     case __NR_unlinkat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *ag = rb_abs_guest_at(r[0], (const char *)r[1], gpath, sizeof(gpath));
         if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_unlinkat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
             if (res == -ENOENT) {
@@ -2792,7 +2886,26 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_fchmodat
     case __NR_fchmodat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *raw = (const char *)(uintptr_t)r[1];
+        const char *ag = rb_abs_guest_at(r[0], raw, gpath, sizeof(gpath));
+        const char *base = ag ? strrchr(ag, '/') : NULL;
+        static int fchmodat_logged;
+        if (base)
+            base++;
+        else if (raw) {
+            base = strrchr(raw, '/');
+            base = base ? base + 1 : raw;
+        }
+        /* Unconditional shape log (capped): Build #35 died here with
+         * no log line at all, so the next field run must show the
+         * exact dirfd/raw/mode/flags init sent, whatever branch
+         * below answers it. */
+        if (++fchmodat_logged <= 200)
+            rb_log("fchmodat dirfd=%ld raw=%s ag=%s mode=%lo flags=%lx pc=%lx lr=%lx",
+                   r[0], raw ? raw : "(null)", ag ? ag : "(null)",
+                   (unsigned long)r[2], (unsigned long)r[3],
+                   (unsigned long)uc->uc_mcontext.pc,
+                   (unsigned long)r[30]);
         if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
             if (res == -ENOENT) {
@@ -2803,21 +2916,37 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                     if (r2 == 0)
                         res = 0;
                 }
-                if (res == -ENOENT && ag && !strncmp(ag, "/dev/socket/", 12)) {
-                    /* init's create_socket only reaches fchmodat
-                     * after a successful bind, so the socket exists
-                     * somewhere our translation put it; the chmod
-                     * target missing is our path alignment, not a
-                     * guest error.  Ownership is already virtualised
-                     * the same way (fchownat answers 0).  Log loudly
-                     * and answer 0 so property_service can start;
-                     * the bind log line shows where it really went. */
-                    rb_log("fchmodat %s ENOENT answered 0 (bind already succeeded)", ag);
-                    res = 0;
-                }
             }
         } else
             res = HOST_CALL(__NR_fchmodat, r[0], r[1], r[2], 0, 0, 0);
+        if (res == -ENOENT &&
+            ((ag && !strncmp(ag, "/dev/socket/", 12)) ||
+             rb_is_bound_socket_base(base))) {
+            /* init's create_socket only reaches fchmodat after a
+             * successful bind, so the socket exists somewhere our
+             * translation put it; the chmod target missing is our
+             * path alignment, not a guest error.  The answered-0
+             * test must not rely on the absolute /dev/socket/
+             * prefix alone (Build #35: a dirfd-relative shape
+             * slipped past it and property_service died) -- a
+             * basename bind() already created is proof enough.
+             * Try the two real locations first so the mode lands,
+             * then answer 0 either way; ownership is already
+             * virtualised the same way (fchownat answers 0). */
+            char alt[PATH_MAX_RB];
+            long r2 = -ENOENT, r3 = -ENOENT;
+            if (base && snprintf(alt, sizeof(alt), "%s/dev/socket/%s",
+                                 rb_tree, base) < (int)sizeof(alt))
+                r2 = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)alt, r[2], 0, 0, 0);
+            if (r2 != 0 && base && rb_socks_dir[0] &&
+                snprintf(alt, sizeof(alt), "%s/%s.sock",
+                         rb_socks_dir, base) < (int)sizeof(alt))
+                r3 = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)alt, r[2], 0, 0, 0);
+            rb_log("fchmodat %s ENOENT answered 0 (bound socket %s, tree->%ld socks->%ld)",
+                   ag ? ag : (raw ? raw : "(null)"),
+                   base ? base : "(null)", r2, r3);
+            res = 0;
+        }
         break;
     }
 #endif
@@ -3393,7 +3522,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_fchownat
     case __NR_fchownat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest((const char *)(uintptr_t)r[1], gpath, sizeof(gpath));
+        const char *ag = rb_abs_guest_at(r[0], (const char *)(uintptr_t)r[1], gpath, sizeof(gpath));
         if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
             rb_own_set_path(hpath, (r[4] & AT_SYMLINK_NOFOLLOW) != 0,
                             (uid_t)r[2], (gid_t)r[3]);
