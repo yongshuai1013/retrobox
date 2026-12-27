@@ -464,12 +464,12 @@ static inline void *gi_pump(void *arg)
             if (pending_unread) {
                 /* 1.1 分流：轉發後一個 poll 週期（500ms）查
                  * socketpair 傳送佇列。客體 EventHub read 過，
-                 * SIOCOUTQ 歸零；沒 read，佇列留著（案頭實測
+                 * TIOCOUTQ 歸零；沒 read，佇列留著（案頭實測
                  * unix socketpair 行為）。queue=0 而畫面沒反應
                  * ＝框架收到但丟棄；queue>0 ＝客體根本沒讀。 */
                 int q = -1;
                 char what[96];
-                if (ioctl(feed, SIOCOUTQ, &q) < 0)
+                if (ioctl(feed, 0x5411 /* TIOCOUTQ, NDK sys/ioctl.h 未宣告 SIOCOUTQ */, &q) < 0)
                     q = -1;
                 snprintf(what, sizeof what,
                          "pump guest unread queue=%d", q);
