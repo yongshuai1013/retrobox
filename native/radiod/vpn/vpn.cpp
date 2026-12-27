@@ -173,6 +173,9 @@ struct Vpn::Impl {
     int ueventSeq = 0;
     std::set<int> pendingTun;  // 尚未 TUNSETIFF 的連線
     std::map<std::string, std::unique_ptr<Iface>> ifaces;
+    // netd fwmark exempt 的主機清單（RTM_NEWRULE table main 帶 dst）：
+    // 命中就直連，不進 VPN（4.4 起的 interface fwmark exempt）。
+    std::vector<std::pair<ip_addr_t, int>> exemptions;
     std::map<std::string, uint16_t> byDst;
     std::map<uint16_t, std::unique_ptr<Proxy>> proxies;
     std::map<uint64_t, std::unique_ptr<TcpFlow>> tcpFlows;
@@ -485,6 +488,18 @@ struct Vpn::Impl {
     std::string via(bool isTcp, const ip_addr_t& dst, uint16_t port) {
         Iface* i = active();
         if (!i) return "direct";
+        // fwmark exempt：主機自己宣告直連，優先於 VPN 路由。
+        for (const auto& [ea, el] : exemptions) {
+            if (IP_IS_V4(&dst) && IP_IS_V4(&ea)) {
+                uint32_t da = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&dst)));
+                uint32_t na = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&ea)));
+                if (match4(da, na, el)) return "direct";
+            } else if (IP_IS_V6(&dst) && IP_IS_V6(&ea)) {
+                if (match6(reinterpret_cast<const uint8_t*>(ip_2_ip6(&dst)->addr),
+                           reinterpret_cast<const uint8_t*>(ip_2_ip6(&ea)->addr), el))
+                    return "direct";
+            }
+        }
         if (IP_IS_V4(&dst)) {
             uint32_t a = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&dst)));
             if ((a >> 24) == 127 || a == 0 || (a >> 28) >= 0xe) return "direct";  // 本機、群播、廣播
@@ -966,6 +981,7 @@ struct Vpn::Impl {
         }
         if (op == "if" && w.size() >= 3) return ifCommand(w);
         if (op == "route" && w.size() >= 4) return routeCommand(w[1] == "add", w[2], w[3]);
+        if (op == "exempt" && w.size() >= 3) return exemptCommand(w[1] == "add", w[2]);
         logf("VPN：未知的要求：%s", line.c_str());
         return "err";
     }
@@ -1013,6 +1029,27 @@ struct Vpn::Impl {
             netif_ip6_addr_set(&i->nif, 0, ip_2_ip6(&a));
             netif_ip6_addr_set_state(&i->nif, 0, IP6_ADDR_PREFERRED);
             logf("VPN：%s 位址 %s", i->name.c_str(), value.c_str());
+        } else if (key == "deladdr") {
+            in_addr a{};
+            if (inet_pton(AF_INET, value.c_str(), &a) != 1) return "err";
+            if (ntohl(a.s_addr) == i->addr) {
+                i->addr = 0;
+                i->mask = 0;
+                ip4_addr_t zero;
+                ip4_addr_set_zero(&zero);
+                netif_set_addr(&i->nif, &zero, &zero, &zero);
+                logf("VPN：%s 移除位址 %s", i->name.c_str(), value.c_str());
+            }
+        } else if (key == "deladdr6") {
+            size_t slash = value.find('/');
+            ip_addr_t a;
+            if (!ipaddr_aton(value.substr(0, slash).c_str(), &a) || !IP_IS_V6(&a)) return "err";
+            if (i->has6 && !memcmp(i->addr6.data(), ip_2_ip6(&a)->addr, 16)) {
+                i->has6 = false;
+                i->addr6.fill(0);
+                netif_ip6_addr_set_state(&i->nif, 0, IP6_ADDR_INVALID);
+                logf("VPN：%s 移除位址 %s", i->name.c_str(), value.c_str());
+            }
         } else {
             return "err";
         }
@@ -1045,6 +1082,29 @@ struct Vpn::Impl {
         }
         debugf("VPN：%s 路由 %s %s", name.c_str(), add ? "+" : "-", prefix.c_str());
         updateUp();
+        return "ok";
+    }
+
+    std::string exemptCommand(bool add, const std::string& prefix) {
+        size_t slash = prefix.find('/');
+        if (slash == std::string::npos) return "err";
+        int len = atoi(prefix.c_str() + slash + 1);
+        ip_addr_t a;
+        if (!ipaddr_aton(prefix.substr(0, slash).c_str(), &a) || len < 0) return "err";
+        len = std::min(len, IP_IS_V4(&a) ? 32 : 128);
+        if (add) {
+            bool exists = false;
+            for (const auto& [ea, el] : exemptions)
+                if (el == len && ip_addr_cmp(&ea, &a)) exists = true;
+            if (!exists) exemptions.push_back({a, len});
+        } else {
+            exemptions.erase(std::remove_if(exemptions.begin(), exemptions.end(),
+                                            [&](const auto& e) {
+                                                return e.second == len && ip_addr_cmp(&e.first, &a);
+                                            }),
+                             exemptions.end());
+        }
+        debugf("VPN：%s exempt %s", add ? "+" : "-", prefix.c_str());
         return "ok";
     }
 };

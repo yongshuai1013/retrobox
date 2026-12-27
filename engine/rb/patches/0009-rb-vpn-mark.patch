@@ -1,0 +1,17 @@
+RetroBox: getsockopt(SO_MARK) 讀回（engine/rb/rb_vpn.c 的 rb_vpn_getsockopt）。
+套在 0001 之後：setsockopt(SO_MARK) 已假答成功並記住 mark，netd 的
+FwmarkServer 讀回時要拿得到值，protect 的 socket 跨行程後也能由
+SO_PRIORITY 合成 protectedFromVpn 位元。主機 kernel 的 SO_MARK 一律
+EPERM，沒有這支讀回，4.4 的 protect mark=1 與 5.0+ 的 fwmark 全失效。
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -2637,6 +2637,9 @@
+     if (rb_bt_getsockopt(sockfd, level, optval_addr, optlen, &ret)) {
+         return ret;
+     }
++    if (rb_vpn_getsockopt(sockfd, level, optname, optval_addr, optlen, &ret)) {
++        return ret;
++    }
+ 
+     switch(level) {
+     case TARGET_SOL_SOCKET:

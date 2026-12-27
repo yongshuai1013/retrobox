@@ -8,7 +8,13 @@
 //   * VPN 作用中，屬於 VPN 路由的 connect/sendto 改送到 radiod 的本機代理埠，
 //     回覆與 getpeername 再換回原本的位址；
 //   * VpnService.protect()（SO_BINDTODEVICE／SO_MARK）以 SO_PRIORITY 做記號，
-//     保持直連，避免 VPN 自己的連線又繞回 VPN；
+//     保持直連，避免 VPN 自己的連線又繞回 VPN；SO_MARK 在主機端一律
+//     EPERM（無 CAP_NET_ADMIN），由這裡假答成功並記住 mark（4.4 的
+//     PROTECT_MARK=1、5.0+ fwmark 的 protectedFromVpn 位元）；
+//   * netd 的 fwmark 二級表程式化是 netlink RTM_NEWROUTE/NEWRULE
+//     （4.4 是 fork /system/bin/ip，5.0+ netd 自己送）：guest_net_answer
+//     呼叫 rb_vpn_netlink 翻成 radiod 路由，exempt 規則變成 radiod 的
+//     豁免清單，否則 radiod 永遠不知道哪些目的地要走 TUN；
 //   * netd 的核心事件 socket 換成一對 AF_UNIX，介面移除時由 radiod 通知框架。
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
@@ -18,6 +24,7 @@
 
 #include <arpa/inet.h>
 #include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/un.h>
@@ -25,7 +32,7 @@
 #include "rb_vpn.h"
 
 #define RB_MARK        5      /* SO_PRIORITY 記號；IP_TOS 換算不出這個值 */
-#define RB_TUN_INDEX   20     /* tunN 的介面索引（radiod 端相同） */
+/* RB_TUN_INDEX 在 rb_vpn.h（guest_net.c 的 GETLINK dump 也要用）。 */
 #define RB_PROXY_FIRST 24000  /* radiod 的代理埠範圍 */
 #define RB_PROXY_LAST  27999
 #if defined(TARGET_AARCH64)
@@ -314,7 +321,19 @@ static bool route_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
     uint8_t *rt;
     int prefix;
 
-    if (domain == AF_INET6) {          /* struct in6_rtmsg（72 位元組） */
+    if (domain == AF_INET6) {          /* struct in6_rtmsg */
+#if defined(TARGET_AARCH64)
+        /* LP64：dst_len@52(u16)、ifindex@76，sizeof 80。舊寫法@68 只對 ILP32。 */
+        rt = lock_user(VERIFY_READ, arg, 80, 1);
+        if (!rt) {
+            return false;
+        }
+        if (!tun_by_index(ldl_le_p(rt + 76), name)) {
+            unlock_user(rt, arg, 0);
+            return false;
+        }
+#else
+        /* ILP32：dst_len@52(u16)、ifindex@68，sizeof 72。 */
         rt = lock_user(VERIFY_READ, arg, 72, 1);
         if (!rt) {
             return false;
@@ -323,31 +342,67 @@ static bool route_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
             unlock_user(rt, arg, 0);
             return false;
         }
+#endif
         inet_ntop(AF_INET6, rt, ip, sizeof(ip));
         prefix = lduw_le_p(rt + 52);
         unlock_user(rt, arg, 0);
-    } else {                           /* struct rtentry：rt_dev 在位移 60（68 是 rt_pad4，客體留 0） */
-        abi_ulong dev;
-        char *s;
+    } else {                           /* struct rtentry（兩種版位，見下） */
+        /*
+         * 客體有兩種 rtentry 版位，都要認：
+         *   kernel/bionic（linux/route.h，Android 4.4–8.0 的 JNI 都用它）：
+         *     rt_pad1 在最前，ARM32: dst 位址@8、genmask 位址@40、dev@68；
+         *     aarch64: dst@12、genmask@44、dev@88。
+         *   musl（部分測試程式與工具用它）：無 rt_pad1，
+         *     ARM32: dst@4、genmask@36、dev@64；aarch64: dst@4、genmask@36、dev@80。
+         * 2026-12-27 的修法只把 dev 從 68 改到 60，是對著 musl 版的
+         * 原始碼測試程式調的，反而讓真客體（bionic 版）的路由全數落空：
+         * 讀到的 dev 是別的行程留 0 的欄位，SIOCADDRT 直接穿到主機。
+         * 這裡兩版都試，哪個 dev 指標真的指向 "tunN" 字串就用哪版的
+         * dst/genmask 位移，另一版的同位移欄位是 0 或小整數，不會誤認。
+         */
+#if defined(TARGET_AARCH64)
+        static const struct { int dev, dst, mask; } layouts[] = {
+            { 88, 12, 44 }, { 80, 4, 36 },
+        };
+        rt = lock_user(VERIFY_READ, arg, 120, 1);
+#else
+        static const struct { int dev, dst, mask; } layouts[] = {
+            { 68, 8, 40 }, { 64, 4, 36 },
+        };
+        rt = lock_user(VERIFY_READ, arg, 84, 1);
+#endif
+        bool found = false;
+        size_t i;
 
-        rt = lock_user(VERIFY_READ, arg, 72, 1);
         if (!rt) {
             return false;
         }
-        dev = ldl_le_p(rt + 60);
-        s = dev ? lock_user_string(dev) : NULL;
-        if (!s || !tun_name(s)) {
-            if (s) {
-                unlock_user(s, dev, 0);
+        for (i = 0; i < ARRAY_SIZE(layouts) && !found; i++) {
+            abi_ulong dev;
+            char *s;
+
+#if defined(TARGET_AARCH64)
+            dev = (abi_ulong)ldl_le_p(rt + layouts[i].dev) |
+                  (abi_ulong)ldl_le_p(rt + layouts[i].dev + 4) << 32;
+#else
+            dev = ldl_le_p(rt + layouts[i].dev);
+#endif
+            s = dev ? lock_user_string(dev) : NULL;
+            if (!s) {
+                continue;
             }
-            unlock_user(rt, arg, 0);
+            if (tun_name(s)) {
+                pstrcpy(name, sizeof(name), s);
+                inet_ntop(AF_INET, rt + layouts[i].dst, ip, sizeof(ip));
+                prefix = ctpop32(ldl_he_p(rt + layouts[i].mask));
+                found = true;
+            }
+            unlock_user(s, dev, 0);
+        }
+        unlock_user(rt, arg, 0);
+        if (!found) {
             return false;
         }
-        pstrcpy(name, sizeof(name), s);
-        unlock_user(s, dev, 0);
-        inet_ntop(AF_INET, rt + 8, ip, sizeof(ip));         /* rt_dst */
-        prefix = ctpop32(ldl_he_p(rt + 40));                /* rt_genmask */
-        unlock_user(rt, arg, 0);
     }
     *ret = reply_status(vpn_ask(reply, sizeof(reply), -1, "route %s %s %s/%d",
                                 add ? "add" : "del", name, ip, prefix), reply);
@@ -554,8 +609,50 @@ void rb_vpn_recvmsg(int fd, struct msghdr *msg, socklen_t namecap, size_t contro
     msg->msg_flags = 0;
 }
 
+/* 本行程做過 SO_MARK 的 fd 與 mark 值（getsockopt 讀回復原）。位圖無鎖
+ * 讀寫同 uevent_fds：fd 生命週期內同一 fd 不會被兩處同時標記。 */
+static uint32_t fd_marks[RB_MAXFD];
+static uint32_t fd_mark_bits[RB_MAXFD / 32];
+
+static void mark_store(int fd, uint32_t mark)
+{
+    if (fd < 0 || fd >= RB_MAXFD) {
+        return;
+    }
+    fd_marks[fd] = mark;
+    qatomic_or(&fd_mark_bits[fd / 32], 1u << (fd % 32));
+}
+
+static bool mark_load(int fd, uint32_t *mark)
+{
+    if (fd < 0 || fd >= RB_MAXFD ||
+        !((qatomic_read(&fd_mark_bits[fd / 32]) >> (fd % 32)) & 1)) {
+        return false;
+    }
+    *mark = fd_marks[fd];
+    return true;
+}
+
+static void mark_clear(int fd)
+{
+    if (fd < 0 || fd >= RB_MAXFD) {
+        return;
+    }
+    qatomic_and(&fd_mark_bits[fd / 32], ~(1u << (fd % 32)));
+    fd_marks[fd] = 0;
+}
+
+/* protect 的 mark 形狀：5.0+ fwmark 的 bit17 protectedFromVpn；
+ * 4.4 是 netd NetdConstants 的 PROTECT_MARK=0x1（netId 由 100 起，
+ * 低位單一個 1 不會是合法 netId mark）。 */
+static bool mark_is_protect(uint32_t mark)
+{
+    return (mark & (1u << 17)) || mark == 1;
+}
+
 void rb_vpn_close(int fd)
 {
+    mark_clear(fd);
     if (is_uevent(fd)) {
         qatomic_and(&uevent_fds[fd / 32], ~(1u << (fd % 32)));
     }
@@ -588,25 +685,475 @@ bool rb_vpn_setsockopt(int fd, int level, int optname, abi_ulong optval,
             *ret = -TARGET_EFAULT;
             return true;
         }
-        if (!strcmp(name, "eth0") || !strcmp(name, "rmnet0") ||
-            !strcmp(name, "wlan0")) {
-            set_mark(fd, RB_MARK);     /* 綁到實體介面＝protect() */
-        } else if (!name[0] || tun_name(name)) {
+        if (!name[0] || tun_name(name)) {
+            /* 解綁或綁到 TUN：撤掉 protect 記號，照目的地路由。 */
             if (sock_int(fd, SO_PRIORITY, 0) == RB_MARK) {
                 set_mark(fd, 0);
             }
         } else {
-            return false;
+            /* 綁到任何非 TUN 介面（eth0／wlan0／rmnet0／pdp0…）＝
+             * protect()：流量從實體介面直出，不經 VPN。 */
+            set_mark(fd, RB_MARK);
         }
         *ret = 0;
         return true;
     }
-    /* Android 5.0 起：netd 以 fwmark 的 protectedFromVpn 位元標記。 */
-    if (optname == TARGET_SO_MARK && optlen >= sizeof(mark) &&
-        !get_user_u32(mark, optval) && (mark & (1u << 17))) {
-        set_mark(fd, RB_MARK);
+    /*
+     * SO_MARK 一律假答成功：主機端 setsockopt(SO_MARK) 需要
+     * CAP_NET_ADMIN，非特權的引擎行程必 EPERM。舊寫法只記 protect
+     * 位元後放行真呼叫，客體 netd 的 FwmarkServer 於是把 -EPERM
+     * 回給客戶端，Psiphon 等 App 的 protect()／每次 connect 前的
+     * fwmark 標記全數失敗（5.0+ 每個 socket connect 都經 fwmarkd）。
+     * mark 記在本行程表裡供 getsockopt 讀回；protect 位元另外譯成
+     * SO_PRIORITY 記在 socket 本體，跨行程傳 fd（fwmarkd 在 netd
+     * 行程標、App 行程 connect）也保得住。
+     */
+    if (optname == TARGET_SO_MARK && optlen >= sizeof(mark)) {
+        if (get_user_u32(mark, optval)) {
+            *ret = -TARGET_EFAULT;
+            return true;
+        }
+        mark_store(fd, mark);
+        if (mark_is_protect(mark)) {
+            set_mark(fd, RB_MARK);
+        } else if (mark == 0 && sock_int(fd, SO_PRIORITY, 0) == RB_MARK) {
+            set_mark(fd, 0);           /* 明確清除（含 SELECT_NETWORK 的 UNSET） */
+        }
+        *ret = 0;
+        return true;
     }
-    return false;                      /* SO_MARK 照原本處理 */
+    return false;
+}
+
+bool rb_vpn_getsockopt(int fd, int level, int optname, abi_ulong optval,
+                       abi_ulong optlen_addr, abi_long *ret)
+{
+    uint32_t mark, len;
+
+    if (!vpn_dir() || level != TARGET_SOL_SOCKET ||
+        optname != TARGET_SO_MARK) {
+        return false;
+    }
+    if (get_user_u32(len, optlen_addr)) {
+        *ret = -TARGET_EFAULT;
+        return true;
+    }
+    if (!mark_load(fd, &mark)) {
+        if (sock_int(fd, SO_PRIORITY, 0) != RB_MARK) {
+            return false;              /* 沒人標過：主機回 0 即正確 */
+        }
+        mark = 1u << 17;               /* 別行程標的 protect：SO_PRIORITY 還在 */
+    }
+    if (len < sizeof(mark)) {
+        *ret = -TARGET_EINVAL;
+        return true;
+    }
+    if (put_user_u32(mark, optval) || put_user_u32(sizeof(mark), optlen_addr)) {
+        *ret = -TARGET_EFAULT;
+        return true;
+    }
+    *ret = 0;
+    return true;
+}
+
+/* --------------------------------------------------- netlink 路由翻譯
+ *
+ * 客體 netd 程式化路由的兩個世代：
+ *   4.4：framework → netd「interface fwmark rule/route/uid/exempt」
+ *        → netd fork /system/bin/ip 送 RTM_NEWROUTE／NEWRULE（iptables
+ *        的部分由存根假答，ip 的部分沒人管）；
+ *   5.0+：netd 的 RouteController 自己用 netlink 送同一批訊息，
+ *        table 是 netId，路由帶 RTA_OIF 指向 tun 介面索引。
+ * 主機核心沒有 CAP_NET_ADMIN 給引擎行程，兩種都會被 EPERM 擋下，
+ * netd 回 400、framework 判 VPN 失敗；就算假答成功，radiod 也不
+ * 知道目的地清單（4.4 的路由只存在於二級表，SIOCADDRT 那條路徑
+ * 根本不會被走）。guest_net_answer 假答前呼叫 rb_vpn_netlink：
+ * 把這些訊息翻成 radiod 的 route/exempt/if 指令，radiod 的路由表
+ * 就是單一事實來源，engine 的 connect 導向與 radiod 的 via() 用
+ * 同一份清單。
+ *
+ * 對應關係（radiod 沒有 table 概念，全部壓平到 tunN 的路由清單）：
+ *   RTM_NEWROUTE（OIF=tunN）        → route add tunN dst/prefix
+ *                                     （二級表 default 路由即 0.0.0.0/0）
+ *   RTM_NEWRULE（table=二級表、帶 dst）→ route add <對應 tunN> dst/prefix
+ *                                     （4.4 setFwmarkRoute；table→介面由
+ *                                     先到的 NEWROUTE default 學，學不到
+ *                                     就先存 pending，學到時補送）
+ *   RTM_NEWRULE（table=main、帶 dst、無 fwmark）→ exempt（4.4 的
+ *                                     fwmark exempt；主機豁免直連）
+ *   RTM_NEWADDR（index=tunN）        → if tunN addr/addr6（del 同理）
+ * 其餘（eth0/wlan0 的路由、純 fwmark→table 規則、unreachable 路由）
+ * radiod 不需要，原樣放行給假答覆。
+ */
+
+#define RB_NL_MAX_TABLES 16
+#define RB_NL_MAX_PENDING 16
+
+typedef struct {
+    char text[96];             /* 一條 radiod ctl 指令 */
+} RbNlAction;
+
+typedef struct {
+    uint32_t table;
+    char iface[16];
+} RbNlTable;
+
+typedef struct {
+    bool set;
+    bool add;
+    uint32_t table;
+    int family;
+    int prefix;
+    int addrlen;
+    uint8_t addr[16];
+} RbNlPending;
+
+static RbNlTable nl_tables[RB_NL_MAX_TABLES];
+static unsigned nl_table_next;
+static RbNlPending nl_pending[RB_NL_MAX_PENDING];
+static unsigned nl_pending_next;
+/* 只保護對應表/pending 的快照（不做 I/O）；持有時間是字串拷貝等級。 */
+static int nl_spin;
+
+static void nl_lock(void)
+{
+    while (qatomic_xchg(&nl_spin, 1)) {
+        g_usleep(50);
+    }
+}
+
+static void nl_unlock(void)
+{
+    qatomic_set(&nl_spin, 0);
+}
+
+/* 主機是 LE（x86_64／arm64 手機皆然，guest_net.c 也是這樣直接讀）。 */
+static uint16_t nl_rd16(const uint8_t *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint32_t nl_rd32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+/* RTA_DST 與 FRA_DST 同為 1、RTA_OIF=4、RTA_TABLE/FRA_TABLE 同為 15、
+ * FRA_PRIORITY=6、FRA_FWMARK=10（3.4–4.x 穩定值）。 */
+typedef struct {
+    const uint8_t *dst;
+    int dstlen;
+    const uint8_t *addr;
+    int addrlen;
+    uint32_t oif;
+    bool has_oif;
+    uint32_t table_attr;
+    bool has_table;
+    uint32_t fwmark;
+    bool has_fwmark;
+} RbNlAttrs;
+
+static void nl_collect(const uint8_t *a, size_t len, RbNlAttrs *o)
+{
+    memset(o, 0, sizeof(*o));
+    while (len >= 4) {
+        uint16_t alen = nl_rd16(a);
+        uint16_t type = nl_rd16(a + 2);
+        const uint8_t *data;
+        int dlen;
+        size_t step;
+
+        if (alen < 4 || alen > len) {
+            break;
+        }
+        data = a + 4;
+        dlen = alen - 4;
+        switch (type) {
+        case 1:                  /* RTA_DST／FRA_DST／IFA_ADDRESS */
+            o->dst = data;
+            o->dstlen = dlen;
+            if (!o->addr) {
+                o->addr = data;
+                o->addrlen = dlen;
+            }
+            break;
+        case 2:                  /* IFA_LOCAL */
+            if (!o->addr) {
+                o->addr = data;
+                o->addrlen = dlen;
+            }
+            break;
+        case 4:                  /* RTA_OIF */
+            if (dlen >= 4) {
+                o->oif = nl_rd32(data);
+                o->has_oif = true;
+            }
+            break;
+        case 10:                 /* FRA_FWMARK */
+            if (dlen >= 4) {
+                o->fwmark = nl_rd32(data);
+                o->has_fwmark = true;
+            }
+            break;
+        case 15:                 /* RTA_TABLE／FRA_TABLE */
+            if (dlen >= 4) {
+                o->table_attr = nl_rd32(data);
+                o->has_table = true;
+            }
+            break;
+        default:
+            break;
+        }
+        step = (alen + 3u) & ~3u;
+        if (step >= len) {
+            break;
+        }
+        a += step;
+        len -= step;
+    }
+}
+
+static void G_GNUC_PRINTF(4, 5)
+nl_act(RbNlAction *acts, int *n, int max, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (*n >= max) {
+        return;
+    }
+    va_start(ap, fmt);
+    vsnprintf(acts[*n].text, sizeof(acts[*n].text), fmt, ap);
+    va_end(ap);
+    (*n)++;
+}
+
+static void nl_format_ip(char *out, size_t cap, int family, const uint8_t *bytes,
+                         int len)
+{
+    uint8_t tmp[16] = { 0 };
+
+    if (bytes && len > 0) {
+        memcpy(tmp, bytes, MIN(len, 16));
+    }
+    inet_ntop(family == AF_INET6 || len > 4 ? AF_INET6 : AF_INET, tmp, out, cap);
+}
+
+/* table→tun 介面名（呼叫端持 nl_lock）。 */
+static bool nl_map_get(uint32_t table, char name[16])
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_TABLES; i++) {
+        if (nl_tables[i].table == table && nl_tables[i].iface[0]) {
+            pstrcpy(name, 16, nl_tables[i].iface);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void nl_map_set(uint32_t table, const char *iface)
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_TABLES; i++) {
+        if ((nl_tables[i].table == table && nl_tables[i].iface[0]) ||
+            !nl_tables[i].iface[0]) {
+            nl_tables[i].table = table;
+            pstrcpy(nl_tables[i].iface, sizeof(nl_tables[i].iface), iface);
+            return;
+        }
+    }
+    i = nl_table_next++ % RB_NL_MAX_TABLES;
+    nl_tables[i].table = table;
+    pstrcpy(nl_tables[i].iface, sizeof(nl_tables[i].iface), iface);
+}
+
+static void nl_map_del(uint32_t table)
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_TABLES; i++) {
+        if (nl_tables[i].table == table) {
+            nl_tables[i].iface[0] = 0;
+        }
+    }
+}
+
+static void nl_pending_add(uint32_t table, bool add, int family, int prefix,
+                           const uint8_t *bytes, int len)
+{
+    RbNlPending *p = &nl_pending[nl_pending_next++ % RB_NL_MAX_PENDING];
+
+    p->set = true;
+    p->table = table;
+    p->add = add;
+    p->family = family;
+    p->prefix = prefix;
+    p->addrlen = len;
+    memset(p->addr, 0, sizeof(p->addr));
+    if (bytes && len > 0) {
+        memcpy(p->addr, bytes, MIN(len, 16));
+    }
+}
+
+/* 學到 table→iface 時把先到的規則補送（呼叫端持鎖）。 */
+static void nl_pending_flush(uint32_t table, const char *iface,
+                             RbNlAction *acts, int *n, int max)
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_PENDING; i++) {
+        RbNlPending *p = &nl_pending[i];
+        char ip[INET6_ADDRSTRLEN];
+
+        if (!p->set || p->table != table) {
+            continue;
+        }
+        nl_format_ip(ip, sizeof(ip), p->family, p->addr, p->addrlen);
+        nl_act(acts, n, max, "route %s %s %s/%d", p->add ? "add" : "del",
+               iface, ip, p->prefix);
+        p->set = false;
+    }
+}
+
+/* 一個 nlmsg 轉成 0..N 條 radiod 指令（表狀態在鎖內，I/O 在鎖外）。 */
+static int nl_translate(const uint8_t *m, size_t len, RbNlAction *acts, int max)
+{
+    const uint8_t *pay = m + 16;
+    size_t paylen = len - 16;
+    uint16_t type = nl_rd16(m + 4);
+    int n = 0;
+
+    nl_lock();
+    switch (type) {
+    case 24:                     /* RTM_NEWROUTE */
+    case 25: {                   /* RTM_DELROUTE */
+        struct { uint8_t family, dst_len, src_len, tos, table; } *rt;
+        RbNlAttrs a;
+        char name[16], ip[INET6_ADDRSTRLEN];
+        uint32_t table;
+        bool add = type == 24, secondary;
+
+        if (paylen < 12) {
+            break;
+        }
+        rt = (void *)pay;
+        table = rt->table;
+        nl_collect(pay + 12, paylen - 12, &a);
+        if (a.has_table) {
+            table = a.table_attr;
+        }
+        if (!a.has_oif || !tun_by_index(a.oif, name)) {
+            break;               /* 非 TUN 的路由：radiod 不需要 */
+        }
+        secondary = table != RT_TABLE_UNSPEC && table != RT_TABLE_DEFAULT &&
+                    table != RT_TABLE_MAIN && table != RT_TABLE_LOCAL;
+        if (secondary && add) {
+            nl_map_set(table, name);
+        }
+        nl_format_ip(ip, sizeof(ip), rt->family, a.dst, a.dstlen);
+        nl_act(acts, &n, max, "route %s %s %s/%d", add ? "add" : "del",
+               name, ip, rt->dst_len);
+        if (secondary) {
+            if (add) {
+                nl_pending_flush(table, name, acts, &n, max);
+            } else {
+                nl_map_del(table);
+            }
+        }
+        break;
+    }
+    case 32:                     /* RTM_NEWRULE */
+    case 33: {                   /* RTM_DELRULE */
+        RbNlAttrs a;
+        char ip[INET6_ADDRSTRLEN], name[16];
+        uint32_t table;
+        bool add = type == 32;
+
+        if (paylen < 12 || pay[7] != 1 /* FR_ACT_TO_TBL */) {
+            break;
+        }
+        table = pay[4];
+        nl_collect(pay + 12, paylen - 12, &a);
+        if (a.has_table) {
+            table = a.table_attr;
+        }
+        if (pay[1] == 0 || !a.dst) {
+            break;               /* 純 fwmark→table 規則：路由本身走 NEWROUTE */
+        }
+        nl_format_ip(ip, sizeof(ip), pay[0], a.dst, a.dstlen);
+        if (table == RT_TABLE_MAIN && !a.has_fwmark) {
+            nl_act(acts, &n, max, "exempt %s %s/%d", add ? "add" : "del",
+                   ip, pay[1]);
+        } else if (nl_map_get(table, name)) {
+            nl_act(acts, &n, max, "route %s %s %s/%d", add ? "add" : "del",
+                   name, ip, pay[1]);
+        } else if (table != RT_TABLE_MAIN) {
+            nl_pending_add(table, add, pay[0], pay[1], a.dst, a.dstlen);
+        }
+        break;
+    }
+    case 20:                     /* RTM_NEWADDR */
+    case 21: {                   /* RTM_DELADDR */
+        RbNlAttrs a;
+        char name[16], ip[INET6_ADDRSTRLEN];
+        bool add = type == 20;
+
+        if (paylen < 8 || !tun_by_index(nl_rd32(pay + 4), name)) {
+            break;
+        }
+        nl_collect(pay + 8, paylen - 8, &a);
+        if (!a.addr) {
+            break;
+        }
+        nl_format_ip(ip, sizeof(ip), pay[0], a.addr, a.addrlen);
+        if (pay[0] == AF_INET6) {
+            nl_act(acts, &n, max, "if %s %s %s/%d", name,
+                   add ? "addr6" : "deladdr6", ip, pay[1]);
+        } else {
+            nl_act(acts, &n, max, "if %s %s %s", name,
+                   add ? "addr" : "deladdr", ip);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    nl_unlock();
+    return n;
+}
+
+void rb_vpn_netlink(const void *msg, size_t len)
+{
+    const uint8_t *m = msg;
+    size_t off = 0;
+
+    if (!vpn_dir() || !msg || len < 16) {
+        return;
+    }
+    while (off + 16 <= len) {
+        uint32_t mlen = nl_rd32(m + off);
+        RbNlAction acts[8];
+        int n, i;
+
+        if (mlen < 16 || off + mlen > len) {
+            break;
+        }
+        if (nl_rd16(m + off + 6) & 1 /* NLM_F_REQUEST */) {
+            char reply[16];
+
+            n = nl_translate(m + off, mlen, acts, ARRAY_SIZE(acts));
+            for (i = 0; i < n; i++) {
+                vpn_ask(reply, sizeof(reply), -1, "%s", acts[i].text);
+            }
+        }
+        off += (mlen + 3u) & ~3u;
+    }
 }
 
 /* -------------------------------------------------------------- 路由導向 */

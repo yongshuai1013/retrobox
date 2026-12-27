@@ -1,0 +1,124 @@
+RetroBox VPN 完整修復（2026-12-28，Android 4.4 起）
+
+症狀（Psiphon / Virtual Hosts / OpenVPN 等經 VpnService 的 App）：
+establish() 卡住或回 FAILED、App ANR。2026-12-27 的存根修法只救回
+iptables 那一段；fwmark 這條主線在 4.4 與 5.0+ 上都還沒通。
+
+根因總覽（對照 AOSP 4.4.4_r2 與 5.0.2_r3 原始碼確認）：
+
+1. fwmark 的路由／規則程式化走 netlink，不是 SIOCADDRT。
+   4.4：framework 透過 netd 的 "interface fwmark rule/route/uid/exempt"
+   指令（SecondaryTableController，BASE_TABLE_NUMBER=60、規則優先序
+   99/100）→ netd fork /system/bin/ip 送 RTM_NEWROUTE／RTM_NEWRULE。
+   5.0+：netd 的 RouteController 自己送同一批 netlink 訊息。
+   主機 kernel 對引擎行程一律 EPERM（無 CAP_NET_ADMIN）→ netd 回
+   400 → framework 判 VPN 失敗。就算假答成功，以前的 radiod 也
+   不知道二級表裡的目的地清單（SIOCADDRT 路徑根本不會被走）。
+
+2. SO_MARK 在主機端一律 EPERM。
+   4.4 的 protect 鏈：VpnService.protect(fd) → ConnectivityService
+   以 netd 的 PROTECT_MARK=0x1 做 setsockopt(SO_MARK)。
+   5.0+：fwmarkd 對每個 App socket 做 getsockopt→setsockopt(SO_MARK)，
+   protectedFromVpn 是 bit17。舊引擎只記下 protect 位元後放行真
+   呼叫 → 主機 EPERM → FwmarkServer 把錯誤回給客戶端，每個
+   connect 前的標記全滅。
+
+3. rtentry 版位判斷錯誤（更正 VPN-FIX-20261227.txt 的結論）。
+   kernel/bionic 版（Android 客體實際用的）：ARM32 rt_dev@68、
+   aarch64 @88。12-27 把 68 改成 60 是對著 musl 版測試程式調的，
+   真客體的 SIOCADDRT 反而全數落空穿到 host。musl 版實際是
+   ARM32 @64、aarch64 @80（均以 offsetof 實測）。另外 in6_rtmsg
+   的 ifindex 在 LP64 是 @76（舊寫法 @68 只對 ILP32）。
+
+修法（QEMU 引擎）：
+
+- engine/rb/rb_vpn.c：SO_MARK 一律假答成功並記住 mark（per-fd 表）；
+  protect 形狀（mark==1 或 bit17）譯成 SO_PRIORITY 存 socket 本體，
+  跨行程傳 fd 也保得住；新增 rb_vpn_getsockopt() 讀回，別的行程標
+  過的 protect 由 SO_PRIORITY 合成 bit17。
+- engine/rb/rb_vpn.c 新增 rb_vpn_netlink()：guest_net_answer 假答
+  前把 RTM_NEWROUTE/DELROUTE、RTM_NEW/DELRULE、RTM_NEW/DELADDR
+  翻成 radiod 指令——OIF=tun 的路由→route add|del；fwmark 規則
+  （帶 dst、table=二級表）→對應介面路由，table→介面由先到的
+  default 路由學、學不到先存 pending 補送；table main 無 fwmark
+  的規則→exempt；NEWADDR→if addr/addr6。修正 RTM_NEWRULE=32、
+  DELRULE=33（28/29 是 NEIGH）。
+- engine/rb/rb_vpn.c route_ioctl：IPv4 同時探測 bionic／musl 兩種
+  rtentry 版位（ARM32 dev@68/@64、aarch64 dev@88/@80，dst/genmask
+  位移隨版位），哪個 dev 指標真的指向 tunN 字串就用那版；IPv6
+  ifindex 改 aarch64@76／ARM32@68。
+- engine/senses/src/guest_net.c：RTM_GETLINK dump 追加 tun0–tun3
+  （4.4 的 /system/bin/ip 靠 dump 快取做 ll_name_to_index("tun0")，
+  查無會直接 exit(1)）；非 dump 的寫入在假答 ACK 前呼叫
+  rb_vpn_netlink()。
+- engine/rb/patches/0009-rb-vpn-mark.patch：do_getsockopt 掛上
+  rb_vpn_getsockopt（在 0001 套上後，prep 流程驗證可乾淨套用）。
+- engine/rb/rb_vpn.h：RB_TUN_INDEX 提升到標頭（guest_net.c 共用）、
+  新函式宣告。
+
+修法（radiod，native/radiod/vpn/vpn.cpp）：
+
+- 新增 exempt 清單（fwmark exempt 的主機直連，via() 優先判定）。
+- if 指令新增 deladdr / deladdr6（DELADDR 翻譯用）。
+
+修法（native runner，native/runner/rbself.c）：
+
+- 新增 FD_TUN／FD_NETLINK 兩種 fd 類別與 per-fd VPN 狀態表
+  （mark、protect、nlpid、tun 名稱），close／dup／dup2／dup3／
+  兩條 exec 路徑都同步清除或複製。
+- /dev/tun 與 /dev/net/tun（openat 與 openat2 都攔）：改接 radiod
+  tun.sock 的 SEQPACKET 連線，honor O_NONBLOCK／O_CLOEXEC；
+  TUNSETIFF 經該 fd 把 "IF <name> <flags>" 送 radiod 並寫回名字，
+  TUNGETIFF 回填；tun* 的 SIOCGIFINDEX／FLAGS／MTU／ADDR／MASK／
+  HWADDR 與 SIOCADDRT（雙版位 rtentry、in6_rtmsg）全部翻成
+  radiod ctl。
+- SO_MARK：setsockopt 假答並記錄（4.4 的 mark=1 與 5.0+ bit17 都
+  認）、getsockopt 讀回（無記錄時 protect 合成 bit17）；
+  SO_BINDTODEVICE 綁非 tun 介面即記 protect、綁 tun 或清空則解除。
+- 假 NETLINK_ROUTE／NETLINK_GENERIC socketpair（GUEST_VPN 啟用時）：
+  bind 只記 pid、getsockname 回報該 pid；sendto／sendmsg／write／
+  writev 收到的訊息先由同一個 translator 翻給 radiod，再回
+  guest0+tun0–3 的 LINK dump、guest0 位址 dump、路由 dump 的
+  NLMSG_DONE，或逐則 NLMSG_ERROR ACK（DGRAM 保邊界）。
+- 資料面：connect／sendto／sendmsg 的 inet 目的地經 radiod via
+  判定後改送本機代理埠（24000–27999），完成後還原 guest 的
+  sockaddr；recvfrom／recvmsg 與 getpeername 把代理埠對端換回
+  真實位址（UDP 回信來源、who 查詢備援）。recvfrom／recvmsg 加入
+  trap 表。
+- GUEST_VPN 在 init 時讀入（GuestRunner 本來就有傳）；沒設定時
+  以上全部不生效，與舊行為完全一致。
+
+驗證（本機，無法在此跑完整 build；建置環境見 README）：
+
+- QEMU 側：以 stub harness 執行 rb_vpn.c 實際程式碼——netlink
+  translator 9 種訊息形狀全過（4.4 ip 的 route/rule/exempt、
+  pending 補送、5.0 純 fwmark 規則略過、eth0 路由略過、拆隧
+  DELROUTE、NEWADDR v4/v6）；route_ioctl 雙版位探測（aarch64
+  bionic @88／musl @80）與 v6 ifindex@76 全過，eth0 路由正確
+  fallthrough；SO_MARK=1／bit17／0 的 protect 判定、SO_PRIORITY
+  傳遞、getsockopt 讀回與 BINDTODEVICE 合成 bit17 全過。
+  ARM32 版位以 -m32 offsetof 靜態斷言驗證（bionic dev@68、
+  musl dev@64、in6 ifindex@68），解析邏輯與 aarch64 共用。
+- radiod vpn.cpp 以主機 g++ -fsyntax-only 通過（僅主機標頭的
+  TCP_MSS 重定義警告，既有問題）。
+- rbself.c 全部修改以主機 gcc parser 檢查：僅剩 arm64
+  ucontext 成員的平台錯誤（修改前即存在），新增程式碼零錯誤；
+  #ifdef/#endif 配平前後一致（222→226 對）。
+- 以本機 prep 流程（QEMU 8.2.4 原始碼 + 全部 patch）驗證
+  0009 可乾淨套用、hook 與 include 就位。
+
+重建方式：
+  engine: WORK=/var/tmp/rb-build ARCHS=x86_64,arm64 GUESTS=arm,arm64 LTO=0 engine/build-native.sh
+  （senses/src 與 rb/*.[ch]、patches 都在 stamp 內，改動會自動重建
+  libqemu；0009 會在 rb patches 順序中自動套用。）
+  desktop: JDK17 + gradle :desktop:installDist（radiod 與 rbself 是
+  native 庫，隨 engine build 一起產出；無 Kotlin 側改動。）
+
+已知限制：
+- 真機／桌面完整流程（Psiphon 在 4.4.4、5.0+ 與 8.0 上 establish
+  全通）尚未在此環境驗證，上面的 harness 驗證僅及於協定轉換層。
+- native 模式下客體的 NETLINK_ROUTE 讀取（dump）由假 socketpair
+  回答（guest0+tun*、guest0 位址、空路由表），與 QEMU guest_net
+  相同策略；VPN 關閉時（無 GUEST_VPN）走 host 真 netlink。
+- native 模式 recvfrom/recvmsg 進了 trap 表：所有客體 recv 都會
+  經 handler 直通執行，correctness 無礙但有固定開銷。

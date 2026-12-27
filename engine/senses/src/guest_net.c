@@ -89,6 +89,9 @@
 #include <linux/rtnetlink.h>
 
 #include "guest_net.h"
+/* RetroBox：netlink 路由寫入（netd fwmark／ip route|rule）翻譯成
+ * radiod 路由，見 engine/rb/rb_vpn.c 的 rb_vpn_netlink。 */
+#include "rb_vpn.h"
 
 /* Подставных сокетов бывает единицы: netd и vold по одному. */
 #define GUEST_NET_MAX 16
@@ -845,11 +848,21 @@ int guest_net_answer(int fd, const void *msg, size_t len)
         return 0;
     }
 
+    /* RetroBox: 路由／規則／位址寫入先翻給 radiod（netd fwmark 二級表
+     * 的去處）；radiod 不理會的訊息就照下面假答成功。 */
+    rb_vpn_netlink(req, len);
+
     port = nl_port(fd);
     memset(buf, 0, sizeof(buf));
     if ((req->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP) {
         if (req->nlmsg_type == RTM_GETLINK) {
+            int t;
+
             n += make_link(buf + n, req, port);
+            /* RetroBox: tun0–tun3 тоже в дампе (см. make_tun_link). */
+            for (t = 0; t < 4; t++) {
+                n += make_tun_link(buf + n, req, port, t);
+            }
         } else if (req->nlmsg_type == RTM_GETADDR) {
             n += make_addr(buf + n, req, port);
         }
