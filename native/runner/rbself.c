@@ -166,7 +166,8 @@ static uintptr_t rb_arena_next = ARENA_START;
 static uintptr_t rb_heap_cur;
 static uintptr_t rb_stack_next = STACK_START;
 
-enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5 };
+enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5, FD_LOGDW = 6, FD_TOMBSTONED = 7 };
+static int rb_fd_peer[4096]; /* sink peer fd+1, 0=none */
 static unsigned char rb_fd_kind[4096];
 /* /proc/self/attr/<name> write sinks: which attribute a memfd opened for
  * writing must be committed to on close (see rb_attr_apply). */
@@ -1161,6 +1162,56 @@ static bool rb_pid_argv0_full(long pid, char *out, size_t outsz)
     len = strnlen(out, (size_t)n);
     out[len] = 0;
     return len > 0;
+}
+
+
+/* /proc/self/exe|thread-self/exe|<pid>/exe target (guest form).
+ * Build51: readlink answered but stat fell through to tree ENOENT
+ * 63x ("unable to stat /proc/self/exe"). */
+static bool rb_exe_target(const char *ag, char *out, size_t outsz)
+{
+    long pid; int what;
+    if (!ag) return false;
+    if (!strcmp(ag, "/proc/self/exe") || !strcmp(ag, "/proc/thread-self/exe")) {
+        if (!rb_guest_exe || !rb_guest_exe[0]) return false;
+        snprintf(out, outsz, "%s", rb_guest_exe); return true;
+    }
+    if (rb_parse_pid_file(ag, &pid, &what) && what == RB_PID_EXE) {
+        if (pid == HOST_CALL(__NR_getpid,0,0,0,0,0,0)) {
+            if (!rb_guest_exe || !rb_guest_exe[0]) return false;
+            snprintf(out, outsz, "%s", rb_guest_exe); return true;
+        }
+        return rb_pid_argv0_full(pid, out, outsz);
+    }
+    return false;
+}
+
+/* Dump logdw/tombstoned payload to init.out synchronously:
+ * abort writes then dies; a drain thread may never run. */
+static void rb_dump_payload(const char *tag, long fd, const void *buf, size_t len)
+{
+    char head[128]; char line[4200]; size_t i, n = len > 4096 ? 4096 : len;
+    int hl = snprintf(head, sizeof(head), "[rbself %s pid=%ld fd=%ld len=%zu] ",
+                      tag, HOST_CALL(__NR_getpid,0,0,0,0,0,0), fd, len);
+    if (hl > 0) HOST_CALL(__NR_write, rb_log_fd, (long)head, hl, 0,0,0);
+    for (i = 0; i < n; i++) {
+        unsigned char c = ((const unsigned char *)buf)[i];
+        line[i] = (c >= 32 && c < 127) ? (char)c : '.';
+    }
+    line[n] = '\n';
+    HOST_CALL(__NR_write, rb_log_fd, (long)line, (long)n + 1, 0,0,0);
+}
+static void rb_dump_iov(const char *tag, long fd, const struct iovec *iov, int cnt)
+{
+    int i; for (i = 0; i < cnt; i++) if (iov[i].iov_len)
+        rb_dump_payload(tag, fd, iov[i].iov_base, iov[i].iov_len);
+}
+static const char *rb_fd_tag_name(long fd)
+{
+    if (fd < 0 || fd >= 4096) return NULL;
+    if (rb_fd_kind[fd] == FD_LOGDW) return "logdw";
+    if (rb_fd_kind[fd] == FD_TOMBSTONED) return "tombstoned";
+    return NULL;
 }
 
 static bool rb_pid_argv0(long pid, char *out, size_t outsz)
@@ -2746,9 +2797,20 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_newfstatat
     case __NR_newfstatat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *ag = rb_abs_guest_at(r[0], (const char *)r[1], gpath, sizeof(gpath));
         const char *host = NULL;
-        if (ag && rb_is_fake_path(ag)) {
+        char exe[PATH_MAX_RB];
+        if (rb_exe_target(ag, exe, sizeof(exe))) {
+            if (r[3] & AT_SYMLINK_NOFOLLOW) {
+                struct stat *st = (struct stat *)(uintptr_t)r[2];
+                memset(st, 0, sizeof(*st));
+                st->st_mode = S_IFLNK | 0777; st->st_nlink = 1;
+                st->st_size = (off_t)strlen(exe); res = 0;
+            } else if (rb_under_tree(exe, hpath, sizeof(hpath))) {
+                res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
+                host = hpath;
+            } else res = -ENOENT;
+        } else if (ag && rb_is_fake_path(ag)) {
             struct stat *st = (struct stat *)(uintptr_t)r[2];
             char fbuf[1024];
             int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
@@ -2794,9 +2856,24 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_statx
     case __NR_statx: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *ag = rb_abs_guest_at(r[0], (const char *)r[1], gpath, sizeof(gpath));
         const char *host = NULL;
-        if (ag && rb_is_fake_path(ag)) {
+        char exe[PATH_MAX_RB];
+        if (rb_exe_target(ag, exe, sizeof(exe))) {
+            if (r[2] & AT_SYMLINK_NOFOLLOW) {
+                unsigned char *sx = (unsigned char *)(uintptr_t)r[4];
+                memset(sx, 0, 256);
+                *(unsigned int *)(sx + 0) = 0x07ff;
+                *(unsigned int *)(sx + 4) = 4096;
+                *(unsigned int *)(sx + 16) = 1;
+                *(unsigned short *)(sx + 28) = S_IFLNK | 0777;
+                *(long long *)(sx + 40) = (long long)strlen(exe);
+                res = 0;
+            } else if (rb_under_tree(exe, hpath, sizeof(hpath))) {
+                res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], 0);
+                host = hpath;
+            } else res = -ENOENT;
+        } else if (ag && rb_is_fake_path(ag)) {
             /* struct statx (UAPI, 256 bytes): mask@0 blksize@4
              * attributes@8 nlink@16 uid@20 gid@24 mode@28 ino@32 size@40 */
             unsigned char *sx = (unsigned char *)(uintptr_t)r[4];
@@ -2860,7 +2937,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * previous version always called host faccessat with flags=0,
          * silently dropping AT_EACCESS (and turning a faccessat2
          * into a different syscall). */
-        if (ag && rb_is_fake_path(ag))
+        char exe[PATH_MAX_RB];
+        if (rb_exe_target(ag, exe, sizeof(exe)))
+            res = 0;
+        else if (ag && rb_is_fake_path(ag))
             res = 0;
         else if (ag && !strncmp(ag, "/dev/socket/", 12) && ag[12] &&
                  !strchr(ag + 12, '/'))
@@ -2917,10 +2997,10 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_readlinkat: {
         const char *path = (const char *)r[1];
         char gpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest(path, gpath, sizeof(gpath));
+        const char *ag = rb_abs_guest_at(r[0], path, gpath, sizeof(gpath));
         const char *target = NULL;
         char hbuf[PATH_MAX_RB], gbuf[PATH_MAX_RB];
-        if (ag && !strcmp(ag, "/proc/self/exe")) {
+        if (ag && (!strcmp(ag, "/proc/self/exe") || !strcmp(ag, "/proc/thread-self/exe"))) {
             target = rb_guest_exe;
         } else if (ag && !strncmp(ag, "/proc/self/fd/", 14)) {
             ssize_t n = HOST_CALL(__NR_readlinkat, AT_FDCWD, r[1], (long)hbuf, sizeof(hbuf) - 1, 0, 0);
@@ -3751,6 +3831,36 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         }
         hr = rb_unix_addr(nr, r[0], (const void *)(uintptr_t)r[1], r[2], &out, &outlen);
         res = (hr == RB_PASS) ? HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0) : hr;
+        if (nr == __NR_connect && r[0] >= 0 && r[0] < 4096 && r[1]) {
+            const struct sockaddr_un *gsa = (const struct sockaddr_un *)(uintptr_t)r[1];
+            const char *tag = NULL; int kind = FD_NONE;
+            if (gsa->sun_family == AF_UNIX && gsa->sun_path[0] == '/') {
+                if (!strcmp(gsa->sun_path, "/dev/socket/logdw")) { tag = "logdw"; kind = FD_LOGDW; }
+                else if (!strcmp(gsa->sun_path, "/dev/socket/tombstoned")) { tag = "tombstoned"; kind = FD_TOMBSTONED; }
+            }
+            if (tag) {
+                rb_log("connect %s fd=%ld -> %ld host=%s", tag, r[0], res,
+                       hr == 1 ? out.sun_path : "(pass)");
+                rb_fd_kind[r[0]] = kind;
+                if (res < 0) {
+                    /* Sink: tombstoned/logd died first round, guest
+                     * never writes and abort msg vanishes (Build51).
+                     * Socketpair in place of fd; writes trapped and
+                     * dumped to init.out. */
+                    int type = SOCK_STREAM; socklen_t tl = sizeof(type);
+                    int sv[2];
+                    HOST_CALL(__NR_getsockopt, r[0], SOL_SOCKET, SO_TYPE, (long)&type, (long)&tl, 0);
+                    if (HOST_CALL(__NR_socketpair, AF_UNIX, (type & 0xf) | SOCK_CLOEXEC, 0, (long)sv, 0, 0) == 0) {
+                        HOST_CALL(__NR_dup3, sv[0], r[0], 0, 0, 0, 0);
+                        HOST_CALL(__NR_close, sv[0], 0, 0, 0, 0, 0);
+                        rb_fd_peer[r[0]] = sv[1] + 1;
+                        rb_fd_kind[r[0]] = kind;
+                        rb_log("connect %s failed %ld: sink installed fd=%ld", tag, res, r[0]);
+                        res = 0;
+                    }
+                }
+            }
+        }
         break;
     }
 #endif
@@ -4438,6 +4548,21 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         break;
     }
 #endif
+    case 64: /* write: pinned, dump logdw/tombstoned only */
+    case 66: { /* writev */
+        const char *tag = rb_fd_tag_name(r[0]);
+        if (tag) {
+            if (nr == 64) rb_dump_payload(tag, r[0], (const void *)(uintptr_t)r[1], (size_t)r[2]);
+            else rb_dump_iov(tag, r[0], (const struct iovec *)(uintptr_t)r[1], (int)r[2]);
+        }
+        res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        if (tag && r[0] >= 0 && r[0] < 4096 && rb_fd_peer[r[0]]) {
+            char drain[4096];
+            while (HOST_CALL(__NR_recvfrom, rb_fd_peer[r[0]] - 1, (long)drain,
+                             sizeof(drain), MSG_DONTWAIT, 0, 0) > 0) { }
+        }
+        break;
+    }
 #ifdef __NR_sendto
     case __NR_sendto: {
         struct sockaddr_un out;
@@ -4445,6 +4570,8 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         long t = (r[4] && r[5] >= (long)sizeof(sa_family_t))
                      ? rb_unix_to_host((const void *)(uintptr_t)r[4], r[5], &out, &outlen)
                      : 0;
+        { const char *tag = rb_fd_tag_name(r[0]);
+          if (tag) rb_dump_payload(tag, r[0], (const void *)(uintptr_t)r[1], (size_t)r[2]); }
         if (t == 1) res = HOST_CALL(nr, r[0], r[1], r[2], r[3], (long)&out, (long)outlen);
         else if (t < 0) res = t;
         else res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
@@ -4459,6 +4586,8 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         long t = 0;
         if (gm && gm->msg_name && gm->msg_namelen >= (socklen_t)sizeof(sa_family_t))
             t = rb_unix_to_host(gm->msg_name, gm->msg_namelen, &out, &outlen);
+        { const char *tag = rb_fd_tag_name(r[0]);
+          if (tag && gm) rb_dump_iov(tag, r[0], gm->msg_iov, (int)gm->msg_iovlen); }
         if (t == 1) {
             struct msghdr hm = *gm;
             hm.msg_name = &out;
@@ -4957,6 +5086,8 @@ static const int rb_trapped[] = {
 #ifdef __NR_bind
     __NR_bind,
     __NR_connect,
+    64, /* write */
+    66, /* writev */
     __NR_getsockname,
     __NR_getpeername,
     __NR_fstat,

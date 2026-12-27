@@ -8,3 +8,20 @@ include android-1.0-1.5
 vendor = google
 name = Google 1.1（Cupcake 世代）
 sdk = 2
+
+# 1.1 輸入分發（diag 20261227-1515：觸控與 BACK/MENU 全死，
+# EventHub 有讀、KeyInputQueue 不分發）：guest-touch 無專屬 .kl
+# 時靠韌體 qwerty.kl fallback，BACK/MENU 若 WAKE_DROPPED 或
+# 映射缺失，客體 PMS 認為螢幕關時 preprocessEvent 整批丟。
+# 種 WAKE（非 DROPPED）專屬 keylayout，鍵能喚醒、觸控跟著活。
+[files]
+system/usr/keylayout/guest-touch.kl <<END
+key 158 BACK WAKE
+key 139 MENU WAKE
+key 172 HOME WAKE
+key 102 HOME WAKE
+key 217 SEARCH WAKE
+key 114 VOLUME_DOWN WAKE
+key 115 VOLUME_UP WAKE
+key 116 POWER WAKE
+END

@@ -89,9 +89,13 @@ data class FirmwareInfo(
             )
         }
 
-        /** 廠商名正規化：小寫、只留英數（HTC→htc、Google→google）。 */
+        /**
+         * 廠商名正規化：小寫、取第一段英數。
+         * HTC Tattoo brand=htc_wwe，舊寫法把底線刪掉變 htcwwe，
+         * 跟 htc 檔對不上、廠商檔整份沒套（diag 20261227-1518）。
+         */
         fun normalizeVendor(raw: String): String =
-            raw.lowercase().filter { it.isLetterOrDigit() }
+            raw.lowercase().split(Regex("[^a-z0-9]+")).firstOrNull { it.isNotEmpty() } ?: ""
 
         fun parseBuildProp(text: String): FirmwareInfo {
             val map = text.lineSequence()
@@ -108,7 +112,9 @@ data class FirmwareInfo(
                 build = map["ro.build.id"] ?: map["ro.build.display.id"] ?: "?",
                 abi = map["ro.product.cpu.abi"] ?: "?",
                 density = map["ro.sf.lcd_density"]?.toIntOrNull() ?: 0,
-                vendor = normalizeVendor(map["ro.product.brand"] ?: map["ro.product.manufacturer"] ?: ""),
+                // manufacturer 優先：HTC 的 manufacturer=HTC，
+                // brand 是 htc_wwe 這種地區形狀。
+                vendor = normalizeVendor(map["ro.product.manufacturer"] ?: map["ro.product.brand"] ?: ""),
             )
         }
     }
