@@ -54,6 +54,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/auxv.h>
@@ -153,6 +156,8 @@ static unsigned int rb_cap_eff[2], rb_cap_perm[2], rb_cap_inh[2];
 static unsigned int rb_cap_bset[2], rb_cap_amb[2];
 static int rb_keepcaps;
 static unsigned int rb_securebits; /* PR_SET_SECUREBITS record; SECBIT_KEEP_CAPS=1<<4 */
+static int rb_no_new_privs;    /* PR_SET_NO_NEW_PRIVS model (opt 39 reads it back); survives exec */
+static int rb_seccomp_mode;    /* PR_GET_SECCOMP model: 0 none, 1 strict, 2 filter; survives exec */
 static int rb_trace_on;
 struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, a3, res; uintptr_t pc, lr; char path[96]; };
 /* Main image extent as loaded (for the fake /proc/self/maps: parsers
@@ -169,7 +174,7 @@ static uintptr_t rb_arena_next = ARENA_START;
 static uintptr_t rb_heap_cur;
 static uintptr_t rb_stack_next = STACK_START;
 
-enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5, FD_LOGDW = 6, FD_TOMBSTONED = 7 };
+enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5, FD_LOGDW = 6, FD_TOMBSTONED = 7, FD_TUN = 8, FD_NETLINK = 9 };
 static int rb_fd_peer[4096]; /* sink peer fd+1, 0=none */
 static unsigned char rb_fd_kind[4096];
 /* /proc/self/attr/<name> write sinks: which attribute a memfd opened for
@@ -1875,6 +1880,1061 @@ static long rb_try_open_special(const char *ag, long flags, bool *handled)
     return 0;
 }
 
+
+/* ---------- guest VPN (native mode) ----------
+ *
+ * Parity with the QEMU engine (engine/rb/rb_vpn.c + radiod): /dev/tun
+ * becomes a SEQPACKET connection to radiod's tun.sock, tun* iface
+ * ioctls and netd's fwmark route/rule programming (4.4 forks
+ * /system/bin/ip for RTM_NEWROUTE/NEWRULE, 5.0+ netd sends netlink
+ * itself) are translated to radiod ctl commands, SO_MARK is absorbed
+ * (host setsockopt(SO_MARK) is EPERM without CAP_NET_ADMIN, and on
+ * 5.0+ fwmarkd marks every app socket through it -- an EPERM there
+ * fails the app's connect), and routed connect/sendto traffic is
+ * redirected to radiod's proxy ports with peer addresses restored on
+ * recv/getpeername.  Everything is gated on GUEST_VPN (rb_vpn_dir):
+ * unset means the old passthrough behaviour, untouched.
+ *
+ * Handler safety: only HOST_CALL raw syscalls and pure-computation
+ * libc (snprintf/memcpy/inet_ntop/inet_pton) -- the rb_log rules.
+ */
+
+#define RB_TUN_INDEX 20        /* tunN guest ifindex (radiod agrees) */
+#define RB_PROXY_FIRST 24000   /* radiod TCP/UDP proxy port ranges */
+#define RB_PROXY_LAST 27999
+/* RB_RT_TABLE_MAIN etc. are numeric below (avoids rtnetlink.h). */
+
+static char rb_vpn_dir[PATH_MAX_RB];  /* GUEST_VPN; "" = VPN off */
+static uint32_t rb_fd_mark[4096];
+static unsigned char rb_fd_mark_set[4096];
+static unsigned char rb_fd_protect[4096];  /* protect mark / non-tun bind */
+static uint32_t rb_fd_nlpid[4096];
+static char rb_fd_tunname[4096][16];
+
+static void rb_fd_state_fresh(int fd)
+{
+    if (fd < 0 || fd >= 4096) return;
+    rb_fd_mark[fd] = 0;
+    rb_fd_mark_set[fd] = 0;
+    rb_fd_protect[fd] = 0;
+    rb_fd_nlpid[fd] = 0;
+    rb_fd_tunname[fd][0] = 0;
+}
+
+static void rb_fd_state_clear(int fd)
+{
+    if (fd < 0 || fd >= 4096) return;
+    if (rb_fd_kind[fd] == FD_NETLINK && rb_fd_peer[fd]) {
+        HOST_CALL(__NR_close, rb_fd_peer[fd] - 1, 0, 0, 0, 0, 0);
+        rb_fd_peer[fd] = 0;
+    }
+    rb_fd_state_fresh(fd);
+}
+
+static void rb_fd_state_copy(int dst, int src)
+{
+    if (dst < 0 || dst >= 4096 || src < 0 || src >= 4096) return;
+    rb_fd_mark[dst] = rb_fd_mark[src];
+    rb_fd_mark_set[dst] = rb_fd_mark_set[src];
+    rb_fd_protect[dst] = rb_fd_protect[src];
+    rb_fd_nlpid[dst] = rb_fd_nlpid[src];
+    memcpy(rb_fd_tunname[dst], rb_fd_tunname[src],
+           sizeof(rb_fd_tunname[dst]));
+}
+
+static void rb_vpn_fd_reset_all(void)
+{
+    memset(rb_fd_mark, 0, sizeof(rb_fd_mark));
+    memset(rb_fd_mark_set, 0, sizeof(rb_fd_mark_set));
+    memset(rb_fd_protect, 0, sizeof(rb_fd_protect));
+    memset(rb_fd_nlpid, 0, sizeof(rb_fd_nlpid));
+    memset(rb_fd_tunname, 0, sizeof(rb_fd_tunname));
+}
+
+static bool rb_tun_name(const char *n)
+{
+    return !strncmp(n, "tun", 3) && n[3] >= '0' && n[3] <= '9';
+}
+
+static bool rb_tun_by_index(int index, char name[16])
+{
+    if (index < RB_TUN_INDEX || index >= RB_TUN_INDEX + 32) return false;
+    snprintf(name, 16, "tun%d", index - RB_TUN_INDEX);
+    return true;
+}
+
+/* protect 的 mark 形狀：5.0+ fwmark bit17；4.4 的 PROTECT_MARK=1。 */
+static bool rb_mark_is_protect(uint32_t mark)
+{
+    return (mark & (1u << 17)) || mark == 1;
+}
+
+static volatile int rb_vpn_spin;
+
+static void rb_vpn_lock(void)
+{
+    while (__atomic_exchange_n((int *)&rb_vpn_spin, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield" ::: "memory");
+}
+
+static void rb_vpn_unlock(void)
+{
+    __atomic_store_n((int *)&rb_vpn_spin, 0, __ATOMIC_RELEASE);
+}
+
+static int rb_sock_int(int fd, int opt)
+{
+    int v = 0;
+    socklen_t l = sizeof(v);
+
+    if (HOST_CALL(__NR_getsockopt, fd, SOL_SOCKET, opt, (long)&v,
+                  (long)&l, 0) == 0)
+        return v;
+    return 0;
+}
+
+/* Dial <rb_vpn_dir>/<name> (SEQPACKET); -1 on failure. */
+static int rb_vpn_dial(const char *name, int nonblock, int cloexec)
+{
+    struct sockaddr_un sa;
+    int fd;
+    long r;
+
+    if (!rb_vpn_dir[0]) return -1;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/%s", rb_vpn_dir, name)
+        >= (int)sizeof(sa.sun_path))
+        return -1;
+    fd = (int)HOST_CALL(__NR_socket, AF_UNIX,
+                        SOCK_SEQPACKET | (nonblock ? SOCK_NONBLOCK : 0) |
+                        (cloexec ? SOCK_CLOEXEC : 0), 0, 0, 0, 0);
+    if (fd < 0) return -1;
+    r = HOST_CALL(__NR_connect, fd, (long)&sa, sizeof(sa), 0, 0, 0);
+    if (r < 0) {
+        HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    return fd;
+}
+
+/* poll (<=3 s total) then one read; keeps retrying on EAGAIN/EINTR. */
+static long rb_vpn_wait_read(int fd, char *buf, size_t cap)
+{
+    long waited = 0;
+
+    for (;;) {
+        struct pollfd pfd;
+        struct timespec ts;
+        long pr;
+
+        ts.tv_sec = 0;
+        ts.tv_nsec = 250000000;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = HOST_CALL(__NR_ppoll, (long)&pfd, 1, (long)&ts, 0, 0, 0);
+        if (pr > 0) {
+            long n = HOST_CALL(__NR_read, fd, (long)buf, cap - 1, 0, 0, 0);
+            if (n >= 0) return n;
+            if (n != -EAGAIN && n != -EINTR) return n;
+        } else if (pr < 0 && pr != -EINTR) {
+            return pr;
+        }
+        waited += 250;
+        if (waited >= 3000) return -1;
+    }
+}
+
+/* One ctl.sock question/answer (fresh connection, closes after). */
+static bool rb_vpn_ask(char *reply, size_t cap, const char *fmt, ...)
+{
+    char req[256];
+    va_list ap;
+    int fd;
+    long n;
+
+    va_start(ap, fmt);
+    vsnprintf(req, sizeof(req), fmt, ap);
+    va_end(ap);
+    fd = rb_vpn_dial("ctl.sock", 0, 1);
+    if (fd < 0) return false;
+    n = HOST_CALL(__NR_write, fd, (long)req, strlen(req), 0, 0, 0);
+    if (n >= 0) {
+        n = rb_vpn_wait_read(fd, reply, cap);
+        if (n > 0) reply[n] = 0;
+    }
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    return n > 0;
+}
+
+static bool rb_vpn_up(void)
+{
+    char path[PATH_MAX_RB];
+
+    if (!rb_vpn_dir[0]) return false;
+    snprintf(path, sizeof(path), "%s/up", rb_vpn_dir);
+    return HOST_CALL(__NR_faccessat, AT_FDCWD, (long)path, F_OK, 0, 0, 0) == 0;
+}
+
+static long rb_vpn_reply_status(bool ok, const char *reply)
+{
+    if (!ok || !strcmp(reply, "nodev")) return -ENODEV;
+    return strcmp(reply, "err") ? 0 : -EINVAL;
+}
+
+static long rb_open_tun(long flags)
+{
+    int fd = rb_vpn_dial("tun.sock",
+                         (flags & O_NONBLOCK) != 0,
+                         (flags & O_CLOEXEC) != 0);
+
+    if (fd < 0) return -ENOENT;
+    if (fd < 4096) {
+        rb_fd_state_fresh(fd);
+        rb_fd_kind[fd] = FD_TUN;
+    }
+    return fd;
+}
+
+/* TUNSETIFF：把 IF 請求送到 radiod（在這個 fd 本體上），名字寫回。 */
+static long rb_tun_setiff(int fd, void *ifr)
+{
+    char name[16], reply[16], req[64];
+    uint16_t flags;
+    long n;
+
+    if (!ifr || fd < 0 || fd >= 4096) return -EFAULT;
+    flags = *(uint16_t *)((char *)ifr + 16);
+    if ((flags & 0x0f) != 1 /* IFF_TUN */) return -EINVAL;
+    memcpy(name, ifr, 15);
+    name[15] = 0;
+    snprintf(req, sizeof(req), "IF %s %u", name[0] ? name : "-", flags);
+    if (HOST_CALL(__NR_write, fd, (long)req, strlen(req), 0, 0, 0) < 0)
+        return -EBUSY;
+    n = rb_vpn_wait_read(fd, reply, sizeof(reply));
+    if (n <= 0) return -EBUSY;
+    reply[n] = 0;
+    memset(ifr, 0, 16);
+    if (strlen(reply) < 15)
+        memcpy(ifr, reply, strlen(reply));
+    else
+        memcpy(ifr, reply, 15);
+    snprintf(rb_fd_tunname[fd], sizeof(rb_fd_tunname[fd]), "%s", reply);
+    return 0;
+}
+
+static long rb_tun_getiff(int fd, void *ifr)
+{
+    const char *name = "tun0";
+
+    if (!ifr) return -EFAULT;
+    if (fd >= 0 && fd < 4096 && rb_fd_tunname[fd][0])
+        name = rb_fd_tunname[fd];
+    memset(ifr, 0, 18);
+    memcpy(ifr, name, strlen(name) < 15 ? strlen(name) : 15);
+    *(uint16_t *)((char *)ifr + 16) = 1 | 0x1000;  /* IFF_TUN | IFF_NO_PI */
+    return 0;
+}
+
+/* ---------------------------------------------------------- 路由導向 */
+
+typedef struct {
+    bool set;
+    bool v6;
+    uint16_t port;
+    uint8_t addr[16];
+} RbDstN;
+
+static RbDstN rb_vpn_dsts[RB_PROXY_LAST - RB_PROXY_FIRST + 1];
+
+static const uint8_t rb_mapped_loopback[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1
+};
+
+static bool rb_ask_via(char *reply, size_t cap, char kind, const char *ip,
+                       unsigned port)
+{
+    static struct {
+        char key[64];
+        char reply[32];
+        long until_ms;
+    } cache[4];
+    static unsigned next;
+    struct timespec ts;
+    long now_ms;
+    char key[64];
+    int i;
+    bool hit = false;
+
+    HOST_CALL(__NR_clock_gettime, CLOCK_MONOTONIC, (long)&ts, 0, 0, 0, 0);
+    now_ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    snprintf(key, sizeof(key), "%c %s %u", kind, ip, port);
+    rb_vpn_lock();
+    for (i = 0; i < 4; i++) {
+        if (cache[i].until_ms > now_ms && !strcmp(cache[i].key, key)) {
+            snprintf(reply, cap, "%s", cache[i].reply);
+            hit = true;
+            break;
+        }
+    }
+    rb_vpn_unlock();
+    if (hit) return true;
+    if (!rb_vpn_ask(reply, cap, "via %s", key)) return false;
+    rb_vpn_lock();
+    i = next++ % 4;
+    snprintf(cache[i].key, sizeof(cache[i].key), "%s", key);
+    snprintf(cache[i].reply, sizeof(cache[i].reply), "%s", reply);
+    cache[i].until_ms = now_ms + 2000;
+    rb_vpn_unlock();
+    return true;
+}
+
+/* 0=direct（不變） 1=routed（addr 已改成代理埠） 2=protected <0 errno */
+static int rb_vpn_route_inet(int fd, void *addr, size_t len)
+{
+    struct sockaddr_in *in = addr;
+    struct sockaddr_in6 *in6 = addr;
+    char ip[INET6_ADDRSTRLEN], reply[32];
+    const uint8_t *a4 = NULL;
+    int family, type, proto;
+    unsigned local;
+    uint16_t port;
+
+    if (!rb_vpn_dir[0] || fd < 0 || fd >= 4096 || !addr ||
+        len < sizeof(sa_family_t))
+        return 0;
+    family = ((struct sockaddr *)addr)->sa_family;
+    if (family == AF_INET && len >= sizeof(*in)) {
+        a4 = (const uint8_t *)&in->sin_addr;
+        port = ntohs(in->sin_port);
+    } else if (family == AF_INET6 && len >= sizeof(*in6)) {
+        if (IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) ||
+            IN6_IS_ADDR_UNSPECIFIED(&in6->sin6_addr))
+            return 0;
+        if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr))
+            a4 = in6->sin6_addr.s6_addr + 12;
+        port = ntohs(in6->sin6_port);
+    } else {
+        return 0;
+    }
+    /* 本機與虛擬區網直通；protect 的 socket 直連；VPN 沒在跑也直通。 */
+    if (port == 0 || (a4 && (a4[0] == 127 || !(a4[0] | a4[1] | a4[2] | a4[3]))))
+        return 0;
+    if (rb_fd_protect[fd]) return 2;
+    if (!rb_vpn_up()) return 0;
+    type = rb_sock_int(fd, SO_TYPE);
+    proto = rb_sock_int(fd, SO_PROTOCOL);
+    if (!((type == SOCK_STREAM && proto == IPPROTO_TCP) ||
+          (type == SOCK_DGRAM && proto == IPPROTO_UDP)))
+        return 0;
+    if (a4)
+        inet_ntop(AF_INET, a4, ip, sizeof(ip));
+    else
+        inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof(ip));
+    if (!rb_ask_via(reply, sizeof(reply), type == SOCK_STREAM ? 't' : 'u',
+                    ip, port))
+        return 0;
+    if (!strcmp(reply, "unreach")) return -ENETUNREACH;
+    if (sscanf(reply, "port %u", &local) != 1 ||
+        local < RB_PROXY_FIRST || local > RB_PROXY_LAST)
+        return 0;
+    rb_vpn_lock();
+    {
+        RbDstN *d = &rb_vpn_dsts[local - RB_PROXY_FIRST];
+
+        d->v6 = !a4;
+        d->port = port;
+        memset(d->addr, 0, 16);
+        if (a4)
+            memcpy(d->addr, a4, 4);
+        else
+            memcpy(d->addr, &in6->sin6_addr, 16);
+        d->set = true;
+    }
+    rb_vpn_unlock();
+    if (family == AF_INET) {
+        in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        in->sin_port = htons(local);
+    } else {
+        memcpy(&in6->sin6_addr, rb_mapped_loopback, 16);
+        in6->sin6_port = htons(local);
+        in6->sin6_scope_id = 0;
+    }
+    return 1;
+}
+
+static bool rb_vpn_lookup_dst(unsigned local, RbDstN *out)
+{
+    bool have = false;
+
+    rb_vpn_lock();
+    if (rb_vpn_dsts[local - RB_PROXY_FIRST].set) {
+        *out = rb_vpn_dsts[local - RB_PROXY_FIRST];
+        have = true;
+    }
+    rb_vpn_unlock();
+    if (have) return true;
+    {
+        char reply[128], ip[INET6_ADDRSTRLEN];
+        unsigned port;
+
+        if (!rb_vpn_ask(reply, sizeof(reply), "who %u", local) ||
+            sscanf(reply, "%45s %u", ip, &port) != 2)
+            return false;
+        rb_vpn_lock();
+        {
+            RbDstN *d = &rb_vpn_dsts[local - RB_PROXY_FIRST];
+
+            d->v6 = strchr(ip, ':') != NULL;
+            memset(d->addr, 0, 16);
+            if (inet_pton(d->v6 ? AF_INET6 : AF_INET, ip, d->addr) != 1) {
+                rb_vpn_unlock();
+                return false;
+            }
+            d->port = port;
+            d->set = true;
+            *out = *d;
+        }
+        rb_vpn_unlock();
+        return true;
+    }
+}
+
+static bool rb_vpn_restore_inet(void *addr, size_t len)
+{
+    struct sockaddr_in *in = addr;
+    struct sockaddr_in6 *in6 = addr;
+    int family;
+    unsigned local;
+    RbDstN d;
+
+    if (!rb_vpn_dir[0] || !addr || len < sizeof(*in)) return false;
+    family = ((struct sockaddr *)addr)->sa_family;
+    if (family == AF_INET && ntohl(in->sin_addr.s_addr) == INADDR_LOOPBACK) {
+        local = ntohs(in->sin_port);
+    } else if (family == AF_INET6 && len >= sizeof(*in6) &&
+               !memcmp(&in6->sin6_addr, rb_mapped_loopback, 16)) {
+        local = ntohs(in6->sin6_port);
+    } else {
+        return false;
+    }
+    if (local < RB_PROXY_FIRST || local > RB_PROXY_LAST ||
+        !rb_vpn_lookup_dst(local, &d))
+        return false;
+    if (family == AF_INET) {
+        if (d.v6) return false;
+        memcpy(&in->sin_addr, d.addr, 4);
+        in->sin_port = htons(d.port);
+    } else {
+        if (d.v6) {
+            memcpy(&in6->sin6_addr, d.addr, 16);
+        } else {
+            memcpy(&in6->sin6_addr, rb_mapped_loopback, 12);
+            memcpy(in6->sin6_addr.s6_addr + 12, d.addr, 4);
+        }
+        in6->sin6_port = htons(d.port);
+    }
+    return true;
+}
+
+/* ---------------------------------------------------- tun* 介面 ioctl */
+
+static bool rb_vpn_route_ioctl(int fd, unsigned cmd, uintptr_t arg,
+                               long *res)
+{
+    bool add = cmd == 0x890B;      /* SIOCADDRT */
+    int domain = rb_sock_int(fd, SO_DOMAIN);
+    char name[16], ip[INET6_ADDRSTRLEN], reply[16];
+    const uint8_t *rt;
+    int prefix;
+
+    if (!arg) return false;
+    rt = (const uint8_t *)(uintptr_t)arg;
+    if (domain == AF_INET6) {          /* in6_rtmsg (LP64): len@52, ifindex@76 */
+        if (!rb_tun_by_index(*(const int *)(rt + 76), name)) return false;
+        inet_ntop(AF_INET6, rt, ip, sizeof(ip));
+        prefix = *(const uint16_t *)(rt + 52);
+    } else {                           /* rtentry 兩種版位（同 rb_vpn.c） */
+        static const struct { int dev, dst, mask; } layouts[] = {
+            { 88, 12, 44 }, { 80, 4, 36 },
+        };
+        bool found = false;
+        size_t i;
+
+        for (i = 0; i < 2 && !found; i++) {
+            uintptr_t dev = *(const uintptr_t *)(rt + layouts[i].dev);
+            const char *s = dev ? (const char *)(uintptr_t)dev : NULL;
+
+            if (s && rb_tun_name(s)) {
+                snprintf(name, sizeof(name), "%s", s);
+                inet_ntop(AF_INET, rt + layouts[i].dst, ip, sizeof(ip));
+                prefix = __builtin_popcount(
+                    *(const uint32_t *)(rt + layouts[i].mask));
+                found = true;
+            }
+        }
+        if (!found) return false;
+    }
+    *res = rb_vpn_reply_status(
+        rb_vpn_ask(reply, sizeof(reply), "route %s %s %s/%d",
+                   add ? "add" : "del", name, ip, prefix), reply);
+    return true;
+}
+
+static bool rb_vpn_iface_ioctl(int fd, unsigned cmd, uintptr_t arg, long *res)
+{
+    char name[16], value[INET6_ADDRSTRLEN], addr[16], mask[16], reply[128];
+    int index, mtu, prefix;
+    unsigned flags;
+    uint8_t *ifr;
+    char *colon;
+
+    switch (cmd) {
+    case 0x890B: case 0x890C:          /* SIOCADDRT / SIOCDELRT */
+        return rb_vpn_route_ioctl(fd, cmd, arg, res);
+    case 0x8913: case 0x8914:          /* SIOC[GS]IFFLAGS */
+    case 0x8915: case 0x8916:          /* SIOC[GS]IFADDR */
+    case 0x8917: case 0x8918:          /* SIOC[GS]IFDSTADDR */
+    case 0x8919: case 0x891A:          /* SIOC[GS]IFBRDADDR */
+    case 0x891B: case 0x891C:          /* SIOC[GS]IFNETMASK */
+    case 0x8921: case 0x8922:          /* SIOC[GS]IFMTU */
+    case 0x8927:                       /* SIOCGIFHWADDR */
+    case 0x8933:                       /* SIOCGIFINDEX */
+    case 0x8936:                       /* SIOCDIFADDR */
+        break;
+    default:
+        return false;
+    }
+    if (!arg) return false;
+    ifr = (uint8_t *)(uintptr_t)arg;
+    if (cmd == 0x8916 && rb_sock_int(fd, SO_DOMAIN) == AF_INET6) {
+        /* in6_ifreq：addr@0、prefixlen@16、ifindex@20 */
+        if (!rb_tun_by_index(*(const int *)(ifr + 20), name)) return false;
+        inet_ntop(AF_INET6, ifr, value, sizeof(value));
+        prefix = *(const int *)(ifr + 16);
+        *res = rb_vpn_reply_status(
+            rb_vpn_ask(reply, sizeof(reply), "if %s addr6 %s/%d",
+                       name, value, prefix), reply);
+        return true;
+    }
+    memcpy(name, ifr, 15);
+    name[15] = 0;
+    colon = strchr(name, ':');         /* tun0:1 別名 */
+    if (colon) *colon = 0;
+    if (!rb_tun_name(name)) return false;
+
+    switch (cmd) {
+    case 0x8914:
+        *res = rb_vpn_reply_status(
+            rb_vpn_ask(reply, sizeof(reply), "if %s flags %u", name,
+                       *(const uint16_t *)(ifr + 16)), reply);
+        break;
+    case 0x8922:
+        *res = rb_vpn_reply_status(
+            rb_vpn_ask(reply, sizeof(reply), "if %s mtu %d", name,
+                       *(const int *)(ifr + 16)), reply);
+        break;
+    case 0x8916: case 0x891C:
+        inet_ntop(AF_INET, ifr + 20, value, sizeof(value));
+        *res = rb_vpn_reply_status(
+            rb_vpn_ask(reply, sizeof(reply), "if %s %s %s", name,
+                       cmd == 0x8916 ? "addr" : "mask", value), reply);
+        break;
+    case 0x8918: case 0x891A: case 0x8936:
+        *res = 0;
+        break;
+    default:
+        if (!rb_vpn_ask(reply, sizeof(reply), "if %s get", name) ||
+            sscanf(reply, "ok %d %u %d %15s %15s", &index, &flags, &mtu,
+                   addr, mask) != 5) {
+            *res = -ENODEV;
+            break;
+        }
+        *res = 0;
+        memset(ifr + 16, 0, 16);
+        if (cmd == 0x8913) {
+            *(uint16_t *)(ifr + 16) = (uint16_t)flags;
+        } else if (cmd == 0x8921) {
+            *(int *)(ifr + 16) = mtu;
+        } else if (cmd == 0x8933) {
+            *(int *)(ifr + 16) = index;
+        } else if (cmd == 0x8927) {
+            *(uint16_t *)(ifr + 16) = 65534;   /* ARPHRD_NONE */
+        } else {
+            *(uint16_t *)(ifr + 16) = AF_INET;
+            if (cmd != 0x8919)   /* 點對點介面沒有廣播位址 */
+                inet_pton(AF_INET, cmd == 0x891B ? mask : addr, ifr + 20);
+        }
+        break;
+    }
+    return true;
+}
+
+/* ------------------------------------------- netlink 路由翻譯
+ * （engine/rb/rb_vpn.c 的 rb_vpn_netlink 移植；原則見那邊的註解。）
+ */
+
+#define RB_NL_MAX_TABLES 16
+#define RB_NL_MAX_PENDING 16
+#define RB_RT_TABLE_UNSPEC_N 0
+#define RB_RT_TABLE_DEFAULT_N 253
+#define RB_RT_TABLE_MAIN_N 254
+#define RB_RT_TABLE_LOCAL_N 255
+
+typedef struct {
+    char text[96];
+} RbNlActionN;
+
+typedef struct {
+    uint32_t table;
+    char iface[16];
+} RbNlTableN;
+
+typedef struct {
+    bool set;
+    bool add;
+    uint32_t table;
+    int family;
+    int prefix;
+    int addrlen;
+    uint8_t addr[16];
+} RbNlPendingN;
+
+static RbNlTableN rb_nl_tables[RB_NL_MAX_TABLES];
+static unsigned rb_nl_table_next;
+static RbNlPendingN rb_nl_pending[RB_NL_MAX_PENDING];
+static unsigned rb_nl_pending_next;
+
+static uint16_t rb_nl_rd16(const uint8_t *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint32_t rb_nl_rd32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+typedef struct {
+    const uint8_t *dst;
+    int dstlen;
+    const uint8_t *addr;
+    int addrlen;
+    uint32_t oif;
+    bool has_oif;
+    uint32_t table_attr;
+    bool has_table;
+    uint32_t fwmark;
+    bool has_fwmark;
+} RbNlAttrsN;
+
+static void rb_nl_collect(const uint8_t *a, size_t len, RbNlAttrsN *o)
+{
+    memset(o, 0, sizeof(*o));
+    while (len >= 4) {
+        uint16_t alen = rb_nl_rd16(a);
+        uint16_t type = rb_nl_rd16(a + 2);
+        const uint8_t *data;
+        int dlen;
+        size_t step;
+
+        if (alen < 4 || alen > len) break;
+        data = a + 4;
+        dlen = alen - 4;
+        switch (type) {
+        case 1:                  /* RTA_DST／FRA_DST／IFA_ADDRESS */
+            o->dst = data;
+            o->dstlen = dlen;
+            if (!o->addr) {
+                o->addr = data;
+                o->addrlen = dlen;
+            }
+            break;
+        case 2:                  /* IFA_LOCAL */
+            if (!o->addr) {
+                o->addr = data;
+                o->addrlen = dlen;
+            }
+            break;
+        case 4:                  /* RTA_OIF */
+            if (dlen >= 4) {
+                o->oif = rb_nl_rd32(data);
+                o->has_oif = true;
+            }
+            break;
+        case 10:                 /* FRA_FWMARK */
+            if (dlen >= 4) {
+                o->fwmark = rb_nl_rd32(data);
+                o->has_fwmark = true;
+            }
+            break;
+        case 15:                 /* RTA_TABLE／FRA_TABLE */
+            if (dlen >= 4) {
+                o->table_attr = rb_nl_rd32(data);
+                o->has_table = true;
+            }
+            break;
+        default:
+            break;
+        }
+        step = (alen + 3u) & ~3u;
+        if (step >= len) break;
+        a += step;
+        len -= step;
+    }
+}
+
+static void rb_nl_act(RbNlActionN *acts, int *n, int max, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (*n >= max) return;
+    va_start(ap, fmt);
+    vsnprintf(acts[*n].text, sizeof(acts[*n].text), fmt, ap);
+    va_end(ap);
+    (*n)++;
+}
+
+static void rb_nl_format_ip(char *out, size_t cap, int family,
+                            const uint8_t *bytes, int len)
+{
+    uint8_t tmp[16] = { 0 };
+
+    if (bytes && len > 0)
+        memcpy(tmp, bytes, len < 16 ? len : 16);
+    inet_ntop(family == AF_INET6 || len > 4 ? AF_INET6 : AF_INET,
+              tmp, out, cap);
+}
+
+static bool rb_nl_map_get(uint32_t table, char name[16])
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_TABLES; i++) {
+        if (rb_nl_tables[i].table == table && rb_nl_tables[i].iface[0]) {
+            snprintf(name, 16, "%s", rb_nl_tables[i].iface);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rb_nl_map_set(uint32_t table, const char *iface)
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_TABLES; i++) {
+        if ((rb_nl_tables[i].table == table && rb_nl_tables[i].iface[0]) ||
+            !rb_nl_tables[i].iface[0]) {
+            rb_nl_tables[i].table = table;
+            snprintf(rb_nl_tables[i].iface,
+                     sizeof(rb_nl_tables[i].iface), "%s", iface);
+            return;
+        }
+    }
+    i = rb_nl_table_next++ % RB_NL_MAX_TABLES;
+    rb_nl_tables[i].table = table;
+    snprintf(rb_nl_tables[i].iface, sizeof(rb_nl_tables[i].iface),
+             "%s", iface);
+}
+
+static void rb_nl_map_del(uint32_t table)
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_TABLES; i++)
+        if (rb_nl_tables[i].table == table)
+            rb_nl_tables[i].iface[0] = 0;
+}
+
+static void rb_nl_pending_add(uint32_t table, bool add, int family,
+                              int prefix, const uint8_t *bytes, int len)
+{
+    RbNlPendingN *p =
+        &rb_nl_pending[rb_nl_pending_next++ % RB_NL_MAX_PENDING];
+
+    p->set = true;
+    p->table = table;
+    p->add = add;
+    p->family = family;
+    p->prefix = prefix;
+    p->addrlen = len;
+    memset(p->addr, 0, sizeof(p->addr));
+    if (bytes && len > 0)
+        memcpy(p->addr, bytes, len < 16 ? len : 16);
+}
+
+static void rb_nl_pending_flush(uint32_t table, const char *iface,
+                                RbNlActionN *acts, int *n, int max)
+{
+    int i;
+
+    for (i = 0; i < RB_NL_MAX_PENDING; i++) {
+        RbNlPendingN *p = &rb_nl_pending[i];
+        char ip[INET6_ADDRSTRLEN];
+
+        if (!p->set || p->table != table) continue;
+        rb_nl_format_ip(ip, sizeof(ip), p->family, p->addr, p->addrlen);
+        rb_nl_act(acts, n, max, "route %s %s %s/%d", p->add ? "add" : "del",
+                  iface, ip, p->prefix);
+        p->set = false;
+    }
+}
+
+static int rb_nl_translate(const uint8_t *m, size_t len, RbNlActionN *acts,
+                           int max)
+{
+    const uint8_t *pay = m + 16;
+    size_t paylen = len - 16;
+    uint16_t type = rb_nl_rd16(m + 4);
+    int n = 0;
+
+    rb_vpn_lock();
+    switch (type) {
+    case 24:                     /* RTM_NEWROUTE */
+    case 25: {                   /* RTM_DELROUTE */
+        RbNlAttrsN a;
+        char name[16], ip[INET6_ADDRSTRLEN];
+        uint32_t table;
+        bool add = type == 24, secondary;
+
+        if (paylen < 12) break;
+        table = pay[4];
+        rb_nl_collect(pay + 12, paylen - 12, &a);
+        if (a.has_table) table = a.table_attr;
+        if (!a.has_oif || !rb_tun_by_index((int)a.oif, name)) break;
+        secondary = table != RB_RT_TABLE_UNSPEC_N &&
+                    table != RB_RT_TABLE_DEFAULT_N &&
+                    table != RB_RT_TABLE_MAIN_N &&
+                    table != RB_RT_TABLE_LOCAL_N;
+        if (secondary && add) rb_nl_map_set(table, name);
+        rb_nl_format_ip(ip, sizeof(ip), pay[0], a.dst, a.dstlen);
+        rb_nl_act(acts, &n, max, "route %s %s %s/%d", add ? "add" : "del",
+                  name, ip, pay[1]);
+        if (secondary) {
+            if (add)
+                rb_nl_pending_flush(table, name, acts, &n, max);
+            else
+                rb_nl_map_del(table);
+        }
+        break;
+    }
+    case 32:                     /* RTM_NEWRULE */
+    case 33: {                   /* RTM_DELRULE */
+        RbNlAttrsN a;
+        char ip[INET6_ADDRSTRLEN], name[16];
+        uint32_t table;
+        bool add = type == 32;
+
+        if (paylen < 12 || pay[7] != 1 /* FR_ACT_TO_TBL */) break;
+        table = pay[4];
+        rb_nl_collect(pay + 12, paylen - 12, &a);
+        if (a.has_table) table = a.table_attr;
+        if (pay[1] == 0 || !a.dst) break;
+        rb_nl_format_ip(ip, sizeof(ip), pay[0], a.dst, a.dstlen);
+        if (table == RB_RT_TABLE_MAIN_N && !a.has_fwmark) {
+            rb_nl_act(acts, &n, max, "exempt %s %s/%d", add ? "add" : "del",
+                      ip, pay[1]);
+        } else if (rb_nl_map_get(table, name)) {
+            rb_nl_act(acts, &n, max, "route %s %s %s/%d",
+                      add ? "add" : "del", name, ip, pay[1]);
+        } else if (table != RB_RT_TABLE_MAIN_N) {
+            rb_nl_pending_add(table, add, pay[0], pay[1], a.dst, a.dstlen);
+        }
+        break;
+    }
+    case 20:                     /* RTM_NEWADDR */
+    case 21: {                   /* RTM_DELADDR */
+        RbNlAttrsN a;
+        char name[16], ip[INET6_ADDRSTRLEN];
+        bool add = type == 20;
+
+        if (paylen < 8 ||
+            !rb_tun_by_index((int)rb_nl_rd32(pay + 4), name))
+            break;
+        rb_nl_collect(pay + 8, paylen - 8, &a);
+        if (!a.addr) break;
+        rb_nl_format_ip(ip, sizeof(ip), pay[0], a.addr, a.addrlen);
+        if (pay[0] == AF_INET6) {
+            rb_nl_act(acts, &n, max, "if %s %s %s/%d", name,
+                      add ? "addr6" : "deladdr6", ip, pay[1]);
+        } else {
+            rb_nl_act(acts, &n, max, "if %s %s %s", name,
+                      add ? "addr" : "deladdr", ip);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    rb_vpn_unlock();
+    return n;
+}
+
+static void rb_vpn_netlink_translate(const uint8_t *m, size_t len)
+{
+    RbNlActionN acts[8];
+    char reply[16];
+    int n, i;
+
+    n = rb_nl_translate(m, len, acts, 8);
+    for (i = 0; i < n; i++)
+        rb_vpn_ask(reply, sizeof(reply), "%s", acts[i].text);
+}
+
+/* ---------------------------------------- 假 netlink 的回覆組裝
+ * （engine/senses/src/guest_net.c 的 make_* 對應版：guest0 + tun0–3
+ *  的 LINK dump、guest0 位址、ACK 與 DONE，讓 libnetlink 的
+ *  rtnl_talk／ll_init_map 與 netd 的 NetlinkClient 都能走完。） */
+
+static size_t rb_nl_put_attr(uint8_t *msg, size_t len, uint16_t type,
+                             const void *val, size_t n)
+{
+    uint8_t *a = msg + ((len + 3) & ~3u);
+    size_t alen = 4 + n, total = (alen + 3) & ~3u;
+
+    *(uint16_t *)a = (uint16_t)alen;
+    *(uint16_t *)(a + 2) = type;
+    if (n) memcpy(a + 4, val, n);
+    if (total > alen) memset(a + alen, 0, total - alen);
+    return total;
+}
+
+static void rb_nl_head(uint8_t *h, uint16_t type, uint16_t flags,
+                       uint32_t seq, uint32_t pid, size_t payload)
+{
+    memset(h, 0, 16);
+    *(uint32_t *)h = (uint32_t)(16 + payload);
+    *(uint16_t *)(h + 4) = type;
+    *(uint16_t *)(h + 6) = flags;
+    *(uint32_t *)(h + 8) = seq;
+    *(uint32_t *)(h + 12) = pid;
+}
+
+static size_t rb_nl_make_link(uint8_t *buf, uint32_t seq, uint32_t pid,
+                              int index, const char *name, size_t namelen,
+                              uint16_t type, uint32_t flags)
+{
+    uint8_t *ifi;
+    size_t len = 32;    /* hdr 16 + ifinfomsg 16 */
+
+    rb_nl_head(buf, 16 /* RTM_NEWLINK */, 2 /* NLM_F_MULTI */, seq, pid, 16);
+    ifi = buf + 16;
+    memset(ifi, 0, 16);
+    *(uint16_t *)(ifi + 2) = type;
+    *(int *)(ifi + 4) = index;
+    *(uint32_t *)(ifi + 8) = flags;
+    *(uint32_t *)(ifi + 12) = 0xffffffffu;
+    len += rb_nl_put_attr(buf, len, 3 /* IFLA_IFNAME */, name, namelen);
+    return len;
+}
+
+static size_t rb_nl_make_addr(uint8_t *buf, uint32_t seq, uint32_t pid)
+{
+    static const uint8_t ip[4] = { 10, 0, 2, 15 };
+    uint8_t *ifa;
+    size_t len = 24;    /* hdr 16 + ifaddrmsg 8 */
+
+    rb_nl_head(buf, 20 /* RTM_NEWADDR */, 2, seq, pid, 8);
+    ifa = buf + 16;
+    memset(ifa, 0, 8);
+    ifa[0] = 2;         /* AF_INET */
+    ifa[1] = 24;        /* prefixlen */
+    ifa[2] = 0x80;      /* IFA_F_PERMANENT */
+    *(int *)(ifa + 4) = 1;
+    len += rb_nl_put_attr(buf, len, 1 /* IFA_ADDRESS */, ip, 4);
+    len += rb_nl_put_attr(buf, len, 2 /* IFA_LOCAL */, ip, 4);
+    len += rb_nl_put_attr(buf, len, 3 /* IFA_LABEL */, "guest0", 7);
+    return len;
+}
+
+static size_t rb_nl_make_done(uint8_t *buf, uint32_t seq, uint32_t pid)
+{
+    rb_nl_head(buf, 3 /* NLMSG_DONE */, 2, seq, pid, 4);
+    *(int *)(buf + 16) = 0;
+    return 20;
+}
+
+static size_t rb_nl_make_ack(uint8_t *buf, const uint8_t *req, uint32_t pid)
+{
+    rb_nl_head(buf, 2 /* NLMSG_ERROR */, 0, rb_nl_rd32(req + 8), pid, 20);
+    *(int *)(buf + 16) = 0;
+    memcpy(buf + 20, req, 16);
+    return 36;
+}
+
+/* 收下客體的 netlink 訊息：先翻譯寫入、再把回覆寫進 peer（socketpair
+ * 的另一端，客體 recv 時讀得到）。一則一則處理、DGRAM 保邊界。 */
+static void rb_vpn_netlink_answer(int fd, const uint8_t *msg, size_t len)
+{
+    int peer;
+    uint32_t pid;
+    size_t off = 0;
+
+    if (fd < 0 || fd >= 4096) return;
+    peer = rb_fd_peer[fd] - 1;
+    if (peer < 0) return;
+    pid = rb_fd_nlpid[fd];
+    while (off + 16 <= len) {
+        uint32_t mlen = rb_nl_rd32(msg + off);
+        uint16_t type, flags;
+        uint32_t seq;
+        uint8_t buf[1024];
+        size_t n = 0;
+        int t;
+
+        if (mlen < 16 || off + mlen > len) break;
+        type = rb_nl_rd16(msg + off + 4);
+        flags = rb_nl_rd16(msg + off + 6);
+        seq = rb_nl_rd32(msg + off + 8);
+        if (flags & 1 /* NLM_F_REQUEST */)
+            rb_vpn_netlink_translate(msg + off, mlen);
+        if ((flags & 0x300) == 0x300) {          /* NLM_F_DUMP */
+            if (type == 18) {                    /* RTM_GETLINK */
+                n += rb_nl_make_link(buf + n, seq, pid, 1, "guest0", 7,
+                                     1, 0x11043);
+                for (t = 0; t < 4; t++) {
+                    char name[8];
+
+                    snprintf(name, sizeof(name), "tun%d", t);
+                    n += rb_nl_make_link(buf + n, seq, pid,
+                                         RB_TUN_INDEX + t, name,
+                                         strlen(name) + 1, 65534, 0x10051);
+                }
+            } else if (type == 22) {             /* RTM_GETADDR */
+                n += rb_nl_make_addr(buf + n, seq, pid);
+            }
+            n += rb_nl_make_done(buf + n, seq, pid);
+        } else {
+            n = rb_nl_make_ack(buf, msg + off, pid);
+        }
+        HOST_CALL(__NR_sendto, peer, (long)buf, n, MSG_DONTWAIT, 0, 0);
+        off += (mlen + 3) & ~3u;
+    }
+}
+
+static size_t rb_gather_iov(const struct iovec *iov, int iovlen,
+                            uint8_t *buf, size_t cap)
+{
+    size_t n = 0;
+    int i;
+
+    for (i = 0; i < iovlen && n < cap; i++) {
+        size_t l = iov[i].iov_len;
+
+        if (l > cap - n) l = cap - n;
+        memcpy(buf + n, iov[i].iov_base, l);
+        n += l;
+    }
+    return n;
+}
+
+
 /* ---------- syscall handler ---------- */
 
 /* ---------- virtual file ownership ----------
@@ -2925,6 +3985,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                        flen > 0 ? flen : 0, fbuf);
             break;
         }
+        if (ag && rb_vpn_dir[0] && (!strcmp(ag, "/dev/tun") ||
+                                    !strcmp(ag, "/dev/net/tun"))) {
+            res = rb_open_tun(flags);
+            rb_log("openat %s -> radiod tun.sock fd=%ld", ag, res);
+            break;
+        }
         if (ag && (!strcmp(ag, "/dev/binder") || !strcmp(ag, "/dev/hwbinder") ||
                    !strcmp(ag, "/dev/vndbinder"))) {
             if (rb_binder_try_open(ag, &fd)) {
@@ -3038,11 +4104,17 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             const struct { unsigned long flags, mode, resolve; } *how = (const void *)r[2];
             char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
             int is_props = 0;
+            int is_tun = 0;
             const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
             bool handled;
             long sres = rb_try_open_special(ag, (long)how->flags, &handled);
             if (handled) {
                 res = sres;
+            } else if (ag && rb_vpn_dir[0] && (!strcmp(ag, "/dev/tun") ||
+                                               !strcmp(ag, "/dev/net/tun"))) {
+                res = rb_open_tun((long)how->flags);
+                is_tun = 1;
+                rb_log("openat2 %s -> radiod tun.sock fd=%ld", ag, res);
             } else if (ag && rb_is_fake_path(ag)) {
                 char fbuf[1024];
                 int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
@@ -3067,7 +4139,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                                 (long)how->flags, (long)how->mode, 0, 0);
             else
                 res = -ENOSYS;
-            if (res >= 0 && res < 4096 && !is_props)
+            if (res >= 0 && res < 4096 && !is_props && !is_tun)
                 rb_fd_kind[res] = FD_NONE;
         }
         break;
@@ -3544,6 +4616,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 rb_attr_apply(ak, "", 0);
         }
         res = HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+        if (fd >= 0 && fd < 4096) rb_fd_state_clear(fd);
         if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
         break;
     }
@@ -3722,6 +4795,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_host_tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0); /* child main thread owns host altstack; done: reasserts it */
             memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
             memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
+            rb_vpn_fd_reset_all();
             HOST_CALL(__NR_munmap, (long)GUEST_BASE, (long)(GUEST_END - GUEST_BASE), 0, 0, 0, 0);
             HOST_CALL(__NR_munmap, (long)RB_EXEC_LO, (long)(RB_EXEC_HI - RB_EXEC_LO), 0, 0, 0, 0);
             rb_arena_next = ARENA_START;
@@ -3777,6 +4851,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_ids_put();
         memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
         memset(rb_fd_attr, 0, sizeof(rb_fd_attr));
+        rb_vpn_fd_reset_all();
         /* In-place exec fallback: kernel exec would kill the other
          * threads and clear altstack/tid_addr; reset the records
          * to match (surviving threads re-register on next use). */
@@ -3824,6 +4899,21 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         } else if (kind == FD_BINDER) {
             int br = rb_binder_ioctl(fd, req, (void *)(uintptr_t)r[2]);
             res = (br < 0) ? -(long)errno : 0;
+        } else if (kind == FD_TUN &&
+                   (((uint32_t)req >> 8) == 0x400454 ||
+                    ((uint32_t)req >> 8) == 0x800454) &&
+                   (req & 0xff) >= 200 && (req & 0xff) <= 216) {
+            /* TUNSETIFF 0x400454ca / TUNGETIFF 0x800454d2 / others no-op */
+            if ((uint32_t)req == 0x400454ca)
+                res = rb_tun_setiff(fd, (void *)(uintptr_t)r[2]);
+            else if ((uint32_t)req == 0x800454d2)
+                res = rb_tun_getiff(fd, (void *)(uintptr_t)r[2]);
+            else
+                res = 0;
+        } else if (rb_vpn_dir[0] &&
+                   rb_vpn_iface_ioctl(fd, (unsigned)req,
+                                      (uintptr_t)r[2], &res)) {
+            /* tun* iface ioctls handled */
         } else {
             res = HOST_CALL(__NR_ioctl, r[0], r[1], r[2], 0, 0, 0);
         }
@@ -4084,7 +5174,11 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_umount2: res = 0; break;
 #endif
 #ifdef __NR_pivot_root
-    case __NR_pivot_root: res = 0; break;
+    case __NR_pivot_root:
+        rb_log("pivot_root (fake ok) pid=%d pc=%lx",
+               (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+               (unsigned long)uc->uc_mcontext.pc);
+        res = 0; break;
 #endif
 #ifdef __NR_unshare
     case __NR_unshare: res = 0; break;
@@ -4093,7 +5187,18 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_setns: res = 0; break;
 #endif
 #ifdef __NR_chroot
-    case __NR_chroot: res = -EPERM; break;
+    case __NR_chroot:
+        /* minijail_enter dies on chroot failure (diag 20261228-0115:
+         * mediaextractor abort loop inside SetUpMinijail).  Fake
+         * success like pivot_root/mount above: the guest root is
+         * already the host-side tree mapping; a real chroot would
+         * only break every later absolute path. */
+        rb_log("chroot %s (fake ok) pid=%d pc=%lx",
+               (r[0] >= GUEST_BASE && r[0] < GUEST_END) ?
+                   (const char *)r[0] : "(badptr)",
+               (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+               (unsigned long)uc->uc_mcontext.pc);
+        res = 0; break;
 #endif
 
     /* sockets: unix paths re-rooted, abstract namespaced */
@@ -4108,6 +5213,43 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_SELINUX_NL) {
             res = 0;
             break;
+        }
+        /* 假 NETLINK_ROUTE/GENERIC：bind 記 pid、connect 吞掉。 */
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_NETLINK) {
+            if (r[1] && r[2] >= 8) {
+                uint32_t pid = *(const uint32_t *)((const char *)(uintptr_t)r[1] + 4);
+
+                if (pid) rb_fd_nlpid[r[0]] = pid;
+            }
+            res = 0;
+            break;
+        }
+        /* VPN 資料面：connect 的 inet 目的地在 VPN 路由內 → 改送
+         * radiod 代理埠，連完還原 guest sockaddr（可能被重用）。 */
+        if (nr == __NR_connect && rb_vpn_dir[0] && r[0] >= 0 && r[0] < 4096 &&
+            r[1] && r[2] >= (long)sizeof(sa_family_t)) {
+            unsigned short fam = *(const unsigned short *)(uintptr_t)r[1];
+
+            if (fam == AF_INET || fam == AF_INET6) {
+                char saved[sizeof(struct sockaddr_in6)];
+                socklen_t sl = r[2] > (long)sizeof(saved)
+                                   ? (socklen_t)sizeof(saved)
+                                   : (socklen_t)r[2];
+                int rr;
+
+                memcpy(saved, (const void *)(uintptr_t)r[1], sl);
+                rr = rb_vpn_route_inet((int)r[0], (void *)(uintptr_t)r[1],
+                                       (size_t)r[2]);
+                if (rr == 1) {
+                    res = HOST_CALL(__NR_connect, r[0], r[1], r[2], 0, 0, 0);
+                    memcpy((void *)(uintptr_t)r[1], saved, sl);
+                    break;
+                }
+                if (rr < 0) {
+                    res = rr;
+                    break;
+                }
+            }
         }
         hr = rb_unix_addr(nr, r[0], (const void *)(uintptr_t)r[1], r[2], &out, &outlen);
         res = (hr == RB_PASS) ? HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0) : hr;
@@ -4147,11 +5289,32 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_getsockname
     case __NR_getsockname:
     case __NR_getpeername: {
+        if (nr == __NR_getsockname && r[0] >= 0 && r[0] < 4096 &&
+            rb_fd_kind[r[0]] == FD_NETLINK) {
+            if (!r[1] || !r[2]) {
+                res = -EFAULT;
+            } else if (*(socklen_t *)(uintptr_t)r[2] < 12) {
+                res = -EINVAL;
+            } else {
+                unsigned char *sa = (unsigned char *)(uintptr_t)r[1];
+
+                memset(sa, 0, 12);
+                *(unsigned short *)sa = 16;   /* AF_NETLINK */
+                *(uint32_t *)(sa + 4) = rb_fd_nlpid[r[0]];
+                *(socklen_t *)(uintptr_t)r[2] = 12;
+                res = 0;
+            }
+            break;
+        }
         res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
         if (res == 0 && r[1] && r[2] &&
             *(socklen_t *)(uintptr_t)r[2] > (socklen_t)sizeof(sa_family_t))
             rb_sockaddr_to_guest((struct sockaddr_un *)(uintptr_t)r[1],
                                  (socklen_t *)(uintptr_t)r[2]);
+        if (res == 0 && rb_vpn_dir[0] && r[1] && r[2])
+            /* 代理埠 → 真實對端（getpeername 的 App 靠這個認人）。 */
+            rb_vpn_restore_inet((void *)(uintptr_t)r[1],
+                                *(socklen_t *)(uintptr_t)r[2]);
         break;
     }
 #endif
@@ -4354,16 +5517,51 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 res = (c >= 0 && c < 64) ? (long)((rb_cap_amb[c >> 5] >> (c & 31)) & 1u) : -EINVAL;
             else if (sub == 2) {                                             /* RAISE */
                 if (c < 0 || c > 63) res = -EINVAL;
-                else if (!rb_cap_perm_has(c) ||
-                         !((rb_cap_inh[c >> 5] >> (c & 31)) & 1u)) res = -EPERM;
-                else { rb_cap_amb[c >> 5] |= (1u << (c & 31)); res = 0; }
+                else {
+                    if (!rb_cap_perm_has(c) ||
+                        !((rb_cap_inh[c >> 5] >> (c & 31)) & 1u)) {
+                        /* diag 20261228-0115: libminijail raises
+                         * ambient caps around its uid drops; when
+                         * the model perm/inh does not hold the cap
+                         * at that instant, -EPERM made
+                         * minijail_enter die() -> abort()
+                         * (mediaextractor restart loop, 10
+                         * tombstones).  Top the model up like the
+                         * capset forgive and raise. */
+                        rb_log("prctl ambient raise forgive pid=%d cap=%d perm=%x,%x inh=%x,%x",
+                               (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0), c,
+                               rb_cap_perm[0], rb_cap_perm[1],
+                               rb_cap_inh[0], rb_cap_inh[1]);
+                        rb_cap_perm[c >> 5] |= (1u << (c & 31));
+                        rb_cap_bset[c >> 5] |= (1u << (c & 31));
+                        rb_cap_inh[c >> 5] |= (1u << (c & 31));
+                    }
+                    rb_cap_amb[c >> 5] |= (1u << (c & 31));
+                    res = 0;
+                }
             } else if (sub == 3) {                                           /* LOWER */
                 if (c < 0 || c > 63) res = -EINVAL;
                 else { rb_cap_amb[c >> 5] &= ~(1u << (c & 31)); res = 0; }
             } else if (sub == 4) { rb_cap_amb[0] = rb_cap_amb[1] = 0; res = 0; }
             else res = -EINVAL;
-        } else if (opt == 22 || opt == 38 || opt == 26) {
-            res = 0;   /* SET_SECCOMP / SET_NO_NEW_PRIVS / SET_TSC: never host */
+        } else if (opt == 38) {                                              /* SET_NO_NEW_PRIVS */
+            if (r[1]) rb_no_new_privs = 1;   /* kernel: once set, stays set */
+            res = 0;
+        } else if (opt == 39) {                                              /* GET_NO_NEW_PRIVS */
+            /* Was a host passthrough: guest verified the just-faked
+             * SET against the host process (0) and died.  Read back
+             * the model, like capget does for caps. */
+            res = rb_no_new_privs;
+        } else if (opt == 22) {                                              /* SET_SECCOMP */
+            if (r[1] == 1 || r[1] == 2) rb_seccomp_mode = (int)r[1];
+            rb_log("prctl SET_SECCOMP mode=%ld pid=%d pc=%lx lr=%lx",
+                   r[1], (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+                   (unsigned long)uc->uc_mcontext.pc, (unsigned long)r[30]);
+            res = 0;
+        } else if (opt == 21) {                                              /* GET_SECCOMP */
+            res = rb_seccomp_mode;
+        } else if (opt == 26) {                                              /* SET_TSC: never host */
+            res = 0;
         } else
             res = HOST_CALL(__NR_prctl, r[0], r[1], r[2], r[3], r[4], 0);
         break;
@@ -4371,9 +5569,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_seccomp
     case __NR_seccomp:
-        res = ((unsigned long)r[0] <= 1)
-                  ? 0
-                  : HOST_CALL(__NR_seccomp, r[0], r[1], r[2], 0, 0, 0);
+        if ((unsigned long)r[0] <= 1) {
+            rb_seccomp_mode = (int)r[0] + 1;   /* op 0=strict(1), 1=filter(2) */
+            rb_log("seccomp op=%ld pid=%d pc=%lx (fake ok)",
+                   r[0], (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+                   (unsigned long)uc->uc_mcontext.pc);
+            res = 0;
+        } else
+            res = HOST_CALL(__NR_seccomp, r[0], r[1], r[2], 0, 0, 0);
         break;
 #endif
     /* rlimit forgiveness (mirrors the QEMU engine, SENSES 0101):
@@ -4520,6 +5723,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (res >= 0 && res < 4096 && r[0] >= 0 && r[0] < 4096) {
             rb_fd_kind[res] = rb_fd_kind[r[0]];
             rb_fd_attr[res] = rb_fd_attr[r[0]];
+            rb_fd_state_copy((int)res, (int)r[0]);
         }
         break;
 #endif
@@ -4550,6 +5754,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             if (res < 4096 && r[0] >= 0 && r[0] < 4096) {
                 rb_fd_kind[res] = rb_fd_kind[r[0]];
                 rb_fd_attr[res] = rb_fd_attr[r[0]];
+                rb_fd_state_copy((int)res, (int)r[0]);
             }
         }
         break;
@@ -4582,6 +5787,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             if (res < 4096 && r[0] >= 0 && r[0] < 4096) {
                 rb_fd_kind[res] = rb_fd_kind[r[0]];
                 rb_fd_attr[res] = rb_fd_attr[r[0]];
+                rb_fd_state_copy((int)res, (int)r[0]);
             }
         }
         break;
@@ -4805,6 +6011,32 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * behaviour when no policy change / uevent ever arrives;
          * mirrors SENSES patch 0089 for QEMU mode).  The peer fd
          * is deliberately leaked (one per avc_init/ueventd). */
+        /* VPN：假 NETLINK_ROUTE/GENERIC。radiod 才是真的路由表
+         * （rb_vpn_netlink_answer 翻譯＋假答 ACK）；socketpair 一端
+         * 交客體、另一端收回覆（rb_fd_peer），close 由
+         * rb_fd_state_clear 收 peer。VPN 關時完全不走這裡。 */
+        if (rb_vpn_dir[0] && (int)r[0] == 16 /* AF_NETLINK */ &&
+            ((int)r[2] == 0 /* NETLINK_ROUTE */ ||
+             (int)r[2] == 16 /* NETLINK_GENERIC */)) {
+            int sv[2];
+            long sr = HOST_CALL(__NR_socketpair, AF_UNIX,
+                                SOCK_DGRAM | SOCK_CLOEXEC |
+                                (((int)r[1] & SOCK_NONBLOCK) ? SOCK_NONBLOCK : 0),
+                                0, (long)sv, 0, 0);
+
+            if (sr == 0) {
+                if (sv[0] >= 0 && sv[0] < 4096) {
+                    rb_fd_state_fresh(sv[0]);
+                    rb_fd_kind[sv[0]] = FD_NETLINK;
+                    rb_fd_peer[sv[0]] = sv[1] + 1;
+                    rb_fd_nlpid[sv[0]] =
+                        (uint32_t)HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+                }
+                res = sv[0];
+                break;
+            }
+            /* fall through to the real socket on failure */
+        }
         if ((int)r[0] == 16 /* AF_NETLINK */ && ((int)r[2] == 7 || (int)r[2] == 15)) {
             int sv[2];
             long sr = HOST_CALL(__NR_socketpair, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0,
@@ -4826,6 +6058,35 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = 0;
             break;
         }
+        /* VPN：SO_MARK 假答並記住（主機必 EPERM；5.0+ fwmarkd 每次
+         * connect 前都標，EPERM 會冒泡成 App 的 connect 失敗）；
+         * SO_BINDTODEVICE 綁非 tun 介面即 protect。 */
+        if (rb_vpn_dir[0] && r[0] >= 0 && r[0] < 4096 && r[1] == SOL_SOCKET) {
+            int fd = (int)r[0];
+
+            if (r[2] == SO_MARK && r[3] && r[4] >= 4) {
+                uint32_t mark = *(const uint32_t *)(uintptr_t)r[3];
+
+                rb_fd_mark[fd] = mark;
+                rb_fd_mark_set[fd] = 1;
+                if (rb_mark_is_protect(mark))
+                    rb_fd_protect[fd] = 1;
+                else if (mark == 0)
+                    rb_fd_protect[fd] = 0;
+                res = 0;
+                break;
+            }
+            if (r[2] == SO_BINDTODEVICE && r[3]) {
+                char nm[16];
+                size_t l = r[4] < 15 ? (size_t)r[4] : 15;
+
+                memcpy(nm, (const void *)(uintptr_t)r[3], l);
+                nm[l] = 0;
+                rb_fd_protect[fd] = (!nm[0] || rb_tun_name(nm)) ? 0 : 1;
+                res = 0;
+                break;
+            }
+        }
         res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], 0);
         if (res < 0 && r[1] == 1) {
             if (r[2] == 32) { if (HOST_CALL(nr, r[0], r[1], 7, r[3], r[4], 0) == 0) res = 0; }
@@ -4836,6 +6097,24 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_getsockopt
     case __NR_getsockopt: {
+        /* VPN：SO_MARK 讀回本行程標過的值（沒有就合成 protect 位元）。 */
+        if (rb_vpn_dir[0] && r[1] == SOL_SOCKET && r[2] == SO_MARK &&
+            r[0] >= 0 && r[0] < 4096 &&
+            (rb_fd_mark_set[r[0]] || rb_fd_protect[r[0]])) {
+            uint32_t mark = rb_fd_mark_set[r[0]] ? rb_fd_mark[r[0]]
+                                                 : (1u << 17);
+
+            if (!r[3] || !r[4])
+                res = -EFAULT;
+            else if (*(unsigned int *)(uintptr_t)r[4] < 4)
+                res = -EINVAL;
+            else {
+                *(uint32_t *)(uintptr_t)r[3] = mark;
+                *(unsigned int *)(uintptr_t)r[4] = 4;
+                res = 0;
+            }
+            break;
+        }
         res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], 0);
         if (r[1] == 1 && r[2] == 36 && res < 0) {           /* SO_MARK readback */
             if (!r[3] || !r[4]) res = -EFAULT;
@@ -4868,6 +6147,30 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
     case 64: /* write: pinned, dump logdw/tombstoned only */
     case 66: { /* writev */
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_NETLINK) {
+            uint8_t buf[8192];
+            size_t n;
+            long total = 0;
+
+            if (nr == 64) {
+                size_t l = r[2] > (long)sizeof(buf) ? sizeof(buf)
+                                                    : (size_t)r[2];
+                memcpy(buf, (const void *)(uintptr_t)r[1], l);
+                n = l;
+                total = r[2];
+            } else {
+                const struct iovec *iv =
+                    (const struct iovec *)(uintptr_t)r[1];
+                int i;
+
+                for (i = 0; i < (int)r[2]; i++)
+                    total += (long)iv[i].iov_len;
+                n = rb_gather_iov(iv, (int)r[2], buf, sizeof(buf));
+            }
+            rb_vpn_netlink_answer((int)r[0], buf, n);
+            res = total;
+            break;
+        }
         const char *tag = rb_fd_tag_name(r[0]);
         if (tag) {
             if (nr == 64) rb_dump_payload(tag, r[0], (const void *)(uintptr_t)r[1], (size_t)r[2]);
@@ -4883,6 +6186,39 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     }
 #ifdef __NR_sendto
     case __NR_sendto: {
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_NETLINK) {
+            rb_vpn_netlink_answer((int)r[0],
+                                  (const uint8_t *)(uintptr_t)r[1],
+                                  (size_t)r[2]);
+            res = r[2];
+            break;
+        }
+        /* VPN 資料面（UDP）：目的地在路由內 → 改送代理埠再還原。 */
+        if (rb_vpn_dir[0] && r[0] >= 0 && r[0] < 4096 && r[4] &&
+            r[5] >= (long)sizeof(sa_family_t)) {
+            unsigned short fam = *(const unsigned short *)(uintptr_t)r[4];
+
+            if (fam == AF_INET || fam == AF_INET6) {
+                char saved[sizeof(struct sockaddr_in6)];
+                socklen_t sl = r[5] > (long)sizeof(saved)
+                                   ? (socklen_t)sizeof(saved)
+                                   : (socklen_t)r[5];
+                int rr;
+
+                memcpy(saved, (const void *)(uintptr_t)r[4], sl);
+                rr = rb_vpn_route_inet((int)r[0], (void *)(uintptr_t)r[4],
+                                       (size_t)r[5]);
+                if (rr == 1) {
+                    res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+                    memcpy((void *)(uintptr_t)r[4], saved, sl);
+                    break;
+                }
+                if (rr < 0) {
+                    res = rr;
+                    break;
+                }
+            }
+        }
         struct sockaddr_un out;
         socklen_t outlen = 0;
         long t = (r[4] && r[5] >= (long)sizeof(sa_family_t))
@@ -4898,6 +6234,56 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_sendmsg
     case __NR_sendmsg: {
+        if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_NETLINK) {
+            struct msghdr *gm0 = (struct msghdr *)(uintptr_t)r[1];
+            uint8_t buf[8192];
+            size_t n = 0;
+            long total = 0;
+
+            if (gm0) {
+                int i;
+
+                n = rb_gather_iov(gm0->msg_iov, (int)gm0->msg_iovlen,
+                                  buf, sizeof(buf));
+                for (i = 0; i < (int)gm0->msg_iovlen; i++)
+                    total += (long)gm0->msg_iov[i].iov_len;
+            }
+            rb_vpn_netlink_answer((int)r[0], buf, n);
+            res = total;
+            break;
+        }
+        /* VPN 資料面（UDP）：msg_name 在路由內 → 改送代理埠再還原。 */
+        if (rb_vpn_dir[0] && r[0] >= 0 && r[0] < 4096 && r[1]) {
+            struct msghdr *gm0 = (struct msghdr *)(uintptr_t)r[1];
+
+            if (gm0->msg_name &&
+                gm0->msg_namelen >= (socklen_t)sizeof(sa_family_t)) {
+                unsigned short fam =
+                    *(const unsigned short *)gm0->msg_name;
+
+                if (fam == AF_INET || fam == AF_INET6) {
+                    char saved[sizeof(struct sockaddr_in6)];
+                    socklen_t sl =
+                        gm0->msg_namelen > (socklen_t)sizeof(saved)
+                            ? (socklen_t)sizeof(saved)
+                            : gm0->msg_namelen;
+                    int rr;
+
+                    memcpy(saved, gm0->msg_name, sl);
+                    rr = rb_vpn_route_inet((int)r[0], gm0->msg_name,
+                                           (size_t)gm0->msg_namelen);
+                    if (rr == 1) {
+                        res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+                        memcpy(gm0->msg_name, saved, sl);
+                        break;
+                    }
+                    if (rr < 0) {
+                        res = rr;
+                        break;
+                    }
+                }
+            }
+        }
         struct msghdr *gm = (struct msghdr *)(uintptr_t)r[1];
         struct sockaddr_un out;
         socklen_t outlen = 0;
@@ -4913,6 +6299,30 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = HOST_CALL(nr, r[0], (long)&hm, r[2], 0, 0, 0);
         } else if (t < 0) res = t;
         else res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        break;
+    }
+#endif
+#ifdef __NR_recvfrom
+    case __NR_recvfrom: {
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+        /* VPN：UDP 回信的來源是代理埠，換回真實對端（DNS 驗來源的
+         * resolver 靠這個；TCP 已連線的 recv 不帶位址，不受影響）。 */
+        if (res >= 0 && rb_vpn_dir[0] && r[4] && r[5])
+            rb_vpn_restore_inet((void *)(uintptr_t)r[4],
+                                *(socklen_t *)(uintptr_t)r[5]);
+        break;
+    }
+#endif
+#ifdef __NR_recvmsg
+    case __NR_recvmsg: {
+        res = HOST_CALL(nr, r[0], r[1], r[2], 0, 0, 0);
+        if (res >= 0 && rb_vpn_dir[0] && r[1]) {
+            struct msghdr *gm = (struct msghdr *)(uintptr_t)r[1];
+
+            if (gm->msg_name &&
+                gm->msg_namelen >= (socklen_t)sizeof(sa_family_t))
+                rb_vpn_restore_inet(gm->msg_name, gm->msg_namelen);
+        }
         break;
     }
 #endif
@@ -5505,6 +6915,12 @@ static const int rb_trapped[] = {
 #ifdef __NR_sendmsg
     __NR_sendmsg,
 #endif
+#ifdef __NR_recvfrom
+    __NR_recvfrom,
+#endif
+#ifdef __NR_recvmsg
+    __NR_recvmsg,
+#endif
 #ifdef __NR_prlimit64
     __NR_prlimit64,
 #endif
@@ -6038,6 +7454,12 @@ int main(int argc, char **argv, char **envp)
         const char *ap = getenv("GUEST_ABSTRACT");
         if (ap)
             snprintf(rb_abstract_prefix, sizeof(rb_abstract_prefix), "%s", ap);
+    }
+    {
+        const char *vp = getenv("GUEST_VPN");
+
+        if (vp)
+            snprintf(rb_vpn_dir, sizeof(rb_vpn_dir), "%s", vp);
     }
     snprintf(rb_props_host, sizeof(rb_props_host), "%s/dev/__properties__", rb_tree);
     snprintf(rb_execctx_host, sizeof(rb_execctx_host), "%s/dev/.rb-execctx", rb_tree);

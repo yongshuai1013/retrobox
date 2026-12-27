@@ -1,0 +1,62 @@
+RetroBox Android 8.0 native mode: mediaextractor crash loop fix
+2026-12-28 (diag retrobox-diag-20261228-0115, Nexus 6P / OPR6.170623.013 image)
+
+Symptom (from the diag zip)
+---------------------------
+* init.out: only the app's own "init process exited code=0" line; guest init
+  printed nothing of its own.
+* binder/servicemanager and radiod came up fine, but all ten tombstones are
+  the same crash: /system/bin/mediaextractor SIGABRT inside
+  libminijail.so minijail_enter, called from libavservices_minijail
+  SetUpMinijail.  init respawns it forever, so the media stack never comes
+  up and the boot looks dead.
+* logcat-*.txt empty (no separate evidence of a logd crash; all tombstones
+  are mediaextractor).
+
+Root cause
+----------
+rbself fakes most of minijail_enter's steps, but three of them could still
+hand the guest a failure (or a readback that contradicts the fake success),
+and libminijail die()s -> abort() on any of them:
+
+1. prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE): returned -EPERM whenever the
+   cap was not in the model permitted+inheritable sets at that instant.
+   libminijail raises ambient caps around its uid drops, exactly when the
+   model may not hold the cap yet.
+2. prctl(PR_GET_SECCOMP) and prctl(PR_GET_NO_NEW_PRIVS) were not handled and
+   fell through to the HOST prctl: the host app process has neither, so a
+   guest verifying its just-faked SET_SECCOMP / SET_NO_NEW_PRIVS read back 0.
+3. chroot(2) answered -EPERM while the rest of the mount family
+   (mount/umount2/pivot_root/unshare/setns) faked success; any minijail
+   config that chroots died at that step.
+
+All three paths were also silent (no rb_log), which is why init.out showed
+nothing: redirectErrorStream sends rbself logs to init.out and debug is on
+by default, so a logged failure would have been captured.
+
+Fix (native/runner/rbself.c only)
+---------------------------------
+* CAP_AMBIENT RAISE now forgives like the existing capset forgive: tops the
+  model perm/bounding/inheritable up, raises, returns 0, and logs
+  "prctl ambient raise forgive pid=... cap=... perm=... inh=...".
+* New models rb_no_new_privs / rb_seccomp_mode (survive exec, like the real
+  kernel state).  PR_SET_NO_NEW_PRIVS(38)/PR_GET_NO_NEW_PRIVS(39) and
+  PR_SET_SECCOMP(22)/PR_GET_SECCOMP(21) read back consistently; installs are
+  logged ("prctl SET_SECCOMP mode=... pid=... pc=... lr=...").
+* seccomp(2) ops 0/1 record the mode and log ("seccomp op=... (fake ok)").
+* chroot now fakes success like pivot_root/mount (guest root is already the
+  host-side tree mapping) and logs; pivot_root gained a log line too.
+
+Verification
+------------
+* Host gcc -fsyntax-only: no new errors (only the pre-existing arm64
+  mcontext_t host-gcc limitations, +4 mentions from the new pc logging).
+* On-device test still required: rebuild the native runner, boot the 8.0
+  image in native mode, confirm mediaextractor stays up (no fresh
+  tombstones) and check init.out for the new minijail-step lines.  If the
+  loop persists, those lines (plus which step is absent) pinpoint the exact
+  die() site for the next round; send the new diag zip.
+
+Note: this does not address the empty logcat files by itself; if logcat is
+still empty after mediaextractor is fixed, that is a separate logd-socket
+issue to chase with the next diag.
