@@ -502,6 +502,28 @@ int rb_vpn_socket(int domain, int type, int protocol)
     char reply[16];
     int sv[2];
 
+    /* 權限形狀第一步：iptables/libiptc 開 SOCK_RAW/IPPROTO_RAW，
+     * 宿主 App uid 無 CAP_NET_RAW 直接 EPERM，後面的 GET_INFO
+     * 代答根本接不到。給一支普通 UDP fd 當假 raw socket，
+     * getsockopt/setsockopt 由 rb_vpn_*sockopt 代答（見下）。 */
+    if ((domain == AF_INET || domain == AF_INET6) &&
+        (type & SOCK_TYPE_MASK) == SOCK_RAW && exec_path &&
+        (g_str_has_suffix(exec_path, "/system/bin/iptables") ||
+         g_str_has_suffix(exec_path, "/system/bin/ip6tables"))) {
+        int fd = socket(domain,
+                        SOCK_DGRAM | (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)),
+                        0);
+        if (fd >= 0) {
+            static unsigned s_raw;
+            if (s_raw++ < 8) {
+                fprintf(stderr, "rb_vpn: iptables raw socket 代答 fd=%d"
+                                "（權限形狀）\n", fd);
+            }
+            return fd;
+        }
+        return -1;
+    }
+
     if (!vpn_dir() || domain != AF_NETLINK ||
         protocol != NETLINK_KOBJECT_UEVENT || !exec_path ||
         !g_str_has_suffix(exec_path, "/system/bin/netd")) {
@@ -578,6 +600,22 @@ bool rb_vpn_setsockopt(int fd, int level, int optname, abi_ulong optval,
         *ret = 0;
         return true;
     }
+    /* 權限形狀（永帥定先試權限路、不先替身）：netd 的 iptables
+     * 以 SOL_IP/SOL_IPV6 的 IPT_SO_SET_REPLACE(64)/ADD_COUNTERS(65)
+     * 寫 netfilter 表，宿主不給 CAP_NET_ADMIN 一律 EPERM，VPN
+     * establish 死在 mangle/nat 規則（diag 20261227-2229）。
+     * 引擎代答成功：客體流量本來就走 radiod 代理，規則不需真的
+     * 進宿主 netfilter。入誌留判準，權限路不通再退替身。 */
+    if ((level == 0 /* SOL_IP */ || level == 41 /* SOL_IPV6 */) &&
+        (optname == 64 || optname == 65)) {
+        static unsigned s_ipt;
+        if (s_ipt++ < 8) {
+            fprintf(stderr, "rb_vpn: iptables setsockopt level=%d opt=%d "
+                            "代答成功（權限形狀）\n", level, optname);
+        }
+        *ret = 0;
+        return true;
+    }
     if (!vpn_dir() || level != TARGET_SOL_SOCKET) {
         return false;
     }
@@ -607,6 +645,128 @@ bool rb_vpn_setsockopt(int fd, int level, int optname, abi_ulong optval,
         set_mark(fd, RB_MARK);
     }
     return false;                      /* SO_MARK 照原本處理 */
+}
+
+
+/* iptables 讀表（權限形狀）：IPT_SO_GET_INFO(64)/GET_ENTRIES(65)/
+ * GET_REVISION_MATCH(66)/GET_REVISION_TARGET(67)，level SOL_IP/
+ * SOL_IPV6。回一張最小空表：每個 valid hook 一條 underflow
+ * （標準 target、verdict ACCEPT）＋尾巴一條 ERROR entry，
+ * 形狀與真核心空表一致（filter: num=4 size=620），libiptc
+ * 才初始化得起來；寫表 SET_REPLACE 代答成功（rb_vpn_setsockopt）。
+ * 規則不進宿主 netfilter：客體流量本來就走 radiod 代理。 */
+static uint32_t ipt_valid_hooks(const char *table)
+{
+    if (!strcmp(table, "mangle")) {
+        return 0x1f;
+    }
+    if (!strcmp(table, "nat")) {
+        return 0x19;    /* PREROUTING|LOCAL_OUT|POSTROUTING */
+    }
+    if (!strcmp(table, "raw")) {
+        return 0x03;    /* PREROUTING|LOCAL_OUT */
+    }
+    return 0x0e;        /* filter/security: LOCAL_IN|FORWARD|LOCAL_OUT */
+}
+
+bool rb_vpn_getsockopt(int fd, int level, int optname, abi_ulong optval,
+                       abi_ulong optlen, abi_long *ret)
+{
+    uint32_t len, hooks, nhook = 0, hdr, std_sz, err_sz, size, off;
+    void *p;
+    char table[32] = { 0 };
+    int i;
+
+    (void)fd;
+    if ((level != 0 && level != 41) || optname < 64 || optname > 67) {
+        return false;
+    }
+    if (get_user_u32(len, optlen)) {
+        *ret = -TARGET_EFAULT;
+        return true;
+    }
+    p = lock_user(VERIFY_WRITE, optval, len, 0);
+    if (!p) {
+        *ret = -TARGET_EFAULT;
+        return true;
+    }
+    if (optname >= 66) {
+        /* ipt_get_revision: name[29] revision(u8)；回 0 走基準形狀 */
+        if (len >= 32) {
+            ((uint8_t *)p)[29] = 0;
+        }
+        unlock_user(p, optval, len);
+        *ret = 0;
+        return true;
+    }
+    memcpy(table, p, 31);
+    hooks = ipt_valid_hooks(table);
+    for (i = 0; i < 5; i++) {
+        nhook += (hooks >> i) & 1;
+    }
+    /* arm32 ipt_entry/ip6t_entry 頭大小與標準/ERROR target 總長 */
+    hdr = level == 41 ? 160 : 112;
+    std_sz = hdr + 36;
+    err_sz = hdr + 64;
+    size = nhook * std_sz + err_sz;
+
+    if (optname == 64) {
+        /* ipt_getinfo: name[32] valid_hooks hook_entry[5]
+         * underflow[5] num_entries size（arm32 佈局 84 bytes） */
+        if (len >= 84) {
+            uint32_t *w = p;
+            memset(p, 0, 84);
+            memcpy(p, table, 32);
+            w[8] = hooks;
+            off = 0;
+            for (i = 0; i < 5; i++) {
+                if ((hooks >> i) & 1) {
+                    w[9 + i] = off;     /* hook_entry */
+                    w[14 + i] = off;    /* underflow */
+                    off += std_sz;
+                }
+            }
+            w[19] = nhook + 1;          /* num_entries（含 ERROR） */
+            w[20] = size;
+        }
+    } else if (len >= 36) {
+        /* ipt_get_entries: name[32] size entrytable[] */
+        uint8_t *e = (uint8_t *)p + 36;
+        uint32_t avail = len - 36;
+        memset(p, 0, len < 36 + size ? len : 36 + size);
+        memcpy(p, table, 32);
+        *(uint32_t *)((uint8_t *)p + 32) = size;
+        off = 0;
+        for (i = 0; i < 5 && off + std_sz <= avail; i++) {
+            uint8_t *en;
+            if (!((hooks >> i) & 1)) {
+                continue;
+            }
+            en = e + off;
+            *(uint16_t *)(en + hdr - 24) = hdr;        /* target_offset */
+            *(uint16_t *)(en + hdr - 22) = std_sz;     /* next_offset */
+            *(uint16_t *)(en + hdr) = 36;              /* target_size */
+            *(int32_t *)(en + hdr + 32) = -2;          /* verdict ACCEPT */
+            off += std_sz;
+        }
+        if (off + err_sz <= avail) {
+            uint8_t *en = e + off;
+            *(uint16_t *)(en + hdr - 24) = hdr;
+            *(uint16_t *)(en + hdr - 22) = err_sz;
+            *(uint16_t *)(en + hdr) = 64;
+            memcpy(en + hdr + 2, "ERROR", 6);
+            memcpy(en + hdr + 32, "ERROR", 6);
+        }
+    }
+    unlock_user(p, optval, len);
+    static unsigned s_iptg;
+    if (s_iptg++ < 8) {
+        fprintf(stderr, "rb_vpn: iptables getsockopt level=%d opt=%d "
+                        "table=%s 代答最小表 hooks=%x（權限形狀）\n",
+                level, optname, table, hooks);
+    }
+    *ret = 0;
+    return true;
 }
 
 /* -------------------------------------------------------------- 路由導向 */

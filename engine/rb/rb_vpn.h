@@ -22,6 +22,9 @@ bool rb_vpn_drop(int fd);
 /* VpnService.protect()：以 SO_PRIORITY 做記號。回傳 true 表示已處理。 */
 bool rb_vpn_setsockopt(int fd, int level, int optname, abi_ulong optval,
                        socklen_t optlen, abi_long *ret);
+/* iptables 讀表代答（權限形狀）：GET_INFO 空表/GET_ENTRIES/REVISION。 */
+bool rb_vpn_getsockopt(int fd, int level, int optname, abi_ulong optval,
+                       abi_ulong optlen, abi_long *ret);
 
 /*
  * connect／sendto 的目的地：

@@ -34,18 +34,3 @@ on boot
     mkdir /dev/rb 0777
 END
 
-[files]
-# netd 的 iptables 權限形狀：客體無 netfilter，宿主核心不給
-# CAP_NET_ADMIN，真 iptables 一律 Permission denied exit 3，
-# netd bandwidth/fw 規則全失敗，VPN establish 死在 mangle/nat
-# 規則（diag 20261227-2229 Virtual Hosts FAILED + ANR）。
-# 替身直接回成功：規則不真的生效（客體流量本來就走宿主網路），
-# netd/VpnService 流程走完 CONNECTED。形狀照 AE firewallStubs。
-system/bin/iptables <<END
-#!/system/bin/sh
-exit 0
-END
-system/bin/ip6tables <<END
-#!/system/bin/sh
-exit 0
-END
