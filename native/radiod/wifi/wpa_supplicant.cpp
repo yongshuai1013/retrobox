@@ -138,9 +138,17 @@ void Wpa::event(const std::string& text) {
 
 void Wpa::stateEvent(int state, const std::string& bssid) {
     state_ = state;
-    char line[160];
-    snprintf(line, sizeof line, "CTRL-EVENT-STATE-CHANGE id=%d state=%d BSSID=%s", current_, state,
-             bssid.c_str());
+    // 真 wpa_supplicant 的 STATE-CHANGE 尾巴帶 SSID=（未關聯時為空），
+    // WifiMonitor.handleSupplicantStateChange 用 lastIndexOf("SSID=") 取
+    // 整段尾巴當 WifiSsid。少了這一截，WifiInfo 的 SSID 是空的，4.4
+    // 快捷設定磚就退回顯示 BSSID（02:00:5E:…）而不是網路名，設定頁
+    // 靠掃描結果顯示名稱所以看起來正常。SSID 必須放最後：名稱含空格
+    // 時框架取的是 SSID= 之後的全部。
+    const std::string ssid =
+        (state == ASSOCIATED || state == COMPLETED) ? clean(r_.host.ssid) : "";
+    char line[256];
+    snprintf(line, sizeof line, "CTRL-EVENT-STATE-CHANGE id=%d state=%d BSSID=%s SSID=%s",
+             current_, state, bssid.c_str(), ssid.c_str());
     event(line);
 }
 

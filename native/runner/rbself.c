@@ -110,6 +110,9 @@
 #ifndef __NR_unlinkat
 #define __NR_unlinkat 35
 #endif
+#ifndef __NR_getsockname
+#define __NR_getsockname 204
+#endif
 
 #define GUEST_BASE   (0x20ULL << 32)
 #define GUEST_SPAN   (256UL << 20)            /* main + interp */
@@ -2906,7 +2909,36 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                    (unsigned long)r[2], (unsigned long)r[3],
                    (unsigned long)uc->uc_mcontext.pc,
                    (unsigned long)r[30]);
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
+        if (ag && !strncmp(ag, "/proc/self/fd/", 14) && ag[14]) {
+            /* Build #36 shape, now pinned by the shape log: AOSP
+             * init's create_socket chmods through the socket fd
+             * itself -- fchmodat(AT_FDCWD, "/proc/self/fd/9", 0666)
+             * -- not through /dev/socket/<name>.  Translating that
+             * into tree/proc/self/fd/9 ENOENTs and property_service
+             * dies; the #35 dirfd-relative hypothesis was wrong.
+             * Guest fd numbers are host fd numbers, so resolve the
+             * fd: a bound unix socket reports its real host path via
+             * getsockname and the mode can land there; anything else
+             * passes through the host's own /proc/self/fd, which
+             * names the same open file (openat/readlinkat already
+             * treat the prefix this way). */
+            long gfd = strtol(ag + 14, NULL, 10);
+            struct sockaddr_un sa;
+            socklen_t slen = sizeof(sa);
+            long gr = HOST_CALL(__NR_getsockname, gfd, (long)&sa,
+                                (long)&slen, 0, 0, 0);
+            if (gr == 0 && sa.sun_family == AF_UNIX && sa.sun_path[0] == '/') {
+                res = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)sa.sun_path,
+                                r[2], 0, 0, 0);
+                rb_log("fchmodat %s via getsockname %s -> %ld",
+                       ag, sa.sun_path, res);
+                if (res == -ENOENT)
+                    res = 0;   /* bound socket, mode is not a gate */
+            } else {
+                res = HOST_CALL(__NR_fchmodat, AT_FDCWD, r[1], r[2], 0, 0, 0);
+                rb_log("fchmodat %s host passthrough -> %ld", ag, res);
+            }
+        } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
             if (res == -ENOENT) {
                 char alt[PATH_MAX_RB];
@@ -2954,7 +2986,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_utimensat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        /* /proc/self/fd/N names the host's own open file (guest fd
+         * numbers are host fd numbers); never translate it into the
+         * tree -- same shape as the fchmodat fix above. */
+        if (ag && !strncmp(ag, "/proc/self/fd/", 14))
+            res = HOST_CALL(__NR_utimensat, AT_FDCWD, r[1], r[2], r[3], 0, 0);
+        else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
             res = HOST_CALL(__NR_utimensat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
         else
             res = HOST_CALL(__NR_utimensat, r[0], r[1], r[2], r[3], 0, 0);
