@@ -90,7 +90,10 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             }
             raw.delete()
             if (gotVendor) {
-                extractSystem(vendorRaw, File(tree, "vendor"), "vendor") { }
+                extractSystem(
+                    raw = vendorRaw, dest = File(tree, "vendor"),
+                    partition = "vendor", progress = {},
+                )
                 vendorRaw.delete()
             }
 
