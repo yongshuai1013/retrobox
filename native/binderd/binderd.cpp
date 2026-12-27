@@ -115,6 +115,19 @@ void logf(const char* fmt, ...) {
 }
 #define VLOG(...) do { if (g_verbose) logf(__VA_ARGS__); } while (0)
 
+// 崩潰入誌（diag 20261227-1722：binderd 139、log 只有啟動 4 行，
+// 死在哪一格無從判）。只用 write() 寫一行再以原信號退出，不改
+// 退出碼形狀（139 仍是 139），下一場至少分得清是段錯誤還是 abort。
+void fatal_signal(int sig) {
+    const char* name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" : "SIGBUS";
+    char buf[96];
+    int n = snprintf(buf, sizeof buf, "[binderd] fatal signal %d (%s)\n", sig, name);
+    if (n > 0) { ssize_t r = write(2, buf, size_t(n)); (void)r; }
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
 struct Proc;
 struct Thread;
 struct Node;
@@ -636,17 +649,35 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
     uint32_t fd_index = 0;
     uint64_t extra_checked = 0;  // ★ PTR payloads 總長（pad8），與 extra_size 對帳
     uint64_t fd_expect = 0;      // ★ FD + FDA 預期 fd 數，與 SCM_RIGHTS 對帳
+    uint64_t prev_end = 0;
     for (size_t i = 0; i < noff; i++) {
         uint64_t off;
         memcpy(&off, offs + i, 8);
         if ((off & 3) || off > dsize || dsize - off < flat_size()) {
-            logf("pid %d: 物件偏移錯誤 %llu/%zu", from->pid, (unsigned long long)off, dsize);
+            logf("pid %d: 物件偏移錯誤 %llu/%zu (idx %zu)", from->pid,
+                 (unsigned long long)off, dsize, i);
+            return false;
+        }
+        // 偏移必須遞增且不重疊（kernel binder 同形狀）：壞偏移
+        // （diag 20261227-1722 的 ASCII 形狀 0x616c632f00000001）
+        // 或重複偏移會讓同一物件被翻譯兩次、型別被改寫後再誤讀，
+        // 拒收整筆交易回 FAILED，不讓 daemon 跟著崩（139）。
+        if (off < prev_end) {
+            logf("pid %d: 物件偏移重疊/亂序 %llu < %llu (idx %zu)", from->pid,
+                 (unsigned long long)off, (unsigned long long)prev_end, i);
             return false;
         }
         // 直接改交易資料裡的原始位元組（不經主機端的 struct,位元數由 --binder64 決定）。
         uint8_t* fo = data + off;
         uint32_t type;
         memcpy(&type, fo, 4);
+        size_t obj_size = type == BINDER_TYPE_PTR ? ptr_size()
+                        : type == BINDER_TYPE_FDA ? fda_size() : flat_size();
+        if (dsize - off < obj_size) {
+            logf("pid %d: 物件過短 type=%#x (idx %zu)", from->pid, type, i);
+            return false;
+        }
+        prev_end = off + obj_size;
         auto put_type = [&](uint32_t t) { memcpy(fo, &t, 4); };
         switch (type) {
         case BINDER_TYPE_BINDER:
@@ -716,7 +747,17 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
                      (unsigned long long)ptr_parent(fo),
                      (unsigned long long)ptr_parent_offset(fo));
             }
+            if (ptr_length(fo) > kMaxMsg || ptr_parent_offset(fo) > kMaxMsg) {
+                logf("pid %d: PTR 長度異常 len=%llu poff=%llu (idx %zu)", from->pid,
+                     (unsigned long long)ptr_length(fo),
+                     (unsigned long long)ptr_parent_offset(fo), i);
+                return false;
+            }
             extra_checked += align8u(ptr_length(fo));
+            if (extra_checked > kMaxMsg) {
+                logf("pid %d: PTR payload 總長異常 (idx %zu)", from->pid, i);
+                return false;
+            }
             break;
         }
         case BINDER_TYPE_FDA: {
@@ -737,6 +778,12 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
             }
             (void)i;
             uint64_t pofs = fda_parent_offset(fo);
+            if (pofs > kMaxMsg || fda_num_fds(fo) > nfds_in) {
+                logf("pid %d: FDA 欄位異常 num=%llu poff=%llu (idx %zu)", from->pid,
+                     (unsigned long long)fda_num_fds(fo),
+                     (unsigned long long)pofs, i);
+                return false;
+            }
             if (pofs & 3) {
                 logf("pid %d: FDA parent_offset 未對齊 (idx %zu)", from->pid, i);
                 return false;
@@ -835,10 +882,17 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
         fail(th, SB_R_FAILED_REPLY);
         return;
     }
+    if (osize % 8 != 0 || m.channel >= 3) {
+        logf("pid %d: 交易表頭異常 offsets=%zu channel=%u", p->pid, osize,
+             (unsigned)m.channel);
+        for (int f : fds) close(f);
+        fail(th, SB_R_FAILED_REPLY);
+        return;
+    }
     bool oneway = !reply && (m.flags & TF_ONE_WAY);
 
     auto w = make_work(reply ? SB_R_REPLY : SB_R_TRANSACTION);
-    w->channel = m.channel < 3 ? (int)m.channel : 0;  // ★ RetroBox: 投遞分流
+    w->channel = (int)m.channel;  // ★ RetroBox: 投遞分流（channel 已校驗 <3）
     w->fds.swap(fds);   // 之後的早退都會自動關閉
 
     Proc* target = nullptr;
@@ -876,7 +930,7 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
             }
             node = r->node;
         } else {
-            node = g_ctx_mgr[m.channel < 3 ? m.channel : 0];  // ★ RetroBox: по каналу
+            node = g_ctx_mgr[m.channel];  // ★ RetroBox: по каналу（channel 已校驗 <3）
         }
         if (!node || !node->owner) {
             fail(th, SB_R_DEAD_REPLY);
@@ -1485,6 +1539,9 @@ int main(int argc, char** argv) {
         }
     }
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGSEGV, fatal_signal);
+    signal(SIGABRT, fatal_signal);
+    signal(SIGBUS, fatal_signal);
     signal(SIGUSR1, [](int) { g_dump = 1; });
     setvbuf(stderr, nullptr, _IOLBF, 0);
 

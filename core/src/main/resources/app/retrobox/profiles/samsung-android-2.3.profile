@@ -19,4 +19,24 @@ init += <<END
 service tvout /system/bin/tvoutserver
     user system
     group graphics
+
+# Galaxy S 把 settings.db 與 packages.xml 放在 dbdata 分區
+# （/dbdata/databases/com.android.providers.settings/settings.db、
+# /dbdata/system/packages.xml）。Odin 匯入沒有 dbdata 映像，目錄
+# 不存在時 ConnectivityService 讀 Settings 直接 FATAL、zygote
+# 重拉、動畫循環（diag 20261227-1728，與 AE-Plus #309 同一面牆）。
+# 開機前由 [files] 種目錄樹，init 再照 system 形狀 mkdir/chown。
+on boot
+    mkdir /dbdata 0771 system system
+    mkdir /dbdata/databases 0771 system system
+    mkdir /dbdata/databases/com.android.providers.settings 0770 system system
+    mkdir /dbdata/system 0775 system system
+END
+
+[files]
+dbdata/databases/com.android.providers.settings/.keep <<END
+seeded by RetroBox: Samsung dbdata settings directory
+END
+dbdata/system/.keep <<END
+seeded by RetroBox: Samsung dbdata system directory
 END

@@ -44,6 +44,15 @@ class ScreenPower(
     // 「螢幕開著」；非 legacy 維持原形狀（2.3 SF 先讀 sleep，
     // 預寫 wake 會讓關屏後立刻誤醒）。
     private var delivered = !legacy
+    // 1.1 wake 重寫（diag 20261227-1723：wake 只在 bootcomplete 前
+    // 寫一次、客體 power_screen_state 全場 0 筆，分發仍全死）。
+    // 第一次寫可能在 PMS/SF 還沒 ready 時被吃掉；legacy 且還沒
+    // 看到客體事件前，每 2 秒重寫 wake、上限 120 秒。看到事件
+    // （不論 on/off）就停，之後照狀態變化寫，不灌爆 fifo。
+    private val startedAt = System.currentTimeMillis()
+    private var lastLegacyWrite = 0L
+    private var guestStateSeen = false
+    private var lastGuestState: Boolean? = null
 
     @Volatile
     var on = true
@@ -72,19 +81,29 @@ class ScreenPower(
                 it.readFully(data)
             }
             lastState(data)?.let {
-                if (it != on) log("power_screen_state on=$it")
+                // 首筆與變化都入誌：舊寫法只在 it != on 時記，客體
+                // 首筆回 on=true（與宿主預設相同）就被吞，diag 看起來
+                // 像鉤子沒掛上（20261227-1723 全場 0 筆）。
+                if (lastGuestState != it) log("power_screen_state on=$it")
+                lastGuestState = it
+                guestStateSeen = true
                 on = it
             }
             pos = len
         }
-        if (on != delivered) {
+        val now = System.currentTimeMillis()
+        val legacyRewrite = legacy && fifo && on && !guestStateSeen &&
+            now - startedAt < 120_000 && now - lastLegacyWrite >= 2_000
+        if (on != delivered || legacyRewrite) {
             (if (on) wake else sleep)?.write('0'.code)
             (if (on) legacyWake else legacySleep)?.write('0'.code)
             // 1.1 量測（diag 20261227-1656：wake 修法後仍全死，
             // diag 看不到 wake 有沒有寫、客體螢幕狀態是 on 還是
             // off）：寫入與客體事件都入誌，下一場直接判。
-            log("write ${if (on) "wake" else "sleep"} legacy=$legacy fifo=$fifo")
+            log("write ${if (on) "wake" else "sleep"} legacy=$legacy fifo=$fifo" +
+                if (legacyRewrite && on == delivered) " rewrite" else "")
             delivered = on
+            if (legacy) lastLegacyWrite = now
         }
     }
 

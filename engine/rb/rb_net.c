@@ -808,6 +808,13 @@ out:
     return NULL;
 }
 
+/* HTC 1.6 bts 的 pid：開過 TI UART 節點的行程，之後所有檔案
+ * open 都入誌。切 baud（0xff36）後 bts 內部 abort、無下一支
+ * opcode/ioctl（diag 20261227-1725），嫌疑是找不到 TI 初始化
+ * 腳本（TIInit_*.bts）；普通檔案 open 以前不入誌，這格是盲的。
+ * 只鎖這個 pid，不淹全客體。 */
+static pid_t rb_bts_pid;
+
 bool rb_bt_open(const char *path, int flags, int *ret)
 {
     const char *on = getenv("GUEST_HCI");
@@ -840,6 +847,8 @@ bool rb_bt_open(const char *path, int flags, int *ret)
          * tty 類近失入誌，下一場直接看得出沒接住的是哪個名。 */
         if (!strncmp(path, "/dev/tty", 8) || !strncmp(path, "/dev/bt", 7))
             rb_hci_log("[rb-hci] open MISS %s flags=0x%x", path, flags);
+        if (rb_bts_pid && getpid() == rb_bts_pid)
+            rb_hci_log("[rb-hci] bts file open %s flags=0x%x", path, flags);
         return false;
     }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
@@ -871,6 +880,8 @@ bool rb_bt_open(const char *path, int flags, int *ret)
         return true;
     }
     pthread_detach(th);
+    if (conn->ti && mode == RB_HCI_H4)
+        rb_bts_pid = getpid();
     rb_hci_log("[rb-hci] open %s mode=%d guest_fd=%d flags=0x%x",
             path, (int)mode, sv[0], flags);
     if (flags & O_NONBLOCK) {
