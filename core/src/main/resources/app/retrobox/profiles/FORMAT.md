@@ -48,7 +48,7 @@ END
 | `[display]` | `width`、`height`、`density` | 韌體沒有宣告 `ro.sf.lcd_density` 時使用 |
 | | `fixed-size` | 一律用本設定的尺寸（平板版本），不依韌體密度推算 |
 | | `gpu` | 可以開 GPU 加速 |
-| | `screen-wait = false` | 不建 `/sys/power/wait_for_fb_{sleep,wake}` 具名管道（4.2 起的 libsuspend 會同步讀 wake，管道會讓開機卡死） |
+| | `screen-wait = false` | 不建 `/sys/power/wait_for_fb_{sleep,wake}` 具名管道（4.2 起的 libsuspend 會同步讀 wake，管道會讓開機卡死）；螢幕開關狀態追蹤不受影響，照常讀 events 日誌 |
 | `[engine]` | `GUEST_*` | 傳給引擎的環境變數 |
 | `[prop]` | 屬性名稱 | 加到 `default.prop` |
 | `[system]` | `egl = software` | `egl.cfg` 只用軟體實作 |

@@ -118,7 +118,9 @@ class GuestRunner(
             waited += 50
         }
 
-        if (profile.screenWait && !config.recoveryMode) screen = ScreenPower(paths.tree).also { it.open() }
+        // 螢幕狀態追蹤全版本都開（覆蓋層與點按喚醒靠它）；具名管道只有
+        // screenWait 的版本建，4.2+ 只追蹤、不寫管道（見 ScreenPower）。
+        if (!config.recoveryMode) screen = ScreenPower(paths.tree, profile.screenWait).also { it.open() }
         if (!config.recoveryMode) {
             startGpu()
             Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)

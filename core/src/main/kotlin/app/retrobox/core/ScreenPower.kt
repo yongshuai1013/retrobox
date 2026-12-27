@@ -11,12 +11,19 @@ import java.io.RandomAccessFile
  * /sys/power/wait_for_fb_sleep、wait_for_fb_wake（讀取阻塞到事件發生）通知
  * 才會恢復。宿主沒有這兩個核心介面，所以用具名管道模擬（binderd --fifo 建立），
  * 依客體事件日誌的 power_screen_state 寫入。沒有這段，螢幕第一次關掉後就永遠全黑。
+ *
+ * 狀態追蹤本身全版本都要（宿主覆蓋層顯示「螢幕已關閉」、點一下喚醒靠它）：
+ * 4.2 起 [fifo] 為 false（libsuspend 同步讀 wake、管道會卡開機，節點交給
+ * 引擎假代答），但 events 日誌照讀，螢幕開關照樣追蹤。之前追蹤綁在
+ * screen-wait 上，4.4 按電源關屏後宿主不知道、畫面全黑也點不醒。
  */
-class ScreenPower(private val tree: File) : Closeable {
+class ScreenPower(private val tree: File, private val fifo: Boolean = true) : Closeable {
     private val events = File(tree, "dev/log/events")
     private var sleep: RandomAccessFile? = null
     private var wake: RandomAccessFile? = null
-    private var pos = 0L
+
+    // 從目前長度讀起：上一場結束時留下的 power_screen_state 不算這一場的。
+    private var pos = events.length()
     private var delivered = true
 
     @Volatile
@@ -25,6 +32,7 @@ class ScreenPower(private val tree: File) : Closeable {
 
     /** binderd 建好管道後呼叫。以讀寫方式開啟永遠不會阻塞，資料也不會遺失。 */
     fun open() {
+        if (!fifo) return
         sleep = RandomAccessFile(File(tree, SLEEP), "rw")
         wake = RandomAccessFile(File(tree, WAKE), "rw")
     }

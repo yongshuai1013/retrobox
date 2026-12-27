@@ -77,12 +77,15 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
         val r = area
         if (r.isEmpty) return false
         val action = event.actionMasked
-        // 客體螢幕關著時，點一下用 MENU 喚醒（鍵盤配置是 WAKE_DROPPED：只喚醒，不觸發動作）。
+        // 客體螢幕關著時，點一下用電源鍵喚醒。2.3 的 qwerty.kl 裡 MENU 是
+        // WAKE_DROPPED 本來也行，但 4.4 載的是 Generic.kl，MENU 沒有 WAKE
+        // 旗標、點了不醒；POWER 在兩份配置裡都是 WAKE，短按只喚醒進鎖屏，
+        // 不會再關回去。下巴那顆電源鍵送的也是同一個 KEY_POWER。
         if (action == MotionEvent.ACTION_DOWN) wakeGesture = !guest.screenOn
         if (wakeGesture) {
             if (action == MotionEvent.ACTION_UP) {
-                guest.sendInput(InputEvents.key(InputEvents.KEY_MENU, true, System.nanoTime(), evBytes))
-                guest.sendInput(InputEvents.key(InputEvents.KEY_MENU, false, System.nanoTime(), evBytes))
+                guest.sendInput(InputEvents.key(InputEvents.KEY_POWER, true, System.nanoTime(), evBytes))
+                guest.sendInput(InputEvents.key(InputEvents.KEY_POWER, false, System.nanoTime(), evBytes))
             }
             return true
         }
