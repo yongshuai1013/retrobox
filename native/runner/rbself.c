@@ -1218,7 +1218,22 @@ static int rb_fake_content(const char *ag, char *buf, size_t cap)
         c = "";
     else if (!strcmp(ag, "/proc/cmdline")) {
         const char *cl = getenv("GUEST_CMDLINE");
-        return snprintf(buf, cap, "%s\n", cl ? cl : "androidboot.hardware=retrobox");
+        return snprintf(buf, cap, "%s\n", cl ? cl :
+            "androidboot.hardware=retrobox androidboot.console=null "
+            "androidboot.serialno=retrobox androidboot.mode=normal "
+            "androidboot.baseband=retrobox androidboot.bootloader=retrobox "
+            "androidboot.revision=0 androidboot.bootdevice=retrobox "
+            "androidboot.verifiedbootstate=orange");
+    } else if (!strcmp(ag, "/proc/device-tree/firmware/android/compatible")) {
+        /* 8.0 init process_kernel_dt 先讀這支確認是 android DT，
+         * ENOENT 時整段跳過（Build #32 日誌 -2 後直接 cmdline）。
+         * DT compatible 是 NUL 分隔字串表，內容帶尾 NUL，長度
+         * 含 NUL 回報，snprintf 形狀會截掉。cap 小（is_fake
+         * 探測用 8）時只複製 cap 字節、長度照實回。 */
+        static const char compat[] = "android,firmware";
+        size_t n = sizeof(compat); /* 含尾 NUL */
+        if (cap) memcpy(buf, compat, cap < n ? cap : n);
+        return (int)n;
     } else if (!strcmp(ag, "/proc/filesystems"))
         c = "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n"
             "nodev\tpipefs\nnodev\tsockfs\n\text4\n\tvfat\nnodev\tfuse\n"
@@ -2313,6 +2328,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
             res = rb_fake_fd(fbuf, flen > 0 ? (size_t)flen : 0);
             if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
+            if (!strcmp(ag, "/proc/cmdline") ||
+                !strcmp(ag, "/proc/device-tree/firmware/android/compatible"))
+                /* read 是直通不入誌，init 實際讀到什麼只能在
+                 * 開檔這裡印；Build #32 死點就在這兩支之後。 */
+                rb_log("openat %s -> fd=%ld content=%.*s", ag, res,
+                       flen > 0 ? flen : 0, fbuf);
             break;
         }
         if (ag && (!strcmp(ag, "/dev/binder") || !strcmp(ag, "/dev/hwbinder") ||

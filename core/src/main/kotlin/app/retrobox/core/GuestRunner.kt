@@ -376,6 +376,26 @@ class GuestRunner(
             env["GUEST_ZYGISK"] = "1"
         }
         env.putAll(profile.engineEnv)
+        if (config.nativeMode && !config.recoveryMode) {
+            // 原生路不是 qemu：cmdline 帶 qemu=1 會讓 8.0 init 的
+            // process_kernel_cmdline 跑第二遍 for_emulator，把每個鍵
+            // 再 property_set 成 ro.kernel.<key>（含
+            // ro.kernel.androidboot.hardware 這種形狀），Build #32
+            // 真機正是第二遍讀完 /proc/cmdline 後 null 解引用
+            // （guest-pc 0x4d5520、x0=0），第一遍的 ro.boot.* 已通。
+            // 原生 cmdline 改實機形狀：只給 androidboot.*，補齊
+            // export_kernel_boot_props 要的 serialno/mode/baseband/
+            // bootloader/hardware/revision 與 bootdevice，值用
+            // retrobox 自家名字不冒充原廠；verifiedbootstate=orange
+            // 是解鎖機的誠實形狀。ro.hardware 仍是 retrobox，
+            // init.retrobox.rc 與 fstab.retrobox 不受影響。
+            env["GUEST_CMDLINE"] =
+                "androidboot.hardware=retrobox androidboot.console=null" +
+                " androidboot.serialno=retrobox androidboot.mode=normal" +
+                " androidboot.baseband=retrobox androidboot.bootloader=retrobox" +
+                " androidboot.revision=0 androidboot.bootdevice=retrobox" +
+                " androidboot.verifiedbootstate=orange"
+        }
         if (config.recoveryMode) {
             // 直 exec /sbin/recovery 時沒有 init 段 export 這些；
             // LD_LIBRARY_PATH 是 /sbin 私有庫的找法（AE 形狀）。
