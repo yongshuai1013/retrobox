@@ -42,7 +42,41 @@ object Recovery {
             .map { File(tree, it) }.filter { it.isFile }
             .joinToString("\n") { runCatching { it.readText() }.getOrDefault("") }
         fun propHas(s: String) = props.contains(s, ignoreCase = true)
-        val name = when {
+        fun propValue(key: String): String? = props.lineSequence()
+            .firstOrNull { it.startsWith("$key=") }
+            ?.substringAfter('=')?.trim()?.takeIf { it.isNotEmpty() }
+        // 映像裡寫了軟體名字就讀出來顯示：prop 版本鍵優先，
+        // 其次掃 recovery 二進制字串裡的已知名字。
+        val writtenName = listOf(
+            "ro.orangefox.version" to "OrangeFox",
+            "ro.pbrp.version" to "PitchBlack",
+            "ro.shrp.version" to "SHRP",
+            "ro.twrp.version" to "TWRP",
+            "ro.cwm.version" to "CWM",
+        ).firstOrNull { propValue(it.first) != null }
+            ?.let { (key, label) -> "$label ${propValue(key)}" }
+            ?: run {
+                val bin = listOf("sbin/recovery", "system/bin/recovery")
+                    .map { File(tree, it) }.firstOrNull { it.isFile }
+                val text = bin?.let {
+                    runCatching {
+                        it.inputStream().use { ins ->
+                            val buf = ByteArray(8 shl 20)
+                            var n = 0
+                            while (n < buf.size) {
+                                val r = ins.read(buf, n, buf.size - n)
+                                if (r < 0) break
+                                n += r
+                            }
+                            String(buf, 0, n, Charsets.ISO_8859_1)
+                        }
+                    }.getOrNull()
+                } ?: ""
+                listOf("OrangeFox", "PitchBlack", "ClockworkMod", "SHRP", "TWRP")
+                    .firstOrNull { text.contains(it, ignoreCase = true) }
+                    ?.let { if (it == "ClockworkMod") "CWM" else it }
+            }
+        val name = writtenName ?: when {
             propHas("orangefox") || has("sbin/foxstart.sh", "etc/orangefox.fstab") -> "OrangeFox"
             propHas("pitchblack") || propHas("pbrp") -> "PitchBlack"
             propHas("shrp") || has("sbin/shrp") -> "SHRP"
