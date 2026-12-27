@@ -229,6 +229,7 @@ struct thr;
 
 struct sess {
     int used;
+    int channel;               // RetroBox: 0=binder 1=hwbinder 2=vndbinder
     int fd_guest;              // конец A: его видит гость
     int fd_wake;               // конец B: наш, для будильника
     uint8_t *map;
@@ -980,6 +981,7 @@ static void *pump_main(void *arg) {
     msg.b.uid = (uint32_t)guest_guest_uid();
     msg.b.gid = (uint32_t)guest_guest_gid();
     msg.b.first = 2;                       // 2 — «я будильник, не рабочий поток»
+    msg.b.channel = (uint32_t)s->channel;  // RetroBox: pump 也要分 channel
     if (write(fd, &msg, sizeof msg) != (ssize_t)sizeof msg) { close(fd); s->pump_fd = -1; return NULL; }
     s->pump_live = 1;
     glog("binder: будильник поднят");
@@ -1083,7 +1085,7 @@ static struct sess *sess_by_fd(int fd) {
 
 // Открытие «устройства»: гостю отдаём конец сокетной пары. Это делает рабочим
 // poll/epoll на дескрипторе binder — на него опирается главный поток гостя.
-static int binder_open_fake(void) {
+static int binder_open_fake(int channel) {
     struct sess *s = NULL;
     for (int i = 0; i < SB_MAXSESS; i++) if (!g_sess[i].used) { s = &g_sess[i]; break; }
     if (!s) { errno = ENFILE; return -1; }
@@ -1095,6 +1097,7 @@ static int binder_open_fake(void) {
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) return -1;
     memset(s, 0, sizeof *s);
     s->used = 1;
+    s->channel = channel;
     s->fd_guest = sv[0];
     s->fd_wake = sv[1];
     pthread_mutex_init(&s->lock, NULL);
@@ -1103,7 +1106,7 @@ static int binder_open_fake(void) {
     static int atfork_done;
     if (!atfork_done) { atfork_done = 1; pthread_atfork(NULL, NULL, binder_atfork_child); }
     pump_start(s);
-    glog("binder: сессия открыта, fd=%d", s->fd_guest);
+    glog("binder: сессия открыта, fd=%d channel=%d", s->fd_guest, s->channel);
     return s->fd_guest;
 }
 
@@ -1199,6 +1202,7 @@ static struct thr *thr_get(struct sess *s) {
     msg.b.uid = (uint32_t)guest_guest_uid();
     msg.b.gid = (uint32_t)guest_guest_gid();
     msg.b.first = g_first_thread_done ? 0 : 1;
+    msg.b.channel = (uint32_t)s->channel;  // RetroBox: hello 帶 channel，binderd 分流
     g_first_thread_done = 1;
     if (write(t->fd, &msg, sizeof msg) != (ssize_t)sizeof msg) {
         glog("binder: HELLO не ушёл"); close(t->fd); t->fd = -1; return t;
@@ -1876,6 +1880,7 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
             if (!b) return off - 4;
             struct sb_txn *m = (struct sb_txn *)b;
             memset(m, 0, sizeof *m);
+            m->channel = (uint32_t)s->channel;
             m->handle = tr->target.handle;
             m->code = tr->code;
             m->flags = tr->flags;
@@ -2221,7 +2226,7 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
                         continue;   // описатель — ссылки не заводилось
                     struct sb_ref r = { .op = (fo->type == BINDER_TYPE_HANDLE)
                                                 ? SB_REF_RELEASE_BUF : SB_REF_DECREFS_BUF,
-                                         .handle = fo->handle };
+                                         .handle = fo->handle, .channel = (uint32_t)s->channel };
                     dsend(t, SB_REF, &r, sizeof r, NULL, 0);
                 }
             }
@@ -2247,7 +2252,8 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
         }
         case BC_INCREFS: case BC_ACQUIRE: case BC_RELEASE: case BC_DECREFS: {
             if (off + 4 > wlen) return off - 4;
-            struct sb_ref r;
+            struct sb_ref r = {0};
+            r.channel = (uint32_t)s->channel;
             memcpy(&r.handle, w + off, 4);
             off += 4;
             r.op = cmd == BC_INCREFS ? SB_REF_INCREFS : cmd == BC_ACQUIRE ? SB_REF_ACQUIRE :
@@ -2942,7 +2948,8 @@ static int binder_ioctl(int fd, unsigned long req, void *arg, int *ret) {
         if (arg) dsend(t, SB_SET_MAX_THREADS, arg, 4, NULL, 0);
         return 1;
     case BINDER_SET_CONTEXT_MGR: {
-        dsend(t, SB_SET_CTX_MGR, NULL, 0, NULL, 0);
+        uint32_t ch = (uint32_t)s->channel;
+        dsend(t, SB_SET_CTX_MGR, &ch, sizeof ch, NULL, 0);
         uint8_t stackmsg[256], *msg = stackmsg; int fds[SB_MAXFDS], nfds = 0;
         int n = drecv(t, &msg, sizeof stackmsg, fds, &nfds);
         struct sb_hdr *h = (struct sb_hdr *)msg;
@@ -3026,7 +3033,8 @@ int rb_binder_try_open(const char *path, int *fd)
         *fd = -1;
         return 1;
     }
-    *fd = binder_open_fake();
+    *fd = binder_open_fake(!strcmp(path, "/dev/hwbinder") ? 1 :
+                           !strcmp(path, "/dev/vndbinder") ? 2 : 0);
     return 1;
 }
 

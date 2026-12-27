@@ -74,13 +74,13 @@ class Guest internal constructor(private val app: Context, val id: String) {
                 val declared = parsed?.density ?: 0
                 // 舊存檔沒有 vendor：照樹裡 build.prop 重讀自癒，
                 // 廠商×版本分檔才挑得到 HTC 1.6 那份，不必重匯。
-                if (parsed != null && parsed.vendor.isNotEmpty() && parsed.vendor != loaded.vendor) {
-                    loaded = loaded.copy(vendor = parsed.vendor)
+                if (parsed != null && (parsed.vendor != loaded.vendor || parsed.brand != loaded.brand)) {
+                    loaded = loaded.copy(vendor = parsed.vendor, brand = parsed.brand)
                 }
                 val profile = loaded.profile
                 if (declared > 0 && declared != loaded.density && profile != null) {
                     loaded = loaded.copy(density = declared).withDisplay(profile)
-                        .copy(nativeMode = loaded.nativeMode, proxy = loaded.proxy, vendor = loaded.vendor)
+                        .copy(nativeMode = loaded.nativeMode, proxy = loaded.proxy, vendor = loaded.vendor, brand = loaded.brand)
                 }
             }
             infoCache = stamp to loaded

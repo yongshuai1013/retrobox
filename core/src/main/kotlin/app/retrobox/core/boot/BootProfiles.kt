@@ -26,9 +26,13 @@ object BootProfiles {
     }
 
     /** 對應 sdk 的設定；有廠商×版本檔就用它，沒有退回版本檔。 */
-    fun forSdk(sdk: Int, vendor: String = ""): BootProfile? {
-        if (vendor.isNotEmpty()) {
-            vendorAll.firstOrNull { it.vendor == vendor && sdk in it.sdk }?.let { return it }
+    fun forSdk(sdk: Int, vendor: String = "", brand: String = ""): BootProfile? {
+        // manufacturer 與 brand 都試：ADP1 是 HTC 代工、google 品牌，
+        // 只試 manufacturer 挑不到 google-android-1.1。
+        for (v in listOf(vendor, brand)) {
+            if (v.isNotEmpty()) {
+                vendorAll.firstOrNull { it.vendor == v && sdk in it.sdk }?.let { return it }
+            }
         }
         return all.firstOrNull { sdk in it.sdk }
     }

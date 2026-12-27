@@ -21,12 +21,15 @@ data class FirmwareInfo(
     val proxy: Boolean = false,
     /** 廠商（ro.product.brand/manufacturer 正規化）；廠商×版本分檔挑檔用。 */
     val vendor: String = "",
+    /** 品牌（ro.product.brand 正規化）；ADP1 manufacturer=HTC、brand=google，
+     *  只看 manufacturer 會挑不到 google 檔（diag 20261227-1537 guest-touch.kl 沒載入）。 */
+    val brand: String = "",
 ) {
     /** 64 位元 ARM 客體（Android 8.0 起的原廠／SDK 映像）。 */
     val is64Bit: Boolean get() = abi == "arm64-v8a"
 
     /** 這個版本的啟動設定；null = 不支援的版本。 */
-    val profile: BootProfile? get() = BootProfiles.forSdk(sdk, vendor)
+    val profile: BootProfile? get() = BootProfiles.forSdk(sdk, vendor, brand)
 
     /** 這個版本系列實際開機到桌面驗證過。 */
     val tested: Boolean get() = profile?.tested == true
@@ -54,6 +57,7 @@ data class FirmwareInfo(
         p.setProperty("native", nativeMode.toString())
         p.setProperty("proxy", proxy.toString())
         p.setProperty("vendor", vendor)
+        p.setProperty("brand", brand)
         file.outputStream().use { p.store(it, "RetroBox firmware") }
     }
 
@@ -86,6 +90,7 @@ data class FirmwareInfo(
                 p.getProperty("native", "false").toBoolean(),
                 p.getProperty("proxy", "false").toBoolean(),
                 p.getProperty("vendor", ""),
+                p.getProperty("brand", ""),
             )
         }
 
@@ -115,6 +120,7 @@ data class FirmwareInfo(
                 // manufacturer 優先：HTC 的 manufacturer=HTC，
                 // brand 是 htc_wwe 這種地區形狀。
                 vendor = normalizeVendor(map["ro.product.manufacturer"] ?: map["ro.product.brand"] ?: ""),
+                brand = normalizeVendor(map["ro.product.brand"] ?: ""),
             )
         }
     }

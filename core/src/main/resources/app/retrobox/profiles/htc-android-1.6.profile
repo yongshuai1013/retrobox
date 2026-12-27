@@ -1,6 +1,8 @@
 # HTC × Android 1.6（Tattoo 等 Sense 世代）廠商版本檔。
 # 基礎形狀照 android-1.x，本檔只寫 HTC 1.6 差異，不污染其他廠/版。
 include android-1.x
+# HTC TI 晶片介面名 tiwlan0，不是 eth0（diag 20261227-1541）。
+include wifi-wpa-tiwlan0
 
 [profile]
 vendor = htc

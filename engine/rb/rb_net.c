@@ -26,6 +26,24 @@
 #include <sys/un.h>
 
 #include "rb_net.h"
+#include <stdarg.h>
+
+/* rb-hci 入誌：stderr 不進 diag，寫進 GUEST_BINDER_LOG（shim.log）。
+ * HTC 1.6 bts abort 前開哪個節點，靠這行在 diag 裡現形。 */
+static void rb_hci_log(const char *fmt, ...)
+{
+    const char *path = getenv("GUEST_BINDER_LOG");
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "%s\n", buf);
+    if (path && *path && strcmp(path, "-") != 0) {
+        FILE *f = fopen(path, "a");
+        if (f) { fprintf(f, "[rb-hci pid=%d] %s\n", (int)getpid(), buf); fclose(f); }
+    }
+}
 
 /* ---------------------------------------------------------------- 斷網閘門 */
 
@@ -474,7 +492,7 @@ static bool hci_send_evt(RbHciConn *c, uint8_t code,
     }
     buf[n++] = code;
     buf[n++] = len;
-    fprintf(stderr, "[rb-hci] evt code=0x%02x len=%d\n", code, len);
+    rb_hci_log("[rb-hci] evt code=0x%02x len=%d", code, len);
     memcpy(buf + n, params, len);
     return hci_write_all(c->fd, buf, n + len);
 }
@@ -654,7 +672,7 @@ static void *hci_thread(void *arg)
             bool first = true;
             while ((n = read(c->fd, buf, sizeof(buf))) > 0) {
                 if (first) {
-                    fprintf(stderr, "[rb-hci] acl drain first %zd bytes\n", n);
+                    rb_hci_log("[rb-hci] acl drain first %zd bytes", n);
                     first = false;
                 }
             }
@@ -693,7 +711,7 @@ static void *hci_thread(void *arg)
         if (total > 0 && have >= total) {
             bool ok;
             if (hdr != 0) {
-                fprintf(stderr, "[rb-hci] cmd opcode=0x%04x req_len=%d\n",
+                rb_hci_log("[rb-hci] cmd opcode=0x%04x req_len=%d",
                         opcode, req_len);
             }
             ok = hdr == 0 ||
@@ -722,7 +740,7 @@ static void *hci_thread(void *arg)
         }
     }
 out:
-    fprintf(stderr, "[rb-hci] thread exit mode=%d\n", (int)c->mode);
+    rb_hci_log("[rb-hci] thread exit mode=%d", (int)c->mode);
     close(c->fd);
     free(c);
     return NULL;
@@ -759,7 +777,7 @@ bool rb_bt_open(const char *path, int flags, int *ret)
         /* HTC 1.6 bts abort 前開哪個節點 diag 看不到（20261227-1435）：
          * tty 類近失入誌，下一場直接看得出沒接住的是哪個名。 */
         if (!strncmp(path, "/dev/tty", 8) || !strncmp(path, "/dev/bt", 7))
-            fprintf(stderr, "[rb-hci] open MISS %s flags=0x%x\n", path, flags);
+            rb_hci_log("[rb-hci] open MISS %s flags=0x%x", path, flags);
         return false;
     }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
@@ -787,7 +805,7 @@ bool rb_bt_open(const char *path, int flags, int *ret)
         return true;
     }
     pthread_detach(th);
-    fprintf(stderr, "[rb-hci] open %s mode=%d guest_fd=%d flags=0x%x\n",
+    rb_hci_log("[rb-hci] open %s mode=%d guest_fd=%d flags=0x%x",
             path, (int)mode, sv[0], flags);
     if (flags & O_NONBLOCK) {
         fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
