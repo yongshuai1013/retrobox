@@ -275,6 +275,114 @@ class GuestRunner(
         input?.send(data)
     }
 
+    /** 客體命令的結果（exit code 與合併輸出）。 */
+    data class GuestCommandResult(val exitCode: Int, val output: String)
+
+    private val commandLock = Any()
+
+    /** 客體開機是否完成（PackageManager 就緒的判準）。跑客體自己的
+     *  getprop 問 dev.bootcomplete（舊版）／sys.boot_completed（新版），
+     *  任一為 1 才算完成；問不到一律當未完成，不冒充就緒。 */
+    fun bootCompleted(): Boolean {
+        if (stopping || config.recoveryMode || !running) return false
+        for (prop in listOf("sys.boot_completed", "dev.bootcomplete")) {
+            val r = runCatching {
+                runGuestCommand(listOf("/system/bin/getprop", prop), 20)
+            }.getOrNull() ?: continue
+            if (r.output.trim() == "1") return true
+        }
+        return false
+    }
+
+    /** 即時安裝：叫客體自己的 pm install -r，結果照 pm 輸出判
+     *  （Success／Failure [INSTALL_FAILED_...]），不用重啟客體。
+     *  [guestPath] 是客體路徑（如 /data/local/tmp/rb-install.apk）。 */
+    fun installApk(guestPath: String): GuestCommandResult =
+        runGuestCommand(listOf("/system/bin/sh", "/system/bin/pm", "install", "-r", guestPath), 180)
+
+    /**
+     * 在執行中的客體裡跑一支命令：同環境（GUEST_BINDER 等）新起一個
+     * 引擎行程執行客體程式，與 init 拉起的服務同形狀（客體行程本來
+     * 就是各自一個 qemu）。身分 GUEST_UID/GID=0，pm 才有安裝權限；
+     * BOOTCLASSPATH 照客體 init.rc 的 export 補上（繞過 init 啟動，
+     * 沒有這行 app_process 起不來）。輸出入 run/pm-install.log 供 diag。
+     */
+    private fun runGuestCommand(argv: List<String>, timeoutSec: Int): GuestCommandResult {
+        synchronized(commandLock) {
+            if (stopping || config.recoveryMode || !running)
+                throw IOException("客體未在執行")
+            val guestBin = argv.first()
+            val hostBin = File(paths.tree, guestBin.removePrefix("/"))
+            if (!hostBin.exists()) throw IOException("客體裡沒有 $guestBin")
+            val cmd: List<String> = if (config.nativeMode) {
+                val runner = config.nativeRunner?.takeIf { it.isFile }
+                    ?: throw IOException("原生模式：APK 裡沒有 librbself.so")
+                listOf(runner.path, paths.tree.path, "--") + argv
+            } else {
+                val engine = engine() ?: throw IOException("找不到客體引擎")
+                listOf(engine.path, "-L", paths.tree.path, "-0", guestBin, hostBin.path) + argv.drop(1)
+            }
+            val pb = ProcessBuilder(cmd)
+            pb.directory(paths.tree)
+            pb.redirectErrorStream(true)
+            pb.environment().clear()
+            pb.environment().putAll(environment())
+            pb.environment()["GUEST_UID"] = "0"
+            pb.environment()["GUEST_GID"] = "0"
+            pb.environment()["EXTERNAL_STORAGE"] = "/sdcard"
+            pb.environment()["HOME"] = "/data"
+            pb.environment()["TMPDIR"] = "/data/local/tmp"
+            bootClassPath()?.let { pb.environment()["BOOTCLASSPATH"] = it }
+            val p = pb.start()
+            p.outputStream.close()
+            val out = StringBuilder()
+            val reader = thread(name = "guest-command", isDaemon = true) {
+                runCatching {
+                    p.inputStream.bufferedReader().forEachLine { line ->
+                        synchronized(out) { if (out.length < 65536) out.append(line).append('\n') }
+                    }
+                }
+            }
+            val deadline = System.currentTimeMillis() + timeoutSec * 1000L
+            while (alive(p) && System.currentTimeMillis() < deadline) Thread.sleep(100)
+            if (alive(p)) {
+                p.destroy()
+                reader.join(2000)
+                logCommand(argv, "timeout", out.toString())
+                throw IOException("客體命令逾時（${timeoutSec} 秒）：${out.toString().trim().takeLast(200)}")
+            }
+            reader.join(2000)
+            val result = GuestCommandResult(p.exitValue(), out.toString())
+            logCommand(argv, result.exitCode.toString(), result.output)
+            return result
+        }
+    }
+
+    private fun logCommand(argv: List<String>, code: String, output: String) {
+        runCatching {
+            File(paths.run, "pm-install.log").appendText(
+                "$ ${argv.joinToString(" ")} -> $code\n$output\n")
+        }
+    }
+
+    /** 客體 init.rc 裡 export 的 BOOTCLASSPATH（app_process 靠它找框架 jar）。 */
+    private fun bootClassPath(): String? {
+        val candidates = mutableListOf<File>()
+        paths.tree.listFiles()?.filter {
+            it.name == "init.rc" || (it.name.startsWith("init.") && it.name.endsWith(".rc"))
+        }?.let { candidates += it }
+        File(paths.tree, "system/etc/init").listFiles()
+            ?.filter { it.name.endsWith(".rc") }?.let { candidates += it }
+        val re = Regex("""^\s*export\s+BOOTCLASSPATH\s+(\S+)""")
+        for (f in candidates) {
+            val hit = runCatching {
+                f.readLines().firstNotNullOfOrNull { re.find(it)?.groupValues?.get(1) }
+            }.getOrNull()
+            if (hit != null) return hit
+        }
+        return null
+    }
+
     /** 主機事件（網路、藍牙）。"net …" 只保留最新一筆供 radiod 啟動時補送。 */
     fun radioSend(line: String) {
         synchronized(radioLatest) {

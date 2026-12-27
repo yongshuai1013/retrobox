@@ -198,10 +198,12 @@ class ScreenActivity : Activity() {
     }
 
 
-    /** 從宿主選 APK 裝進當前客體：串流複製到客體 /data/app（進度
-     *  顯示百分比），驗證 zip 與套件資訊、minSdk 不超過客體版本
-     *  才改名落盤。舊客體 PackageManager 只在開機掃 /data/app，
-     *  所以完成訊息明講重啟客體後生效，不假裝已熱安裝。 */
+    /** 從宿主選 APK 裝進當前客體：串流複製（進度顯示百分比），
+     *  驗證 zip 與套件資訊、minSdk 不超過客體版本。
+     *  API 10（2.3）以上客體即時安裝：複製到 /data/local/tmp 後叫
+     *  客體自己的 pm install -r，桌面立刻出現，成敗照 pm 輸出判；
+     *  開機未完成明講等進桌面，不靜默落盤冒充即時。
+     *  1.1／1.6 老客體與恢復模式保留 /data/app 重啟法並明講需重啟。 */
     private fun pickApk() {
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -223,6 +225,7 @@ class ScreenActivity : Activity() {
             Toast.makeText(this, R.string.no_firmware, Toast.LENGTH_LONG).show()
             return
         }
+        val immediate = info.sdk >= 10 && !guest.recoveryMode
         val total = contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L } ?: -1L
         val status = TextView(this).apply {
@@ -236,8 +239,12 @@ class ScreenActivity : Activity() {
             .show()
         thread(name = "guest-install-apk") {
             var part: File? = null
+            var staged: File? = null
             val message = try {
-                val dir = File(guest.paths.tree, "data/app").apply { mkdirs() }
+                if (immediate && (guest.state != Guest.State.RUNNING || !guest.bootCompleted()))
+                    throw IllegalStateException(getString(R.string.host_apk_not_ready))
+                val dir = File(guest.paths.tree,
+                    if (immediate) "data/local/tmp" else "data/app").apply { mkdirs() }
                 part = File(dir, ".rb-install.part")
                 var done = 0L
                 var lastPct = -1
@@ -273,14 +280,39 @@ class ScreenActivity : Activity() {
                 val minSdk = pkg.applicationInfo?.minSdkVersion ?: 0
                 if (minSdk > info.sdk)
                     throw IllegalStateException(getString(R.string.host_apk_min_sdk, minSdk, info.sdk))
-                val dest = File(dir, pkg.packageName + ".apk")
-                if (dest.exists()) dest.delete()
-                if (!part.renameTo(dest))
-                    throw IllegalStateException(getString(R.string.host_apk_move_failed))
-                part = null
-                getString(R.string.host_apk_done, pkg.packageName)
+                if (!immediate) {
+                    val dest = File(dir, pkg.packageName + ".apk")
+                    if (dest.exists()) dest.delete()
+                    if (!part.renameTo(dest))
+                        throw IllegalStateException(getString(R.string.host_apk_move_failed))
+                    part = null
+                    getString(R.string.host_apk_done_reboot_old, pkg.packageName)
+                } else {
+                    staged = File(dir, "rb-install.apk")
+                    if (staged.exists()) staged.delete()
+                    if (!part.renameTo(staged))
+                        throw IllegalStateException(getString(R.string.host_apk_move_failed))
+                    part = null
+                    runOnUiThread { status.text = getString(R.string.host_apk_installing) }
+                    val result = guest.installApkNow("/data/local/tmp/rb-install.apk")
+                        ?: throw IllegalStateException(getString(R.string.host_apk_not_ready))
+                    staged.delete()
+                    staged = null
+                    val out = result.output
+                    when {
+                        out.lineSequence().any { it.trim() == "Success" } ->
+                            getString(R.string.host_apk_done_now, pkg.packageName)
+                        else -> {
+                            val failure = Regex("""Failure \[[^]]+]""").find(out)?.value
+                                ?: out.trim().lineSequence().lastOrNull { it.isNotBlank() }
+                                ?: "pm exit ${result.exitCode}"
+                            getString(R.string.host_apk_pm_failed, failure)
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 part?.delete()
+                staged?.delete()
                 getString(R.string.host_apk_failed, e.message ?: e.javaClass.simpleName)
             }
             runOnUiThread {
