@@ -115,6 +115,16 @@ rewrite += onrestart restart zygote_secondary => # RetroBox: zygote_secondary re
 # 而框架連上它之後可能不再用 wpa_supplicant。停用後自動啟動它，連線照舊。
 disable += wificond
 
+# ueventd：冷開機掃 /sys 建裝置節點、完成後寫 /dev/.coldboot_done，
+# init 在 early-init 等那個檔、逾時直接 panic reboot bootloader
+# （2026-12-27 diag 1044，Build #37 原生路：property_service 已越過、
+# ueventd 掃假 /sys 永不完成還一路漏 mmap arena，init 等到逾時 panic，
+# 服務只拉起 ueventd 本身）。裝置節點全由宿主 prepareRuntime 種好
+# （dev/socket、input、log、ashmem…），客體不需要 ueventd 再掃一遍；
+# AE-Plus 同形狀直接不拉 ueventd。拿掉服務定義，.coldboot_done 由
+# prepareRuntime 預種（sdk>=26），wait_for_coldboot_done 直接越過。
+remove += ueventd
+
 # Google 版映像（SDK 的 sdk_phone_arm64 或原廠映像）開機後會進設定精靈
 # SetupWizard：桌面永遠不會被叫到前景。精靈自己認得這個屬性，設成
 # DISABLED 就整套跳過（實機上由廠商的 persist 分區決定）。

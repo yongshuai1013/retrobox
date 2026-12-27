@@ -480,6 +480,13 @@ class GuestRunner(
         File(dev, "input/event0").createNewFile()
         File(dev, "rb").mkdirs()
         File(dev, "socket").mkdirs()
+        // 8.0 起 init early-init 等 ueventd 寫 /dev/.coldboot_done、
+        // 逾時 panic reboot bootloader；ueventd 已由 8.0 profile 拿掉
+        // （掃假 /sys 永不完成，diag 1044），裝置節點宿主種齊，
+        // 冷開機完成標記直接預種，wait 直接越過。dev 每場重建。
+        if (!config.recoveryMode && info.sdk >= 26) {
+            File(dev, ".coldboot_done").createNewFile()
+        }
         File(tree, "proc").mkdirs()
         File(tree, "proc/modules").writeText("")
         File(paths.run, "netgate").writeText("0")

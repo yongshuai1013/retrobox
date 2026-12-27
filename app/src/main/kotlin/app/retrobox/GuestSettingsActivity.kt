@@ -108,11 +108,9 @@ class GuestSettingsActivity : Activity() {
         backupButton.isEnabled = enabled
         restoreButton.isEnabled = enabled
         uploadRecoveryButton.isEnabled = enabled
-        val image = guest.paths.recoveryImage
-        recoveryStatus.text = if (Recovery.present(guest.paths) && image.isFile) {
-            getString(R.string.recovery_present, (image.length() / 1024).toInt())
-        } else if (Recovery.present(guest.paths)) {
-            getString(R.string.recovery_present, 0)
+        recoveryStatus.text = if (Recovery.present(guest.paths) ||
+            guest.paths.recoveryImage.isFile) {
+            getString(R.string.recovery_present)
         } else {
             getString(R.string.recovery_absent)
         }
