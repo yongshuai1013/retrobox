@@ -297,8 +297,8 @@ class GuestRunner(
     /** 即時安裝：叫客體自己的 pm install -r，結果照 pm 輸出判
      *  （Success／Failure [INSTALL_FAILED_...]），不用重啟客體。
      *  [guestPath] 是客體路徑（如 /data/local/tmp/rb-install.apk）。 */
-    fun installApk(guestPath: String): GuestCommandResult =
-        runGuestCommand(listOf("/system/bin/sh", "/system/bin/pm", "install", "-r", guestPath), 180)
+    fun installApk(guestPath: String, onLine: ((String) -> Unit)? = null): GuestCommandResult =
+        runGuestCommand(listOf("/system/bin/sh", "/system/bin/pm", "install", "-r", guestPath), 90, onLine)
 
     /**
      * 在執行中的客體裡跑一支命令：同環境（GUEST_BINDER 等）新起一個
@@ -307,7 +307,10 @@ class GuestRunner(
      * BOOTCLASSPATH 照客體 init.rc 的 export 補上（繞過 init 啟動，
      * 沒有這行 app_process 起不來）。輸出入 run/pm-install.log 供 diag。
      */
-    private fun runGuestCommand(argv: List<String>, timeoutSec: Int): GuestCommandResult {
+    private fun runGuestCommand(
+        argv: List<String>, timeoutSec: Int,
+        onLine: ((String) -> Unit)? = null,
+    ): GuestCommandResult {
         synchronized(commandLock) {
             if (stopping || config.recoveryMode || !running)
                 throw IOException("客體未在執行")
@@ -333,13 +336,24 @@ class GuestRunner(
             pb.environment()["HOME"] = "/data"
             pb.environment()["TMPDIR"] = "/data/local/tmp"
             bootClassPath()?.let { pb.environment()["BOOTCLASSPATH"] = it }
+            // pm 卡住時 diag 要看得到卡在哪：起跑先入誌，每行輸出
+            // 即時 append pm-install.log（舊形狀等命令結束才寫，
+            // 卡住期間日誌全空，判不了 PackageManager/installd/
+            // 驗證器哪一格）。
+            logCommand(argv, "start", "")
             val p = pb.start()
             p.outputStream.close()
             val out = StringBuilder()
+            val t0 = System.currentTimeMillis()
             val reader = thread(name = "guest-command", isDaemon = true) {
                 runCatching {
                     p.inputStream.bufferedReader().forEachLine { line ->
                         synchronized(out) { if (out.length < 65536) out.append(line).append('\n') }
+                        runCatching {
+                            File(paths.run, "pm-install.log").appendText(
+                                "[+${(System.currentTimeMillis() - t0) / 1000}s] $line\n")
+                        }
+                        onLine?.invoke(line)
                     }
                 }
             }

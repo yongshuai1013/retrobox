@@ -119,7 +119,8 @@ class Guest internal constructor(private val app: Context, val id: String) {
     fun bootCompleted(): Boolean = runner?.bootCompleted() ?: false
 
     /** 叫客體 pm 即時安裝（客體路徑），回傳 pm 結果；未執行回 null。 */
-    fun installApkNow(guestPath: String) = runner?.installApk(guestPath)
+    fun installApkNow(guestPath: String, onLine: ((String) -> Unit)? = null) =
+        runner?.installApk(guestPath, onLine)
 
     /** 傳一行給 radiod（簡訊模擬等宿主選單用）。 */
     fun sendRadio(line: String) {

@@ -16,6 +16,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import app.retrobox.core.InputEvents
@@ -28,6 +29,12 @@ class ScreenActivity : Activity() {
     private var asking: HostLink? = null
     private lateinit var guest: Guest
     private var switchKey: View? = null
+    private var installBar: LinearLayout? = null
+    private var installStatus: TextView? = null
+    private var installProgress: ProgressBar? = null
+    private var installCancel: TextView? = null
+    @Volatile private var installCancelled = false
+    @Volatile private var installing = false
 
     private val onGuestChange = {
         if (guest.state == Guest.State.STOPPED) {
@@ -62,6 +69,7 @@ class ScreenActivity : Activity() {
             setBackgroundColor(Color.BLACK)
         }
         root.addView(GuestView(this, guest), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        root.addView(installBarView(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(keyBar(), LinearLayout.LayoutParams(MATCH_PARENT, dp(52)))
         setContentView(root)
     }
@@ -105,6 +113,69 @@ class ScreenActivity : Activity() {
             window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
                 View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        }
+    }
+
+    /** 背景安裝進度條：貼在下巴列上方的小條，不擋客體畫面、
+     *  客體可繼續操作（舊形狀是不可取消的 modal 對話框，還會
+     *  擋住客體自己的驗證對話框）。複製階段顯示百分比＋可取消；
+     *  pm 階段不定進度＋已等秒數；完成/失敗留在條上講清原因。 */
+    private fun installBarView(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.rgb(34, 34, 34))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
+        }
+        installStatus = TextView(this).apply {
+            setTextColor(Color.LTGRAY)
+            textSize = 13f
+            maxLines = 2
+        }
+        installProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+        }
+        installCancel = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(Color.LTGRAY)
+            gravity = Gravity.CENTER
+            contentDescription = getString(android.R.string.cancel)
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+            setOnClickListener { installCancelled = true }
+        }
+        bar.addView(installStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.2f))
+        bar.addView(installProgress, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        bar.addView(installCancel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        installBar = bar
+        return bar
+    }
+
+    private fun showInstall(text: String, pct: Int?, cancellable: Boolean) {
+        runOnUiThread {
+            installBar?.visibility = View.VISIBLE
+            installStatus?.text = text
+            if (pct == null) {
+                installProgress?.isIndeterminate = true
+            } else {
+                installProgress?.isIndeterminate = false
+                installProgress?.progress = pct
+            }
+            installCancel?.visibility = if (cancellable) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun finishInstall(message: String) {
+        installing = false
+        runOnUiThread {
+            installBar?.visibility = View.VISIBLE
+            installStatus?.text = message
+            installProgress?.isIndeterminate = false
+            installProgress?.progress = 100
+            installCancel?.visibility = View.GONE
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            installBar?.postDelayed({ if (!installing) installBar?.visibility = View.GONE }, 8000)
         }
     }
 
@@ -225,18 +296,16 @@ class ScreenActivity : Activity() {
             Toast.makeText(this, R.string.no_firmware, Toast.LENGTH_LONG).show()
             return
         }
+        if (installing) {
+            Toast.makeText(this, R.string.host_apk_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        installing = true
+        installCancelled = false
         val immediate = info.sdk >= 10 && !guest.recoveryMode
         val total = contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L } ?: -1L
-        val status = TextView(this).apply {
-            setPadding(dp(24), dp(16), dp(24), dp(8))
-            text = getString(R.string.host_apk_copying, 0)
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.host_menu_install_apk)
-            .setView(status)
-            .setCancelable(false)
-            .show()
+        showInstall(getString(R.string.host_apk_copying, 0), 0, true)
         thread(name = "guest-install-apk") {
             var part: File? = null
             var staged: File? = null
@@ -254,6 +323,8 @@ class ScreenActivity : Activity() {
                     part.outputStream().use { out ->
                         val buf = ByteArray(65536)
                         while (true) {
+                            if (installCancelled)
+                                throw IllegalStateException(getString(R.string.host_apk_cancelled))
                             val n = ins.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
@@ -261,10 +332,10 @@ class ScreenActivity : Activity() {
                             val pct = if (total > 0) (done * 100 / total).toInt() else -1
                             if (pct != lastPct) {
                                 lastPct = pct
-                                runOnUiThread {
-                                    status.text = if (pct >= 0) getString(R.string.host_apk_copying, pct)
-                                    else getString(R.string.host_apk_copying_mb, done / 1048576.0)
-                                }
+                                showInstall(
+                                    if (pct >= 0) getString(R.string.host_apk_copying, pct)
+                                    else getString(R.string.host_apk_copying_mb, done / 1048576.0),
+                                    if (pct >= 0) pct else null, true)
                             }
                         }
                     }
@@ -293,9 +364,28 @@ class ScreenActivity : Activity() {
                     if (!part.renameTo(staged))
                         throw IllegalStateException(getString(R.string.host_apk_move_failed))
                     part = null
-                    runOnUiThread { status.text = getString(R.string.host_apk_installing) }
-                    val result = guest.installApkNow("/data/local/tmp/rb-install.apk")
-                        ?: throw IllegalStateException(getString(R.string.host_apk_not_ready))
+                    val t0 = System.currentTimeMillis()
+                    showInstall(getString(R.string.host_apk_installing_sec, 0), null, false)
+                    val ticker = thread(name = "guest-install-ticker", isDaemon = true) {
+                        runCatching {
+                            while (installing) {
+                                Thread.sleep(1000)
+                                if (!installing) break
+                                val sec = (System.currentTimeMillis() - t0) / 1000
+                                showInstall(getString(R.string.host_apk_installing_sec, sec), null, false)
+                            }
+                        }
+                    }
+                    val result = try {
+                        guest.installApkNow("/data/local/tmp/rb-install.apk") { line ->
+                            val sec = (System.currentTimeMillis() - t0) / 1000
+                            showInstall(
+                                getString(R.string.host_apk_installing_sec, sec) + " " + line.take(40),
+                                null, false)
+                        } ?: throw IllegalStateException(getString(R.string.host_apk_not_ready))
+                    } finally {
+                        ticker.interrupt()
+                    }
                     staged.delete()
                     staged = null
                     val out = result.output
@@ -315,14 +405,7 @@ class ScreenActivity : Activity() {
                 staged?.delete()
                 getString(R.string.host_apk_failed, e.message ?: e.javaClass.simpleName)
             }
-            runOnUiThread {
-                dialog.dismiss()
-                AlertDialog.Builder(this)
-                    .setTitle(R.string.host_menu_install_apk)
-                    .setMessage(message)
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show()
-            }
+            finishInstall(message)
         }
     }
 
