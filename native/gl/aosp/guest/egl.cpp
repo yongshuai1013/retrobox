@@ -544,13 +544,17 @@ EGLBoolean egl_window_surface_t::ensureReady()
                 urc, nativeWindow->common.version);
     }
     int dq = dequeueWindowBuffer(nativeWindow, &buffer);
-    ALOGE("rbgl win init: dequeue=%d buf=%p %dx%d fmt=%d usage=0x%x handle=%p pid=%d",
-            dq, (void*)buffer,
-            buffer ? (int)buffer->width : -1,
-            buffer ? (int)buffer->height : -1,
-            buffer ? (int)buffer->format : -1,
-            buffer ? (unsigned)buffer->usage : 0u,
-            buffer ? (void*)buffer->handle : NULL, (int)getpid());
+    // ensureReady runs per frame (buffer is queued at swap); logging
+    // every dequeue floods logcat (10k lines in one diag) and eats
+    // guest CPU. Log first init and failures only.
+    if (!ready || dq != NO_ERROR || !buffer)
+        ALOGE("rbgl win init: dequeue=%d buf=%p %dx%d fmt=%d usage=0x%x handle=%p pid=%d",
+                dq, (void*)buffer,
+                buffer ? (int)buffer->width : -1,
+                buffer ? (int)buffer->height : -1,
+                buffer ? (int)buffer->format : -1,
+                buffer ? (unsigned)buffer->usage : 0u,
+                buffer ? (void*)buffer->handle : NULL, (int)getpid());
     if (dq != NO_ERROR || !buffer) {
         ALOGE("rbgl win init: dequeue failed dq=%d pid=%d", dq, (int)getpid());
         buffer = NULL;
@@ -558,7 +562,8 @@ EGLBoolean egl_window_surface_t::ensureReady()
         setErrorReturn(EGL_BAD_ALLOC, EGL_FALSE);
     }
     refreshSize();
-    ALOGE("rbgl win init: surface %dx%d", (int)getWidth(), (int)getHeight());
+    if (!ready)
+        ALOGE("rbgl win init: surface %dx%d", (int)getWidth(), (int)getHeight());
     nativeWindow->lockBuffer(nativeWindow, buffer);
 
     HostConnection *hostCon = HostConnection::get();
@@ -584,7 +589,8 @@ EGLBoolean egl_window_surface_t::ensureReady()
     {
         uint32_t hostHandle = buffer->handle
                 ? ((cb_handle_t*)(buffer->handle))->hostHandle : 0;
-        ALOGE("rbgl win init: rcSurface=%u hostHandle=%u", rcSurface, hostHandle);
+        if (!ready)
+            ALOGE("rbgl win init: rcSurface=%u hostHandle=%u", rcSurface, hostHandle);
         rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface, hostHandle);
     }
     ready = true;
