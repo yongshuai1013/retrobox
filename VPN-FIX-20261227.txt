@@ -1,0 +1,44 @@
+RetroBox VPN 修復（2026-12-27，Android 4.4 / API19 驗證）
+
+症狀（Virtual Hosts 等 VPN App）：App 卡住（ANR），VPN 狀態直接 FAILED，
+establish() 之後不返回。Diag 證據：netd 的 iptables 全部 Permission denied。
+
+根因 1（主因）：客體 /system/bin/iptables 是真的二進位，在 QEMU user-mode
+下用 host kernel 的 NETLINK_NETFILTER，主機沒有 CAP_NET_ADMIN，一律
+Permission denied（exit 3）。netd 的 firewall 指令跟著回 400：
+  logcat: command '1 firewall disable' failed with '400 1 Firewall command failed'
+          -> BOOT FAILURE making Network Management Service ready
+          -> ConnectivityService.updateLockdownVpn 同樣失敗
+VPN 的 st_mangle_* 鏈（--uid-owner vpn 等規則）也全數建不起來，
+framework 把 VPN 標成 FAILED，App 的 establish() 回不來。
+引擎 guest_net.c 的註解本來就假設客體有一個回答成功的 iptables 存根
+（SENSES 原專案 Tree.firewallStubs），但 RetroBox 的 core 沒有移植。
+
+修法 1：core/src/main/resources/app/retrobox/profiles/common.profile
+新增 [files]，在每次開機前把以下四支寫成回答成功的存根指令稿：
+  system/bin/iptables, system/bin/ip6tables,
+  system/bin/iptables-restore, system/bin/ip6tables-restore
+路由／介面設定由引擎 guest_net 代答，防火牆規則在主機端不需真的套用。
+
+根因 2（附帶發現）：engine/rb/rb_vpn.c 的 route_ioctl（IPv4）把
+struct rtentry 的 rt_dev 讀在位移 68，實際 kernel UAPI 版在位移 60
+（68 是 rt_pad4，客體留 0）→ SIOCADDRT 永遠 fallthrough 到 host
+ioctl 而失敗，經 ioctl 加的 tun 路由到不了 radiod。
+（dst@8、genmask@40、IPv6 的 dst_len@52 / ifindex@68 都是對的，未動。）
+
+修法 2：engine/rb/rb_vpn.c rt_dev 位移 68 -> 60，並更新註解說明版位。
+
+驗證（API19 sdk 4.4.2，tests/matrix/run_matrix.py --only sdk-api19-4.4.2）：
+修前：exit.log 356 行中 262 行 iptables/IP6tables 全數 код 3；
+      logcat 286 行 iptables 錯誤、BOOT FAILURE x2、status=768 xN。
+修後：boot=OK（24s 進桌面）、wifi=OK、bt_on=OK；
+      logcat 中 can't initialize iptables / Firewall command failed /
+      BOOT FAILURE / status=768 全部歸零；exit.log 無 код 3。
+另以 raw-syscall 靜態測試程式對 radiod 做 TUN 冒煙測試：
+open(/dev/tun) -> TUNSETIFF -> SIOCSIFADDR -> SIOCSIFMTU ->
+SIOCADDRT（預設路由）-> write 封包，radiod 端完整記錄
+「建立介面 tun0 / 位址 10.8.0.2 / 路由 + 0.0.0.0/0 / 收到 1 個封包」。
+
+重建方式：
+  engine: WORK=/var/tmp/rb-build ARCHS=x86_64 GUESTS=arm LTO=0 engine/build-native.sh
+  desktop: JDK17 + gradle :desktop:installDist（profile 是資源檔，要重打包 core.jar）

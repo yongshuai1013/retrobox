@@ -34,3 +34,34 @@ on boot
     mkdir /dev/rb 0777
 END
 
+[files]
+# 防火牆存根：netd 會執行 /system/bin/iptables 設定 bw_INPUT／fw_INPUT 與
+# VPN 的 st_mangle 鏈（4.4 實測 logcat：exec status 768 = exit 3，
+# "can't initialize iptables table `filter': Permission denied (you must
+# be root)"）。桌上環境沒有 CAP_NET_ADMIN，真 iptables 對主機 kernel 的
+# NETLINK_NETFILTER 一律被拒，netd 只好回 400，framework 於是
+# BOOT FAILURE（firewall disable）並把 VPN 狀態打成 FAILED，
+# VpnService.establish() 也跟著回不來、App ANR。
+# 路由／介面設定引擎 guest_net 已代答成功，防火牆規則在主機端不需也不可能
+# 真的套用；這四支存根只回答成功，讓 netd 的 firewall 與 VPN 命令往下走。
+# （引擎 guest_fs.c 的 xt_qtaguid 註解早已假設客體有這支存根。）
+system/bin/iptables <<END
+#!/system/bin/sh
+# RetroBox firewall stub（見 common.profile 說明）。不讀任何參數。
+exit 0
+END
+system/bin/ip6tables <<END
+#!/system/bin/sh
+# RetroBox firewall stub（見 common.profile 說明）。不讀任何參數。
+exit 0
+END
+system/bin/iptables-restore <<END
+#!/system/bin/sh
+# RetroBox firewall stub（見 common.profile 說明）。不讀任何參數。
+exit 0
+END
+system/bin/ip6tables-restore <<END
+#!/system/bin/sh
+# RetroBox firewall stub（見 common.profile 說明）。不讀任何參數。
+exit 0
+END
