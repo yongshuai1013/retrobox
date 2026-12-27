@@ -18,7 +18,7 @@ settings.db 本身不存在就走宿主。chmod 不是主因（客體行程宿�
 
 --- a/util/path.c
 +++ b/util/path.c
-@@ -118,5 +118,10 @@ static const char *const guest_write_roots[] = {
+@@ -118,5 +118,11 @@ static const char *const guest_write_roots[] = {
       * в дереве нет, гость не создаст — а создав, создаст У СЕБЯ.
       */
      "/sys",
