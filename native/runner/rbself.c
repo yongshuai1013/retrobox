@@ -6156,8 +6156,28 @@ int main(int argc, char **argv, char **envp)
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = rb_sigsys;
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; /* 巢狀 SIGSYS 要進得來入誌，否則 force-kill 159 無誌 */
-        sigemptyset(&sa.sa_mask);
+        /* 134 棧損壞根因（diag 20261227-2353）：handler 期間
+         * TPIDR 已換宿主、SP 在 hstk、ucontext 在 altstack 頂。
+         * 若客體訊號（init 的 SIGCHLD handler 寫 signal_write_fd）
+         * 此時交付，客體 handler 在宿主 TLS/hstk 上重入，其
+         * write trap 巢狀進來，巢狀訊號框又落在 altstack 頂
+         * 覆寫外層 ucontext；外層 sigreturn 用被覆寫的
+         * pc/sp/regs 回客體，canary 對不上 abort 134，errno
+         * 還留著外層 mkdirat 的 EEXIST（signal_write_fd 那行）。
+         * handler 期間封鎖 SIGSYS 以外所有訊號（SA_NODEFER 只
+         * 放行 SIGSYS 本身），客體訊號延到 sigreturn 後在客體
+         * TLS/棧上正常交付。 */
+        sigfillset(&sa.sa_mask);
+        sigdelset(&sa.sa_mask, SIGSYS);
+        /* 同步 fault 仍放行，handler 內真 fault 要進 fault
+         * logger 入誌，不能被封鎖成無誌 force-kill。 */
+        sigdelset(&sa.sa_mask, SIGSEGV);
+        sigdelset(&sa.sa_mask, SIGBUS);
+        sigdelset(&sa.sa_mask, SIGILL);
+        sigdelset(&sa.sa_mask, SIGABRT);
+        sigdelset(&sa.sa_mask, SIGFPE);
         if (sigaction(SIGSYS, &sa, NULL) < 0) return 1;
+        rb_log("sigsys: mask=all-but-sigsys (guest signals deferred past handler)");
     }
 
     rb_install_fault_logger();
