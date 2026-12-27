@@ -2684,6 +2684,18 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             int log_write = (nr == 64 || nr == 66) &&
                             ((int)r[0] == rb_log_fd || (int)r[0] == 2);
             int host_pc = !rb_is_guest_pc((uintptr_t)uc->uc_mcontext.pc);
+            /* arm64emu-user 形狀：可回 -ENOSYS 走 fallback 的只有
+             * 無路徑/fd/記憶體語意的探測類（prctl/getcpu/rseq/
+             * membarrier/affinity/tid/robust/cap/sysinfo/times）：
+             * libc 收到 ENOSYS 會降級，不丟資料。翻譯路徑類
+             * （openat/read/write/mmap/mprotect/clone/execve/
+             * futex/ioctl/socket…）盲回 ENOSYS 等於靜默弄壞
+             * init，真巢狀仍入誌 _exit(70) 可判，不冒充修好。 */
+            int enosys_ok = (nr == 167 || nr == 168 || nr == 293 ||
+                             nr == 283 || nr == 123 || nr == 122 ||
+                             nr == 96 || nr == 99 || nr == 100 ||
+                             nr == 90 || nr == 179 || nr == 165 ||
+                             nr == 153 || nr == 219);
             n = rb_buf_adds(buf, n, 300, "rbself: SIGSYS nested entry nr=");
             n = rb_buf_adddec(buf, n, 300, nr);
             n = rb_buf_adds(buf, n, 300, " outer_nr=");
@@ -2702,10 +2714,16 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             n = rb_buf_adds(buf, n, 300,
                             log_write ? " passthrough=log-write\n" :
                             host_pc ? " passthrough=host-pc\n" :
+                            enosys_ok ? " enosys-fallback\n" :
                                       " fatal=true-nested\n");
             HOST_CALL(__NR_write, rb_log_fd, (long)buf, (long)n, 0, 0, 0);
             if (log_write || host_pc) {
                 r[0] = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+                __sync_sub_and_fetch(&dent->depth, 1);
+                return;
+            }
+            if (enosys_ok) {
+                r[0] = -38; /* -ENOSYS */
                 __sync_sub_and_fetch(&dent->depth, 1);
                 return;
             }

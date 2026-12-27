@@ -38,6 +38,9 @@ object InputEvents {
     @Volatile private var lastSingle: Pointer? = null
     /** BTN_TOUCH 只在變化時送（AE-Plus 形狀）。 */
     @Volatile private var lastBtn = false
+    /** api<=4 限 30Hz（AE-Plus 第五格）：Cupcake/Donut EventHub
+     *  只接受單指 ABS_X/Y/PRESSURE 64、放開 pressure 0、30Hz。 */
+    @Volatile private var lastSingleNanos = 0L
 
     /**
      * 目前所有按著的手指；空清單代表全部放開。[timeNanos] 為單調時鐘。
@@ -68,6 +71,12 @@ object InputEvents {
             // ABS 之後且只送變化（每幀重送 BTN_TOUCH=1 會讓舊
             // KeyInputQueue 把 move 當重複 down 丟掉嫌疑）。
             val p = pointers.firstOrNull()
+            // 30Hz 節流只擋 move（btn 已 down 且仍 down）；down/up
+            // 變化永遠送，不然 click 會被節流吃掉。
+            if (p != null && lastBtn &&
+                timeNanos - lastSingleNanos < 33_333_333L
+            ) return ByteArray(0)
+            lastSingleNanos = timeNanos
             if (p != null) lastSingle = p
             val at = p ?: lastSingle
             if (at != null) {
