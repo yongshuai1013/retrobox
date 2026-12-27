@@ -3,6 +3,8 @@ package app.retrobox
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
@@ -17,6 +19,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import app.retrobox.core.InputEvents
+import java.io.File
+import java.util.zip.ZipFile
+import kotlin.concurrent.thread
 
 /** 一套系統的螢幕與實體按鍵列。離開這個畫面客體仍在背景執行。 */
 class ScreenActivity : Activity() {
@@ -148,6 +153,7 @@ class ScreenActivity : Activity() {
     private fun showHostMenu() {
         val items = arrayOf(
             getString(R.string.host_menu_sms),
+            getString(R.string.host_menu_install_apk),
             getString(R.string.key_switch),
         )
         AlertDialog.Builder(this)
@@ -155,7 +161,8 @@ class ScreenActivity : Activity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showSmsDialog()
-                    1 -> showNext()
+                    1 -> pickApk()
+                    2 -> showNext()
                 }
             }
             .show()
@@ -190,6 +197,103 @@ class ScreenActivity : Activity() {
             .show()
     }
 
+
+    /** 從宿主選 APK 裝進當前客體：串流複製到客體 /data/app（進度
+     *  顯示百分比），驗證 zip 與套件資訊、minSdk 不超過客體版本
+     *  才改名落盤。舊客體 PackageManager 只在開機掃 /data/app，
+     *  所以完成訊息明講重啟客體後生效，不假裝已熱安裝。 */
+    private fun pickApk() {
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }, REQUEST_APK)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        if (requestCode != REQUEST_APK || resultCode != RESULT_OK || uri == null) return
+        installApk(uri)
+    }
+
+    private fun installApk(uri: Uri) {
+        val info = guest.info
+        if (info == null) {
+            Toast.makeText(this, R.string.no_firmware, Toast.LENGTH_LONG).show()
+            return
+        }
+        val total = contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+            ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L } ?: -1L
+        val status = TextView(this).apply {
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+            text = getString(R.string.host_apk_copying, 0)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.host_menu_install_apk)
+            .setView(status)
+            .setCancelable(false)
+            .show()
+        thread(name = "guest-install-apk") {
+            var part: File? = null
+            val message = try {
+                val dir = File(guest.paths.tree, "data/app").apply { mkdirs() }
+                part = File(dir, ".rb-install.part")
+                var done = 0L
+                var lastPct = -1
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException(getString(R.string.host_apk_open_failed))
+                input.use { ins ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                runOnUiThread {
+                                    status.text = if (pct >= 0) getString(R.string.host_apk_copying, pct)
+                                    else getString(R.string.host_apk_copying_mb, done / 1048576.0)
+                                }
+                            }
+                        }
+                    }
+                }
+                // 驗證：zip 裡要有 AndroidManifest.xml，宿主解析得出套件名。
+                ZipFile(part).use { zip ->
+                    if (zip.getEntry("AndroidManifest.xml") == null)
+                        throw IllegalStateException(getString(R.string.host_apk_not_apk))
+                }
+                @Suppress("DEPRECATION")
+                val pkg = packageManager.getPackageArchiveInfo(part.path, 0)
+                    ?: throw IllegalStateException(getString(R.string.host_apk_parse_failed))
+                val minSdk = pkg.applicationInfo?.minSdkVersion ?: 0
+                if (minSdk > info.sdk)
+                    throw IllegalStateException(getString(R.string.host_apk_min_sdk, minSdk, info.sdk))
+                val dest = File(dir, pkg.packageName + ".apk")
+                if (dest.exists()) dest.delete()
+                if (!part.renameTo(dest))
+                    throw IllegalStateException(getString(R.string.host_apk_move_failed))
+                part = null
+                getString(R.string.host_apk_done, pkg.packageName)
+            } catch (e: Exception) {
+                part?.delete()
+                getString(R.string.host_apk_failed, e.message ?: e.javaClass.simpleName)
+            }
+            runOnUiThread {
+                dialog.dismiss()
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.host_menu_install_apk)
+                    .setMessage(message)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            }
+        }
+    }
+
     /** 系統的返回手勢／返回鍵轉給客體。 */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = forwardKey(keyCode, event, true)
         || super.onKeyDown(keyCode, event)
@@ -212,5 +316,6 @@ class ScreenActivity : Activity() {
     companion object {
         const val EXTRA_ID = "guest"
         private const val REQUEST_BLUETOOTH = 1
+        private const val REQUEST_APK = 2
     }
 }
