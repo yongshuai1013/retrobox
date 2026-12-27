@@ -383,16 +383,30 @@ class Ext4Writer(
                 } else if (n.stat.mode and 0xF000 == 0x8000 && n.dataBlocks > 0) {
                     n.file.inputStream().use { input ->
                         val buf = ByteArray(65536)
+                        // extents 是整區塊，檔案大小通常不是區塊倍數：
+                        // 最後一塊的尾巴要補零，不能要求 input 讀滿
+                        // 整塊（備份失敗截圖 20261227-1326：AccountManager.apk
+                        // 讀到 EOF 還差 padding，被誤判檔案讀取中斷）。
+                        // 真中斷只認 remaining 還沒讀完就 EOF。
+                        var remaining = n.stat.size
                         var fe = 0
                         while (fe < n.extents.size) {
                             val e = n.extents[fe]
                             raf.seek(e.phys * blockSize)
                             var left = e.len * blockSize
                             while (left > 0) {
-                                val rd = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
+                                if (remaining <= 0) {
+                                    val pad = minOf(left, buf.size.toLong()).toInt()
+                                    raf.write(ByteArray(pad))
+                                    left -= pad
+                                    continue
+                                }
+                                val want = minOf(left, remaining, buf.size.toLong()).toInt()
+                                val rd = input.read(buf, 0, want)
                                 if (rd < 0) throw IOException("檔案讀取中斷：${n.file}")
                                 raf.write(buf, 0, rd)
                                 left -= rd
+                                remaining -= rd
                             }
                             fe++
                         }
