@@ -79,20 +79,25 @@ object InputEvents {
             lastSingleNanos = timeNanos
             if (p != null) lastSingle = p
             val at = p ?: lastSingle
-            // AE-Plus 單指幀形狀逐字對齊：按下/移動送 ABS_X/Y/
-            // PRESSURE 64；放開不送 ABS 幀，只送 BTN_TOUCH 0。
-            // 舊形狀放開帶座標+pressure 0+TOOL_WIDTH，1.1 客體
-            // 讀走不分發（#80 diag），TOOL_WIDTH 宣告一併拿掉。
+            // AE-Plus 單指幀形狀逐字對齊（InputService.send mtMode=4）：
+            // 按下/移動 ABS_X/Y/PRESSURE 64，BTN_TOUCH 只送變化；
+            // 放開 BTN_TOUCH 0 之後再送 ABS_PRESSURE 0——1.5/1.6
+            // 單指 reader 靠 pressure 0 結束觸控，#87 漏這格，
+            // 1.1 客體讀走不分發。能力宣告逐項比 AE-Plus 相同
+            // （EV_SYN/KEY/ABS、BTN_TOUCH+導航鍵、ABS_X/Y/PRESSURE、
+            // BUS_VIRTUAL、無 BTN_TOOL_FINGER/TOOL_WIDTH）。
             if (p != null) {
                 ev.add(Triple(EV_ABS, ABS_X, p.x))
                 ev.add(Triple(EV_ABS, ABS_Y, p.y))
                 ev.add(Triple(EV_ABS, ABS_PRESSURE, 64))
             }
             val btn = p != null
+            val wasBtn = lastBtn
             if (btn != lastBtn) {
                 ev.add(Triple(EV_KEY, BTN_TOUCH, if (btn) 1 else 0))
                 lastBtn = btn
             }
+            if (!btn && wasBtn) ev.add(Triple(EV_ABS, ABS_PRESSURE, 0))
             ev.add(Triple(EV_SYN, SYN_REPORT, 0))
             return encode(ev, timeNanos, eventBytes)
         }

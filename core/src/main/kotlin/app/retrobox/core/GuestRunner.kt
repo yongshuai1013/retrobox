@@ -217,7 +217,7 @@ class GuestRunner(
         val p = pb.start()
         p.outputStream.close()
         init = p
-        pump(p.inputStream, File(paths.run, "init.out"))
+        pump(p.inputStream, File(paths.run, "init.out"), MAX_INIT_LOG)
 
         thread(name = "guest-monitor", isDaemon = true) { monitor(onStopped) }
     }
@@ -1224,14 +1224,14 @@ class GuestRunner(
     private fun trimLogs() {
         val files = listOf(File(paths.tree, "dev/log"), paths.run).flatMap { it.listFiles()?.toList() ?: emptyList() }
         for (f in files) {
-            if (f.isFile && f.length() > MAX_LOG && f.name != "reboot.log") {
+            if (f.isFile && f.length() > MAX_LOG && f.name != "reboot.log" && f.name != "init.out") {
                 runCatching { RandomAccessFile(f, "rw").use { it.setLength(0) } }
             }
         }
     }
 
     /** 把子行程輸出寫進檔案（Android 7.1 沒有 ProcessBuilder.redirectOutput）。 */
-    private fun pump(input: InputStream, file: File) {
+    private fun pump(input: InputStream, file: File, limit: Long = MAX_LOG) {
         thread(isDaemon = true) {
             runCatching {
                 file.outputStream().use { out ->
@@ -1240,7 +1240,7 @@ class GuestRunner(
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
-                        if (total < MAX_LOG) {
+                        if (total < limit) {
                             out.write(buf, 0, n)
                             total += n
                         }
@@ -1267,6 +1267,9 @@ class GuestRunner(
 
     private companion object {
         const val MAX_LOG = 4L shl 20
+        // init.out 全文保留進 diag：8.0 死因在全文裡，trimLogs
+        // 清零與 pump 4MB 封頂曾讓 diag 只剩 exit 一行。
+        const val MAX_INIT_LOG = 16L shl 20
         const val PROPERTY_CONTEXTS_MARKER = "# seeded by RetroBox"
     }
 }

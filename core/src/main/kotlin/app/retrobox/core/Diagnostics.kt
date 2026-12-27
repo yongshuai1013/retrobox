@@ -46,7 +46,7 @@ object Diagnostics {
             val info = if (paths.info.isFile) paths.info.readText() else "（尚未匯入韌體）\n"
             put("info.txt", "$header\n$info".toByteArray())
             paths.run.listFiles()?.filter { it.isFile && it.name != "flip" }?.forEach {
-                put("run/${it.name}", tail(it))
+                put("run/${it.name}", tail(it, if (it.name == "init.out") 16 shl 20 else 2 shl 20))
             }
             for (name in listOf("main", "system", "radio")) {
                 val f = File(paths.tree, "dev/log/$name")
