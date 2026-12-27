@@ -14,6 +14,9 @@ class BootProfile private constructor(
     val name: String get() = values["profile.name"] ?: id
     val sdk: IntRange get() = parseRange(values["profile.sdk"] ?: throw ProfileException("$id：缺少 [profile] sdk"))
 
+    /** 廠商×版本檔的廠商（正規化）；版本檔為空。 */
+    val vendor: String get() = values["profile.vendor"] ?: ""
+
     /** 實際開機到桌面驗證過。 */
     val tested: Boolean get() = flag("profile.tested")
 

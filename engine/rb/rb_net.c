@@ -744,14 +744,22 @@ bool rb_bt_open(const char *path, int flags, int *ret)
     } else if (!strcmp(path, "/dev/smd2")) {
         mode = RB_HCI_MCT_ACL;      /* APPS_RIVA_BT_ACL */
     } else if (!strcmp(path, "/dev/ttyHS0") || !strcmp(path, "/dev/ttyHS1") ||
+               !strcmp(path, "/dev/ttyHS2") ||
                !strcmp(path, "/dev/ttyMSM0") || !strcmp(path, "/dev/ttyMSM1") ||
-               !strcmp(path, "/dev/ttyS1") || !strcmp(path, "/dev/ttyS2")) {
+               !strcmp(path, "/dev/ttyMSM2") ||
+               !strcmp(path, "/dev/ttyS0") || !strcmp(path, "/dev/ttyS1") ||
+               !strcmp(path, "/dev/ttyS2") || !strcmp(path, "/dev/ttyS3") ||
+               !strcmp(path, "/dev/tihci") || !strcmp(path, "/dev/btips")) {
         /* UART 世代的 BT 晶片節點名各廠不同：HTC Tattoo 的 TI BTIPS
          * daemon（/system/bin/bts）開的不是 ttyHS0，節點不存在就
          * abort、藍牙停在 Turning on（diag 20261227-1309）。同形狀
          * H4 假控制器一併接住。 */
         mode = RB_HCI_H4;
     } else {
+        /* HTC 1.6 bts abort 前開哪個節點 diag 看不到（20261227-1435）：
+         * tty 類近失入誌，下一場直接看得出沒接住的是哪個名。 */
+        if (!strncmp(path, "/dev/tty", 8) || !strncmp(path, "/dev/bt", 7))
+            fprintf(stderr, "[rb-hci] open MISS %s flags=0x%x\n", path, flags);
         return false;
     }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {

@@ -1,0 +1,50 @@
+# HTC × Android 1.6（Tattoo 等 Sense 世代）廠商版本檔。
+# 基礎形狀照 android-1.x，本檔只寫 HTC 1.6 差異，不污染其他廠/版。
+include android-1.x
+
+[profile]
+vendor = htc
+name = HTC 1.6（Donut）
+sdk = 4
+
+[wifi]
+# HTC 1.6 framework 載 Wi-Fi 驅動走 wlan_loader 服務 +
+# wlan.driver.status 屬性握手（diag 20261227-1435：ctl.start=
+# wlan_loader 回 no such service、20 秒 timeout、Failed to load
+# Wi-Fi driver）。補假服務：被 start 就回 status=ok，之後才輪到
+# wpa_supplicant 掃 RetroBox。unload 同名服務回 status=unloaded。
+init += <<END
+
+service wlan_loader /system/bin/sh /system/etc/rb-wlan-loader.sh
+    disabled
+    oneshot
+
+service wlan_unloader /system/bin/sh /system/etc/rb-wlan-unloader.sh
+    disabled
+    oneshot
+END
+
+[bluetooth]
+# HTC 1.6 藍牙是 TI BTIPS（/system/bin/bts），不是 BlueZ 形狀；
+# bts 開 UART 節點講 H4，引擎假 HCI 接住 ttyHS/ttyMSM/ttyS 系列
+# （rb_net.c，近失入誌 [rb-hci] open MISS）。btips 服務保留原廠
+# 定義，不 remove；bluetoothd/hciattach 佔位照 bluez 片段。
+init += <<END
+
+on boot
+    mkdir /data/btips 0770 bluetooth bluetooth
+END
+
+[files]
+system/etc/rb-wlan-loader.sh <<END
+#!/system/bin/sh
+# RetroBox HTC 1.6：假 wlan_loader。驅動不存在，介面 eth0 由
+# radiod 扮演；回 status=ok 讓 framework 繼續啟 supplicant。
+setprop wlan.driver.status ok
+exec /system/bin/sleep 2
+END
+system/etc/rb-wlan-unloader.sh <<END
+#!/system/bin/sh
+setprop wlan.driver.status unloaded
+exec /system/bin/sleep 2
+END

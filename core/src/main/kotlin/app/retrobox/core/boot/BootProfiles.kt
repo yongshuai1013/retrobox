@@ -8,10 +8,30 @@ object BootProfiles {
         "android-4.2", "android-4.3-4.4", "android-5.x", "android-6.0", "android-7.x", "android-8.0",
     )
 
-    val all: List<BootProfile> by lazy { VERSIONS.map { BootProfile.parse(it, ::read) } }
+    /**
+     * 廠商×版本分檔（永帥 2026-12-27 定版）：各廠映像處理不一樣就
+     * 分別建檔，版本也分開，不跨廠跨版共用修補。檔名
+     * `<vendor>-android-<版本>`，內容先 include 對應版本檔再寫該廠
+     * 該版差異；[profile] vendor 寫正規化廠商名、sdk 寫涵蓋範圍。
+     * 匯入挑檔順序：廠商×版本檔 → 版本檔；挑不到廠商檔就用版本檔，
+     * 不硬套別家修補。新增廠商版本檔時把檔名加進這裡。
+     */
+    private val VENDOR_VERSIONS = listOf(
+        "google-android-1.1", "htc-android-1.6", "samsung-android-2.3",
+    )
 
-    /** 對應 `ro.build.version.sdk` 的設定；沒有任何設定檔涵蓋時回傳 null（不支援的版本）。 */
-    fun forSdk(sdk: Int): BootProfile? = all.firstOrNull { sdk in it.sdk }
+    val all: List<BootProfile> by lazy { VERSIONS.map { BootProfile.parse(it, ::read) } }
+    private val vendorAll: List<BootProfile> by lazy {
+        VENDOR_VERSIONS.map { BootProfile.parse(it, ::read) }
+    }
+
+    /** 對應 sdk 的設定；有廠商×版本檔就用它，沒有退回版本檔。 */
+    fun forSdk(sdk: Int, vendor: String = ""): BootProfile? {
+        if (vendor.isNotEmpty()) {
+            vendorAll.firstOrNull { it.vendor == vendor && sdk in it.sdk }?.let { return it }
+        }
+        return all.firstOrNull { sdk in it.sdk }
+    }
 
     private fun read(id: String): String {
         val path = "/app/retrobox/profiles/$id.profile"

@@ -19,12 +19,14 @@ data class FirmwareInfo(
     /** 原生模式（arm64 主機原生執行，不經 QEMU 翻譯）。每套客體各自的設定。 */
     val nativeMode: Boolean = false,
     val proxy: Boolean = false,
+    /** 廠商（ro.product.brand/manufacturer 正規化）；廠商×版本分檔挑檔用。 */
+    val vendor: String = "",
 ) {
     /** 64 位元 ARM 客體（Android 8.0 起的原廠／SDK 映像）。 */
     val is64Bit: Boolean get() = abi == "arm64-v8a"
 
     /** 這個版本的啟動設定；null = 不支援的版本。 */
-    val profile: BootProfile? get() = BootProfiles.forSdk(sdk)
+    val profile: BootProfile? get() = BootProfiles.forSdk(sdk, vendor)
 
     /** 這個版本系列實際開機到桌面驗證過。 */
     val tested: Boolean get() = profile?.tested == true
@@ -51,6 +53,7 @@ data class FirmwareInfo(
         p.setProperty("height", height.toString())
         p.setProperty("native", nativeMode.toString())
         p.setProperty("proxy", proxy.toString())
+        p.setProperty("vendor", vendor)
         file.outputStream().use { p.store(it, "RetroBox firmware") }
     }
 
@@ -82,8 +85,13 @@ data class FirmwareInfo(
                 p.getProperty("height")?.toIntOrNull() ?: defaultHeight(density),
                 p.getProperty("native", "false").toBoolean(),
                 p.getProperty("proxy", "false").toBoolean(),
+                p.getProperty("vendor", ""),
             )
         }
+
+        /** 廠商名正規化：小寫、只留英數（HTC→htc、Google→google）。 */
+        fun normalizeVendor(raw: String): String =
+            raw.lowercase().filter { it.isLetterOrDigit() }
 
         fun parseBuildProp(text: String): FirmwareInfo {
             val map = text.lineSequence()
@@ -100,6 +108,7 @@ data class FirmwareInfo(
                 build = map["ro.build.id"] ?: map["ro.build.display.id"] ?: "?",
                 abi = map["ro.product.cpu.abi"] ?: "?",
                 density = map["ro.sf.lcd_density"]?.toIntOrNull() ?: 0,
+                vendor = normalizeVendor(map["ro.product.brand"] ?: map["ro.product.manufacturer"] ?: ""),
             )
         }
     }

@@ -17,8 +17,9 @@
 | `external-storage-vold.profile` | `/fstab.<ro.hardware>`：vold 的磁碟區清單（4.3–5.x） |
 | `external-storage-vold-noemu.profile` | 同上，但外接卡不包成模擬儲存（`noemulatedsd`，6.0 起） |
 | `android-*.profile` | 各版本：`include` 上面的片段，只寫不同的地方 |
+| `<vendor>-android-*.profile` | 廠商×版本分檔：先 `include` 對應版本檔，再寫該廠該版差異；`[profile] vendor`＋`sdk` 挑檔，挑不到退回版本檔，不硬套別家修補 |
 
-新增版本：寫一個 `android-X.profile`，再把檔名加進 `BootProfiles.VERSIONS`。
+新增版本：寫一個 `android-X.profile`，再把檔名加進 `BootProfiles.VERSIONS`。新增廠商版本：寫 `<vendor>-android-X.profile`，檔名加進 `BootProfiles.VENDOR_VERSIONS`。
 
 ## 語法
 

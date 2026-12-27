@@ -68,13 +68,19 @@ class Guest internal constructor(private val app: Context, val id: String) {
             infoCache?.let { if (it.first == stamp) return it.second }
             var loaded = FirmwareInfo.load(paths.info)
             if (loaded != null && prop.isFile) {
-                val declared = runCatching {
-                    FirmwareInfo.parseBuildProp(prop.readText()).density
-                }.getOrDefault(0)
+                val parsed = runCatching {
+                    FirmwareInfo.parseBuildProp(prop.readText())
+                }.getOrNull()
+                val declared = parsed?.density ?: 0
+                // 舊存檔沒有 vendor：照樹裡 build.prop 重讀自癒，
+                // 廠商×版本分檔才挑得到 HTC 1.6 那份，不必重匯。
+                if (parsed != null && parsed.vendor.isNotEmpty() && parsed.vendor != loaded.vendor) {
+                    loaded = loaded.copy(vendor = parsed.vendor)
+                }
                 val profile = loaded.profile
                 if (declared > 0 && declared != loaded.density && profile != null) {
                     loaded = loaded.copy(density = declared).withDisplay(profile)
-                        .copy(nativeMode = loaded.nativeMode, proxy = loaded.proxy)
+                        .copy(nativeMode = loaded.nativeMode, proxy = loaded.proxy, vendor = loaded.vendor)
                 }
             }
             infoCache = stamp to loaded

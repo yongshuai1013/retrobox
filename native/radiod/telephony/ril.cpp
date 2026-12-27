@@ -251,7 +251,10 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
             out.ints({0});
             break;
         case QUERY_AVAILABLE_NETWORKS:
-            out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current"});
+            // 每個 operator 五欄（long/short/numeric/status/RAT）：
+            // HTC 1.6 RILJ 要求字串數是 5 的倍數，回四欄被判
+            // invalid response、網路選擇報錯（diag 20261227-1435）。
+            out.strings({kOperator, kOperator, r_.cfg.plmn.c_str(), "current", "UMTS"});
             break;
         case OEM_HOOK_STRINGS:
             // HTC phone 反覆送 OEM hook 字串（diag 20261227-1309 全場

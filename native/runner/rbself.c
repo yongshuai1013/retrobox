@@ -3348,6 +3348,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                     _exit(127);
                 }
             }
+            /* 8.0 服務集體 abort 但訊息無處可去（diag 20261227-1442：
+             * logd 自己第一輪 abort、logcat 全空）：bionic abort 與
+             * LOG(FATAL) 寫 fd 2，init 早把 /dev/null dup 上去。
+             * exec 子進程把 fd 2 接回 rb_log_fd（init.out），abort
+             * 訊息直接現形；客體之後 dup2 /dev/null 蓋 fd2 在 dup
+             * trap 一併改道。 */
+            if (rb_log_fd != 2)
+                HOST_CALL(__NR_dup3, rb_log_fd, 2, 0, 0, 0, 0);
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */
             rb_vthreads_reset(); /* exec: altstack/tid_addr do not survive */
@@ -4092,6 +4100,16 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_dup2
     case __NR_dup2: {
+        if ((int)r[1] == 2 && rb_log_fd != 2 && (int)r[0] != rb_log_fd) {
+            /* 蓋 fd2（多半 /dev/null）改道 rb_log_fd：abort/stderr
+             * 訊息進 init.out，不被吞（8.0 diag 20261227-1442）。 */
+            static int fd2_log_count;
+            if (fd2_log_count++ < 20)
+                rb_log("guest dup2 onto fd2 redirected to rb_log_fd pc=%lx",
+                       (unsigned long)uc->uc_mcontext.pc);
+            res = HOST_CALL(__NR_dup3, rb_log_fd, 2, 0, 0, 0, 0);
+            break;
+        }
         if ((int)r[1] == rb_log_fd && rb_log_fd != 2 && r[0] != r[1]) {
             rb_log("guest dup2 onto rb_log_fd=%d refused pc=%lx lr=%lx",
                    rb_log_fd, (unsigned long)uc->uc_mcontext.pc,
@@ -4114,6 +4132,16 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
 #ifdef __NR_dup3
     case __NR_dup3: {
+        if ((int)r[1] == 2 && rb_log_fd != 2 && (int)r[0] != rb_log_fd) {
+            /* 蓋 fd2（多半 /dev/null）改道 rb_log_fd：abort/stderr
+             * 訊息進 init.out，不被吞（8.0 diag 20261227-1442）。 */
+            static int fd2_log_count;
+            if (fd2_log_count++ < 20)
+                rb_log("guest dup3 onto fd2 redirected to rb_log_fd pc=%lx",
+                       (unsigned long)uc->uc_mcontext.pc);
+            res = HOST_CALL(__NR_dup3, rb_log_fd, 2, 0, 0, 0, 0);
+            break;
+        }
         if ((int)r[1] == rb_log_fd && rb_log_fd != 2 && r[0] != r[1]) {
             rb_log("guest dup3 onto rb_log_fd=%d refused pc=%lx lr=%lx",
                    rb_log_fd, (unsigned long)uc->uc_mcontext.pc,

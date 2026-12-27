@@ -34,6 +34,9 @@ object InputEvents {
 
     data class Pointer(val id: Int, val x: Int, val y: Int)
 
+    /** 單指模式最後座標：放開幀要帶它，UP 才落在按下的位置。 */
+    @Volatile private var lastSingle: Pointer? = null
+
     /**
      * 目前所有按著的手指；空清單代表全部放開。[timeNanos] 為單調時鐘。
      * [singleTouch] 給 Android 1.6 以前（sdk<=4）：那代 EventHub 不認
@@ -54,14 +57,21 @@ object InputEvents {
             // X/Y/Pressure 軸齊、Size unknown、觸控無反應）。
             // TOOL_WIDTH 引擎端 ST 宣告同步補上（guest_input.c，
             // 範圍 0..15 照 Synaptics w），Size 不再 unknown。
+            // 1.1 KeyInputQueue 幀形狀（diag 20261227-1440：宿主有送、
+            // 引擎有轉、客體有讀但不分發）：BTN_TOUCH 先行宣告 down/up，
+            // 放開幀帶最後座標（舊版放開缺 X/Y，UP 落在 (0,0) 或被丟），
+            // pressure 給滿 255、tool width 給滿 15，不讓低 pressure
+            // 被當未觸及。照真 Synaptics 每幀完整報欄位。
             val p = pointers.firstOrNull()
-            if (p != null) {
-                ev.add(Triple(EV_ABS, ABS_X, p.x))
-                ev.add(Triple(EV_ABS, ABS_Y, p.y))
-            }
-            ev.add(Triple(EV_ABS, ABS_PRESSURE, if (p == null) 0 else 50))
-            ev.add(Triple(EV_ABS, ABS_TOOL_WIDTH, if (p == null) 0 else 6))
+            if (p != null) lastSingle = p
+            val at = p ?: lastSingle
             ev.add(Triple(EV_KEY, BTN_TOUCH, if (p == null) 0 else 1))
+            if (at != null) {
+                ev.add(Triple(EV_ABS, ABS_X, at.x))
+                ev.add(Triple(EV_ABS, ABS_Y, at.y))
+            }
+            ev.add(Triple(EV_ABS, ABS_PRESSURE, if (p == null) 0 else 255))
+            ev.add(Triple(EV_ABS, ABS_TOOL_WIDTH, if (p == null) 0 else 15))
             ev.add(Triple(EV_SYN, SYN_REPORT, 0))
             return encode(ev, timeNanos, eventBytes)
         }
