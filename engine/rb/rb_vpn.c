@@ -21,6 +21,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/un.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 
 #include "rb_vpn.h"
 
@@ -590,6 +593,166 @@ static void set_mark(int fd, int mark)
     setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &mark, sizeof(mark));
 }
 
+/* iptables 假表狀態（權限形狀）：每次 iptables 都是新行程，SET_REPLACE
+ * 寫入的完整表（含 netd 自訂 chain）必須跨行程保存，否則下一次
+ * GET_INFO/GET_ENTRIES 只回最小空表，libiptc 找不到 st_*_POSTROUTING
+ * 等 chain，VPN establish 被判死（diag 20261227-2339）。
+ * 狀態放 GUEST_VPN（<run>/vpn，GuestRunner 每開機清 run），形狀與
+ * 核心表同壽命：同場開機內持久、重開機歸零。原樣保存 ipt_replace
+ * 載荷，讀表時照核心語意回 hook/underflow/num/size 與 entries。 */
+#if defined(TARGET_AARCH64)
+#define RB_IPT_REPLACE_HDR 96   /* LP64 ipt_replace 頭（counters 指標 8） */
+#else
+#define RB_IPT_REPLACE_HDR 92   /* arm32 ipt_replace/ip6t_replace 頭 */
+#endif
+#define RB_IPT_MAX_SIZE    (1u << 20)
+
+static bool ipt_table_ok(const char *table)
+{
+    size_t i, n = strlen(table);
+    if (!n || n > 16) {
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        if (!((table[i] >= 'a' && table[i] <= 'z') ||
+              (table[i] >= '0' && table[i] <= '9') || table[i] == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int ipt_state_lock(void)
+{
+    char path[PATH_MAX];
+    int fd;
+    if (!vpn_dir()) {
+        return -1;
+    }
+    mkdir(vpn_dir(), 0755);
+    if (snprintf(path, sizeof(path), "%s/ipt-state.lock", vpn_dir()) >=
+        (int)sizeof(path)) {
+        return -1;
+    }
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        flock(fd, LOCK_EX);
+    }
+    return fd;
+}
+
+static bool ipt_state_path(char *path, size_t cap, int level,
+                           const char *table)
+{
+    return vpn_dir() && ipt_table_ok(table) &&
+           snprintf(path, cap, "%s/ipt-%d-%s.bin", vpn_dir(), level,
+                    table) < (int)cap;
+}
+
+/* 保存 SET_REPLACE 載荷；驗證形狀不合就回 false（呼叫端照舊代答成功，
+ * 但入誌講清，免得假成功藏死因）。 */
+static bool ipt_state_store(int level, const uint8_t *buf, uint32_t len)
+{
+    char table[32] = { 0 }, path[PATH_MAX], tmp[PATH_MAX];
+    uint32_t size, num;
+    int lock, fd;
+    bool ok = false;
+
+    if (len < RB_IPT_REPLACE_HDR) {
+        return false;
+    }
+    memcpy(table, buf, 31);
+    memcpy(&num, buf + 36, 4);
+    memcpy(&size, buf + 40, 4);
+    if (!ipt_state_path(path, sizeof(path), level, table) ||
+        !size || size > RB_IPT_MAX_SIZE || !num || num > 65536 ||
+        len < RB_IPT_REPLACE_HDR + size) {
+        return false;
+    }
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid()) >=
+        (int)sizeof(tmp)) {
+        return false;
+    }
+    lock = ipt_state_lock();
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        uint32_t total = RB_IPT_REPLACE_HDR + size, done = 0;
+        ok = true;
+        while (done < total) {
+            ssize_t w = write(fd, buf + done, total - done);
+            if (w <= 0) {
+                ok = false;
+                break;
+            }
+            done += w;
+        }
+        if (close(fd) < 0) {
+            ok = false;
+        }
+        if (ok && rename(tmp, path) < 0) {
+            ok = false;
+        }
+        if (!ok) {
+            unlink(tmp);
+        }
+    }
+    if (lock >= 0) {
+        close(lock);
+    }
+    if (ok) {
+        static unsigned s_store;
+        if (s_store++ < 16) {
+            fprintf(stderr, "rb_vpn: iptables chain 狀態保存 level=%d "
+                            "table=%s entries=%u size=%u（權限形狀）\n",
+                    level, table, num, size);
+        }
+    }
+    return ok;
+}
+
+/* 讀回先前 SET_REPLACE 的表；沒有或形狀不合回 NULL（走最小空表）。 */
+static uint8_t *ipt_state_load(int level, const char *table, uint32_t *lenp)
+{
+    char path[PATH_MAX], name[32] = { 0 };
+    struct stat st;
+    uint8_t *buf = NULL;
+    uint32_t size;
+    int lock, fd;
+
+    *lenp = 0;
+    if (!ipt_state_path(path, sizeof(path), level, table)) {
+        return NULL;
+    }
+    lock = ipt_state_lock();
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && fstat(fd, &st) == 0 &&
+        st.st_size >= RB_IPT_REPLACE_HDR &&
+        st.st_size <= RB_IPT_REPLACE_HDR + RB_IPT_MAX_SIZE) {
+        buf = g_malloc(st.st_size);
+        if (read(fd, buf, st.st_size) == st.st_size) {
+            memcpy(name, buf, 31);
+            memcpy(&size, buf + 40, 4);
+            if (!strcmp(name, table) && size &&
+                st.st_size >= RB_IPT_REPLACE_HDR + size) {
+                *lenp = RB_IPT_REPLACE_HDR + size;
+            } else {
+                g_free(buf);
+                buf = NULL;
+            }
+        } else {
+            g_free(buf);
+            buf = NULL;
+        }
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (lock >= 0) {
+        close(lock);
+    }
+    return buf;
+}
+
 bool rb_vpn_setsockopt(int fd, int level, int optname, abi_ulong optval,
                        socklen_t optlen, abi_long *ret)
 {
@@ -609,9 +772,19 @@ bool rb_vpn_setsockopt(int fd, int level, int optname, abi_ulong optval,
     if ((level == 0 /* SOL_IP */ || level == 41 /* SOL_IPV6 */) &&
         (optname == 64 || optname == 65)) {
         static unsigned s_ipt;
-        if (s_ipt++ < 8) {
+        bool saved = true;
+        if (optname == 64) {
+            /* SET_REPLACE：完整表原樣保存，chain 狀態跨行程持久。 */
+            void *p = lock_user(VERIFY_READ, optval, optlen, 1);
+            saved = p && ipt_state_store(level, p, optlen);
+            if (p) {
+                unlock_user(p, optval, 0);
+            }
+        }
+        if (s_ipt++ < 16) {
             fprintf(stderr, "rb_vpn: iptables setsockopt level=%d opt=%d "
-                            "代答成功（權限形狀）\n", level, optname);
+                            "代答成功 chain狀態=%s（權限形狀）\n",
+                    level, optname, saved ? "已保存" : "未保存");
         }
         *ret = 0;
         return true;
@@ -700,6 +873,46 @@ bool rb_vpn_getsockopt(int fd, int level, int optname, abi_ulong optval,
         return true;
     }
     memcpy(table, p, 31);
+    {
+        /* 有保存的表就照核心語意回它（含自訂 chain），不回最小空表。 */
+        uint32_t slen = 0, ssize;
+        uint8_t *saved = ipt_state_load(level, table, &slen);
+        if (saved) {
+            memcpy(&ssize, saved + 40, 4);
+            if (optname == 64) {
+                if (len >= 84) {
+                    uint32_t *w = p;
+                    memset(p, 0, 84);
+                    memcpy(p, table, 32);
+                    memcpy(w + 8, saved + 32, 4);    /* valid_hooks */
+                    memcpy(w + 9, saved + 44, 20);   /* hook_entry */
+                    memcpy(w + 14, saved + 64, 20);  /* underflow */
+                    memcpy(w + 19, saved + 36, 4);   /* num_entries */
+                    w[20] = ssize;
+                }
+            } else if (len >= 36) {
+                uint32_t avail = len - 36;
+                memset(p, 0, len < 36 + ssize ? len : 36 + ssize);
+                memcpy(p, table, 32);
+                *(uint32_t *)((uint8_t *)p + 32) = ssize;
+                memcpy((uint8_t *)p + 36, saved + RB_IPT_REPLACE_HDR,
+                       MIN(avail, ssize));
+            }
+            {
+                static unsigned s_load;
+                if (s_load++ < 16) {
+                    fprintf(stderr, "rb_vpn: iptables getsockopt level=%d "
+                                    "opt=%d table=%s 代答保存表 size=%u"
+                                    "（權限形狀 chain 狀態）\n",
+                            level, optname, table, ssize);
+                }
+            }
+            g_free(saved);
+            unlock_user(p, optval, len);
+            *ret = 0;
+            return true;
+        }
+    }
     hooks = ipt_valid_hooks(table);
     for (i = 0; i < 5; i++) {
         nhook += (hooks >> i) & 1;
