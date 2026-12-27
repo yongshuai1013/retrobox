@@ -309,8 +309,7 @@ static void __attribute__((used, noreturn)) rb_exec_supervise(long child)
             sigemptyset(&set);
             sigaddset(&set, sig);
             sigprocmask(SIG_UNBLOCK, &set, NULL);
-            HOST_CALL(129 /* kill */, HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
-                      sig, 0, 0, 0, 0);
+            HOST_CALL(129 /* kill */, getpid(), sig, 0, 0, 0, 0);
             HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
         }
         if (w != -EINTR) {
