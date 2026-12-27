@@ -241,6 +241,59 @@ static inline int gi_hello(char *buf, size_t cap, const struct gi_sess *s, int f
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 
+/*
+ * RetroBox 1.1 觸控分流入誌：GUEST_INPUT_LOG 有設才寫（宿主只給
+ * sdk<=4 非 recovery，見 GuestRunner）。宿主 run/input.log 記送出
+ * 的幀，這裡記泵實際轉發給客體的整批事件；兩邊對照分流宿主沒送／
+ * socket-session 斷／客體框架忽略。封頂行數，MOVE 連發不洗誌。
+ * 每行 open/append/close：客體隨時可能死，最後一行要在檔案裡。
+ */
+static int g_gi_log_lines;
+
+static inline void gi_log(const char *what, const struct gi_sess *s,
+                          const uint8_t *buf, size_t whole)
+{
+    const char *log = getenv("GUEST_INPUT_LOG");
+    char line[1024];
+    int n, fd;
+
+    if (!log || !*log ||
+        __atomic_add_fetch(&g_gi_log_lines, 1, __ATOMIC_SEQ_CST) > 400) {
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    n = snprintf(line, sizeof line, "%lld.%03lld pid=%d sess=%u %s",
+                 (long long)ts.tv_sec, (long long)(ts.tv_nsec / 1000000),
+                 (int)getpid(), s ? s->serial : 0, what);
+    if (buf && whole >= GI_EVSZ && n > 0 && (size_t)n < sizeof line) {
+        n += snprintf(line + n, sizeof line - n, " bytes=%zu ev=",
+                      whole);
+        for (size_t o = 0; o + GI_EVSZ <= whole && (size_t)n < sizeof line - 24;
+             o += GI_EVSZ) {
+            const uint8_t *e = buf + o + (GI_EVSZ == 24 ? 16 : 8);
+            unsigned type = e[0] | (e[1] << 8);
+            unsigned code = e[2] | (e[3] << 8);
+            int32_t value;
+            memcpy(&value, e + 4, sizeof value);
+            n += snprintf(line + n, sizeof line - n, "%s%u/%u=%d",
+                          o ? " " : "", type, code, value);
+        }
+    }
+    if (n < 0) {
+        return;
+    }
+    if (n >= (int)sizeof line - 1) {
+        n = (int)sizeof line - 2;
+    }
+    line[n++] = '\n';
+    fd = open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        (void)!write(fd, line, n);
+        close(fd);
+    }
+}
+
 /* Записать целиком: частичная запись сдвинула бы поток событий на неполное событие. */
 static inline int gi_write_all(int fd, const void *p, size_t n)
 {
@@ -381,6 +434,7 @@ static inline void *gi_pump(void *arg)
                 continue;
             }
             have = 0;
+            gi_log("pump connected to host input socket", s, NULL, 0);
         }
         struct pollfd p[2] = { { app, POLLIN, 0 }, { feed, POLLIN, 0 } };
         int r = poll(p, 2, GI_POLL_MS);
@@ -426,6 +480,7 @@ static inline void *gi_pump(void *arg)
         have += (size_t)n;
         size_t whole = have - have % GI_EVSZ;
         if (whole) {
+            gi_log("pump forward to guest", s, buf, whole);
             if (gi_write_all(feed, buf, whole) < 0) {
                 break;              /* гость закрыл устройство */
             }

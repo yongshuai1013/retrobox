@@ -12,6 +12,7 @@ import android.view.SurfaceView
 import app.retrobox.core.FrameSource
 import app.retrobox.core.InputEvents
 import app.retrobox.core.Recovery
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -74,8 +75,24 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val r = area
-        if (r.isEmpty) return false
         val action = event.actionMasked
+        // 1.1 觸控分流：DOWN 一行入 run/input.log（diag 打包），
+        // 跟 GuestRunner 的 host send 行、引擎 input-engine.log
+        // 對照。area 空（直接 return）、screenOn 誤判關閉走
+        // wakeGesture 吞觸控、sdk 讀錯送 MT 幀，這行都看得出；
+        // 只有 DOWN 記，MOVE 不洗誌。
+        if (action == MotionEvent.ACTION_DOWN &&
+            (guest.info?.sdk ?: 99) <= 4 && !guest.recoveryMode
+        ) {
+            runCatching {
+                File(guest.paths.run, "input.log").appendText(
+                    "${System.currentTimeMillis()} view DOWN x=${event.x.toInt()} " +
+                        "y=${event.y.toInt()} area=$r guest=${guestW}x$guestH " +
+                        "sdk=${guest.info?.sdk} screenOn=${guest.screenOn}\n"
+                )
+            }
+        }
+        if (r.isEmpty) return false
         // 客體螢幕關著時，點一下用電源鍵喚醒。2.3 的 qwerty.kl 裡 MENU 是
         // WAKE_DROPPED 本來也行，但 4.4 載的是 Generic.kl，MENU 沒有 WAKE
         // 旗標、點了不醒；POWER 在兩份配置裡都是 WAKE，短按只喚醒進鎖屏，

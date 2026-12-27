@@ -291,7 +291,15 @@ static void __attribute__((used, noreturn)) rb_exec_supervise(long child)
     }
     for (;;) {
         int status = 0;
-        long w = HOST_CALL(260 /* wait4 */, child, (long)&status, 0, 0, 0, 0);
+        /* __WALL: also wait clone() children whose exit signal is
+         * not SIGCHLD.  The fork-on-exec clone below now passes
+         * SIGCHLD properly, but a plain wait4 on a flags=0 clone
+         * child returns ECHILD while the child is still alive
+         * (Build #43/#44: 105x status 70, services restarted 4x,
+         * critical panic) -- __WALL makes that shape waitable
+         * regardless, so this can never be the death again. */
+        long w = HOST_CALL(260 /* wait4 */, child, (long)&status,
+                           0x40000000 /* __WALL */, 0, 0, 0);
         if (w == child) {
             if ((status & 0x7f) == 0) {
                 rb_log("exec supervisor: child %ld exited %d; stub exits same",
@@ -318,9 +326,25 @@ static void __attribute__((used, noreturn)) rb_exec_supervise(long child)
             HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
         }
         if (w != -EINTR) {
-            rb_log("exec supervisor: wait4 child %ld -> %ld; stub exits 70",
-                   child, w);
-            HOST_CALL(__NR_exit_group, 70, 0, 0, 0, 0, 0);
+            /* ECHILD with a live child must not kill the stub:
+             * init would restart the service while the real
+             * program runs on as an orphan (the #43/#44 shape).
+             * Probe: still alive -> poll until it really dies,
+             * mirroring its lifetime even if its exit status is
+             * unknowable; gone -> exit 70 as before. */
+            long alive = HOST_CALL(129 /* kill */, child, 0, 0, 0, 0, 0);
+            rb_log("exec supervisor: wait4 child %ld -> %ld, kill(child,0)=%ld%s",
+                   child, w, alive,
+                   alive == 0 ? "; child alive, polling" : "; stub exits 70");
+            if (alive != 0)
+                HOST_CALL(__NR_exit_group, 70, 0, 0, 0, 0, 0);
+            while (HOST_CALL(129 /* kill */, child, 0, 0, 0, 0, 0) == 0) {
+                struct timespec ts = { 0, 200 * 1000 * 1000 };
+                HOST_CALL(101 /* nanosleep */, (long)&ts, 0, 0, 0, 0, 0);
+            }
+            rb_log("exec supervisor: child %ld gone after ECHILD poll; stub exits 0",
+                   child);
+            HOST_CALL(__NR_exit_group, 0, 0, 0, 0, 0, 0);
         }
     }
 }
@@ -3220,17 +3244,42 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * saved at startup -- copied across raw forks, it still
          * names init, so parent_pid came out as init's pid, the
          * child's real ppid never matched, and the child exited
-         * 127 while the stub's wait4 got ECHILD (exit 70).  SIGCHLD
-         * to SIG_DFL before the fork for that same wait4: a guest
-         * SIG_IGN/SA_NOCLDWAIT (or a reaping handler) inherited by
-         * the stub would auto-reap the child before wait4 sees it. */
+         * 127 while the stub's wait4 got ECHILD (exit 70).
+         *
+         * The ECHILD itself, though, was neither getpid nor the
+         * SIGCHLD disposition: aarch64 has no fork syscall, 220 is
+         * clone, and clone's flags low byte is the child's exit
+         * signal.  flags=0 meant "no exit signal", and a plain
+         * wait4 on such a child returns ECHILD while it is still
+         * alive (verified on Linux: clone(0) child waitpid ->
+         * ECHILD, waitpid(__WALL) -> status; clone(SIGCHLD)
+         * child waits normally).  That is exactly Build #43/#44:
+         * entry/load logs from children whose stubs had already
+         * exited 70, 105x status 70, four restart rounds, critical
+         * panic.  Pass SIGCHLD as the exit signal -- that is what
+         * libc fork does -- and the supervisor also waits __WALL.
+         *
+         * SIGCHLD to SIG_DFL before the clone as well, raw
+         * rt_sigaction (134) with the old disposition logged: a
+         * guest SIG_IGN/SA_NOCLDWAIT inherited by the stub would
+         * auto-reap the child before wait4 sees it, and the child
+         * must not inherit SIG_IGN across its exec either.  Kernel
+         * sigaction layout here is 32 bytes (handler/flags/
+         * restorer/mask, mask at +24 -- same shape the rt_sigaction
+         * trap case above copies); all-zero is SIG_DFL. */
         long parent_pid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
-        struct sigaction chld_sa;
-        memset(&chld_sa, 0, sizeof(chld_sa));
-        chld_sa.sa_handler = SIG_DFL;
-        sigemptyset(&chld_sa.sa_mask);
-        sigaction(SIGCHLD, &chld_sa, NULL);
-        long pid = HOST_CALL(220 /* __NR_fork: not exposed by bionic headers on aarch64 */, 0, 0, 0, 0, 0, 0);
+        {
+            unsigned char act[32], old[32];
+            memset(act, 0, sizeof(act));
+            memset(old, 0, sizeof(old));
+            long sr = HOST_CALL(134 /* rt_sigaction */, SIGCHLD,
+                                (long)act, (long)old, 8, 0, 0);
+            rb_log("execve %s: SIGCHLD raw rt_sigaction -> %ld, old handler=%lx flags=%lx",
+                   ag, sr,
+                   (unsigned long)*(uintptr_t *)(old + 0),
+                   (unsigned long)*(uintptr_t *)(old + 8));
+        }
+        long pid = HOST_CALL(220 /* clone: aarch64 has no fork */, SIGCHLD, 0, 0, 0, 0, 0);
         if (pid == 0) {
             /* child: new guest process.  PDEATHSIG SIGKILL ties us to
              * the supervisor stub: SIGKILL/SIGSTOP cannot be forwarded,
@@ -3238,9 +3287,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
              * Guest prctl PDEATHSIG is faked in the trap handler so it
              * cannot overwrite this. */
             HOST_CALL(__NR_prctl, 1 /* PR_SET_PDEATHSIG */, SIGKILL, 0, 0, 0, 0);
-            if (HOST_CALL(__NR_getppid, 0, 0, 0, 0, 0, 0) != parent_pid) {
-                HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
-                _exit(127);
+            {
+                long ppid = HOST_CALL(__NR_getppid, 0, 0, 0, 0, 0, 0);
+                if (ppid != parent_pid) {
+                    rb_log("execve %s: child ppid=%ld != parent_pid=%ld; exit 127",
+                           ag, ppid, parent_pid);
+                    HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
+                    _exit(127);
+                }
             }
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */

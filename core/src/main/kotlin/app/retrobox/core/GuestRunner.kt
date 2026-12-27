@@ -215,7 +215,43 @@ class GuestRunner(
         // screen 由看守執行緒收尾（它可能正在寫管道）。
     }
 
+    // 1.1 觸控分流入誌（sdk<=4 非 recovery 才寫，run/input.log 會被
+    // diag 打包）：20261227-1220 那場 classes=0x3、軸齊、SetupWizard
+    // 已 Displayed，但 diag 裡沒有任何觸控到達證據，分不出宿主沒送
+    // 單指幀、wakeGesture 把觸控吞成 KEY_POWER、還是客體
+    // KeyInputQueue 忽略。宿主這行記 sdk/screenOn/幀內容，引擎
+    // guest_input_pump 以 GUEST_INPUT_LOG 記轉發到客體的那一端，
+    // 兩邊對照一刀分流。MOVE 會連發，封頂行數免得洗掉 diag。
+    private var inputLogLines = 0
+
     fun sendInput(data: ByteArray) {
+        if (info.sdk <= 4 && !config.recoveryMode && inputLogLines < 400) {
+            inputLogLines++
+            val evBytes = if (info.is64Bit) 24 else 16
+            val sb = StringBuilder()
+            var o = 0
+            while (o + evBytes <= data.size) {
+                val tOff = if (evBytes == 24) 16 else 8
+                val type = (data[o + tOff].toInt() and 0xff) or
+                    ((data[o + tOff + 1].toInt() and 0xff) shl 8)
+                val code = (data[o + tOff + 2].toInt() and 0xff) or
+                    ((data[o + tOff + 3].toInt() and 0xff) shl 8)
+                val vOff = o + tOff + 4
+                val value = (data[vOff].toInt() and 0xff) or
+                    ((data[vOff + 1].toInt() and 0xff) shl 8) or
+                    ((data[vOff + 2].toInt() and 0xff) shl 16) or
+                    ((data[vOff + 3].toInt() and 0xff) shl 24)
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(type).append('/').append(code).append('=').append(value)
+                o += evBytes
+            }
+            runCatching {
+                File(paths.run, "input.log").appendText(
+                    "${System.currentTimeMillis()} host send sdk=${info.sdk} " +
+                        "screenOn=$screenOn bytes=${data.size} ev=$sb\n"
+                )
+            }
+        }
         input?.send(data)
     }
 
@@ -446,6 +482,12 @@ class GuestRunner(
         // 以 sdk<=4 切換）。recovery 的 TWRP 吃 MT 形狀，不切。
         // 放在 extraEnv 之後強制寫回，宣告與事件形狀必須一致。
         env["GUEST_INPUT_ST"] = if (info.sdk <= 4 && !config.recoveryMode) "1" else "0"
+        // 引擎輸入泵的轉發入誌只開給同一批舊客體（見 sendInput）：
+        // 宿主 input.log 有幀、引擎 input-engine.log 沒轉發＝socket/
+        // session 那段斷；兩邊都有、客體沒反應＝框架忽略幀形狀。
+        if (info.sdk <= 4 && !config.recoveryMode) {
+            env["GUEST_INPUT_LOG"] = File(r, "input-engine.log").path
+        }
         // fb 格式必須與畫面端（GuestView）與 fb0 檔案大小（prepareRuntime）
         // 三邊一致：recovery 的 TWRP/minui 只在 32bpp 活（AE 形狀），系統路
         // 固定 RGB565。profile／extraEnv 若帶了 GUEST_FB_BPP 會把這格蓋掉、
