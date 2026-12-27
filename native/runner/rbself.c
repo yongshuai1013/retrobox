@@ -162,6 +162,8 @@ static uintptr_t rb_img_lo, rb_img_hi;
 static struct rb_trace_ent rb_trace[1024];
 static volatile int rb_trace_pos;
 static volatile int rb_hstk_owner;   /* handler-stack lock (defined early: execve child clears it) */
+static volatile int rb_hstk_owner_pid;
+static volatile int rb_hstk_depth;   /* nested entries by the owner thread */
 static int rb_debug_on;
 static uintptr_t rb_arena_next = ARENA_START;
 static uintptr_t rb_heap_cur;
@@ -208,14 +210,27 @@ static int rb_ids_get(int pid, uid_t *u, gid_t *g);
  * to the same init.out. */
 static int rb_log_fd = 2;
 
+static long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+
+/* Handler-context logging must never issue a libc write: write is
+ * a trapped nr, and a libc vdprintf/dprintf from inside the SIGSYS
+ * handler is exactly the nested-entry shape that killed 8.0 init
+ * (diag 20261227-2032, nested nr=64).  Format into a stack buffer
+ * (vsnprintf issues no syscall) and emit via the raw host svc,
+ * whose pc is host code and passes the filter. */
 static void rb_log(const char *fmt, ...)
 {
-    if (!rb_debug_on) return;
+    char buf[1024];
     va_list ap;
+    int n;
+    if (!rb_debug_on) return;
     va_start(ap, fmt);
-    vdprintf(rb_log_fd, fmt, ap);
+    n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
     va_end(ap);
-    dprintf(rb_log_fd, "\n");
+    if (n < 0) return;
+    if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
+    buf[n++] = '\n';
+    host_svc(__NR_write, rb_log_fd, (long)buf, n, 0, 0, 0);
 }
 
 /* Raw host syscall (executes for real: PCs making this call are never
@@ -234,6 +249,47 @@ static long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long 
 }
 
 #define HOST_CALL(nr, ...) host_svc(nr, ##__VA_ARGS__)
+
+/* /proc/self/maps line scan via raw host syscalls only.  The old
+ * fopen/fgets/fclose form issued libc openat/read/close from
+ * inside the SIGSYS handler -- trapped nrs all -- and only the
+ * filter's host-pc exemption kept it from nesting.  Handler code
+ * must not depend on that exemption (diag 20261227-2032).
+ * cb returns nonzero to stop; that value is returned.  -1 on
+ * open failure, 0 when the scan ran to EOF. */
+typedef int (*rb_maps_cb)(char *line, void *ctx);
+static int rb_maps_each(rb_maps_cb cb, void *ctx)
+{
+    long fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)"/proc/self/maps",
+                        O_RDONLY, 0, 0, 0);
+    char chunk[4096], line[1024];
+    int llen = 0, rc = 0;
+    long n, i;
+    if (fd < 0) return -1;
+    while ((n = HOST_CALL(__NR_read, fd, (long)chunk,
+                          (long)sizeof(chunk), 0, 0, 0)) > 0) {
+        for (i = 0; i < n; i++) {
+            char c = chunk[i];
+            if (c == '\n' || llen >= (int)sizeof(line) - 1) {
+                line[llen] = 0;
+                rc = cb(line, ctx);
+                llen = 0;
+                if (rc) goto out;
+                if (c != '\n' && llen < (int)sizeof(line) - 1)
+                    line[llen++] = c;
+            } else {
+                line[llen++] = c;
+            }
+        }
+    }
+    if (llen > 0) {
+        line[llen] = 0;
+        rc = cb(line, ctx);
+    }
+out:
+    HOST_CALL(__NR_close, fd, 0, 0, 0, 0, 0);
+    return rc;
+}
 
 /* Host main-thread TPIDR_EL0, saved at startup.  The SIGSYS handler
  * runs host libc code on guest threads whose TPIDR_EL0 is the
@@ -369,22 +425,22 @@ static int rb_arena_lock;
  * none is listed.  Ground truth from /proc/self/maps, same shape
  * as rb_log_maps_range below; handler context (host TLS + private
  * handler stack), so libc is usable. */
+struct rb_overlap_ctx { uintptr_t hint, end, hit; };
+static int rb_overlap_cb(char *line, void *vctx)
+{
+    struct rb_overlap_ctx *c = vctx;
+    unsigned long lo, hi;
+    if (sscanf(line, "%lx-%lx", &lo, &hi) != 2) return 0;
+    if (hi <= c->hint) return 0;
+    if (lo >= c->end) return 2;
+    c->hit = (uintptr_t)hi;
+    return 1;
+}
 static uintptr_t rb_maps_overlap_end(uintptr_t hint, size_t len)
 {
-    FILE *f = fopen("/proc/self/maps", "r");
-    char line[1024];
-    uintptr_t end = hint + len;
-    if (!f) return 0;
-    while (fgets(line, sizeof(line), f)) {
-        unsigned long lo, hi;
-        if (sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
-        if (hi <= hint) continue;
-        if (lo >= end) break;
-        fclose(f);
-        return (uintptr_t)hi;
-    }
-    fclose(f);
-    return 0;
+    struct rb_overlap_ctx c = { hint, hint + len, 0 };
+    rb_maps_each(rb_overlap_cb, &c);
+    return c.hit;
 }
 
 /* Bump-allocate [rb_arena_next, +len) in the guest arena.
@@ -459,37 +515,42 @@ void *rbself_map_anon(size_t len)
 enum rb_range_class {
     RB_RANGE_ANON, RB_RANGE_FILE, RB_RANGE_HOLE, RB_RANGE_UNKNOWN
 };
+struct rb_classify_ctx {
+    uintptr_t cur, end;
+    int saw;
+    enum rb_range_class verdict;   /* set when cb stops the scan */
+};
+static int rb_classify_cb(char *line, void *vctx)
+{
+    struct rb_classify_ctx *c = vctx;
+    unsigned long lo, hi;
+    char perms[8];
+    int n = 0;
+    const char *path;
+    if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n",
+               &lo, &hi, perms, &n) != 3) return 0;
+    if (hi <= c->cur) return 0;
+    if (lo >= c->end) return 2;
+    if (lo > c->cur) { c->verdict = RB_RANGE_HOLE; return 1; }
+    path = line + n;
+    while (*path == ' ') path++;
+    if ((perms[3] != 'p') ||
+        (path[0] && strncmp(path, "[anon", 5) != 0)) {
+        c->verdict = RB_RANGE_FILE;
+        return 1;
+    }
+    c->saw = 1;
+    c->cur = (uintptr_t)hi;
+    if (c->cur >= c->end) return 2;
+    return 0;
+}
 static enum rb_range_class rb_classify_range(uintptr_t addr, size_t len)
 {
-    FILE *f = fopen("/proc/self/maps", "r");
-    char line[1024];
-    uintptr_t cur = addr, end = addr + len;
-    int saw = 0;
-    if (!f) return RB_RANGE_UNKNOWN;
-    while (fgets(line, sizeof(line), f)) {
-        unsigned long lo, hi;
-        char perms[8];
-        int n = 0;
-        const char *path;
-        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n",
-                   &lo, &hi, perms, &n) != 3) continue;
-        if (hi <= cur) continue;
-        if (lo >= end) break;
-        if (lo > cur) { fclose(f); return RB_RANGE_HOLE; }
-        path = line + n;
-        while (*path == ' ') path++;
-        if ((perms[3] != 'p') ||
-            (path[0] && path[0] != '\n' &&
-             strncmp(path, "[anon", 5) != 0)) {
-            fclose(f);
-            return RB_RANGE_FILE;
-        }
-        saw = 1;
-        cur = (uintptr_t)hi;
-        if (cur >= end) break;
-    }
-    fclose(f);
-    return (saw && cur >= end) ? RB_RANGE_ANON : RB_RANGE_HOLE;
+    struct rb_classify_ctx c = { addr, addr + len, 0, RB_RANGE_UNKNOWN };
+    int rc = rb_maps_each(rb_classify_cb, &c);
+    if (rc < 0) return RB_RANGE_UNKNOWN;
+    if (rc == 1) return c.verdict;
+    return (c.saw && c.cur >= c.end) ? RB_RANGE_ANON : RB_RANGE_HOLE;
 }
 
 int rbself_unmap(void *addr, size_t len)
@@ -2497,26 +2558,107 @@ static void rb_reassert_host_altstack(void)
 /* Authoritative protection of the mapping containing addr, from
  * /proc/self/maps (pread on /proc/self/mem cannot distinguish
  * PROT_NONE from RW).  Handler context: host TLS + hstk, libc ok. */
+struct rb_logmaps_ctx { uintptr_t addr; int found; };
+static int rb_logmaps_cb(char *line, void *vctx)
+{
+    struct rb_logmaps_ctx *c = vctx;
+    unsigned long lo, hi;
+    if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 &&
+        c->addr >= lo && c->addr < hi) {
+        rb_log("maps: %lx in %s", (unsigned long)c->addr, line);
+        c->found = 1;
+        return 1;
+    }
+    return 0;
+}
 static void rb_log_maps_range(uintptr_t addr)
 {
-    FILE *f = fopen("/proc/self/maps", "r");
-    char line[512];
-    if (!f) { rb_log("maps: open failed errno=%d", errno); return; }
-    while (fgets(line, sizeof(line), f)) {
-        unsigned long lo, hi;
-        if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 &&
-            addr >= lo && addr < hi) {
-            line[strcspn(line, "\n")] = 0;
-            rb_log("maps: %lx in %s", (unsigned long)addr, line);
-            fclose(f);
-            return;
-        }
+    struct rb_logmaps_ctx c = { addr, 0 };
+    if (rb_maps_each(rb_logmaps_cb, &c) < 0) {
+        rb_log("maps: open failed");
+        return;
     }
-    rb_log("maps: %lx not in any mapping", (unsigned long)addr);
-    fclose(f);
+    if (!c.found)
+        rb_log("maps: %lx not in any mapping", (unsigned long)addr);
 }
 
-static volatile int rb_sigsys_depth;
+/* Per-(pid,tid) SIGSYS nesting depth.  The old single global
+ * counter false-positived on fork: a guest fork is not trapped,
+ * so a child forked while another thread sat in the handler
+ * inherited depth=1 in its memory copy, and its first trapped
+ * call read as nested entry and _exit(70)ed (8.0 init, diag
+ * 20261227-2032: nested nr=64 at flash_recovery start).  Keying
+ * by pid+tid gives the fork child a fresh slot at depth 0; only
+ * the same thread re-entering counts as nesting.  Handler entry
+ * is serialised by the hstk lock, so the table needs no lock of
+ * its own beyond the atomic depth bump. */
+#define RB_DEPTH_MAX 512
+struct rb_depth_ent {
+    int tid, pid, depth;
+    long outer_nr;
+    uintptr_t outer_pc;
+};
+static struct rb_depth_ent rb_depth_tab[RB_DEPTH_MAX];
+static int rb_depth_rr;
+static struct rb_depth_ent *rb_depth_self(void)
+{
+    long tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    long pid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    struct rb_depth_ent *free_ent = NULL;
+    int i;
+    for (i = 0; i < RB_DEPTH_MAX; i++) {
+        struct rb_depth_ent *e = &rb_depth_tab[i];
+        if (e->tid == (int)tid && e->pid == (int)pid) return e;
+        if (!e->tid && !free_ent) free_ent = e;
+    }
+    if (!free_ent) {
+        for (i = 0; i < RB_DEPTH_MAX && !free_ent; i++) {
+            struct rb_depth_ent *e = &rb_depth_tab[i];
+            if (e->depth == 0 &&
+                (e->pid != (int)pid ||
+                 HOST_CALL(__NR_tgkill, e->pid, e->tid, 0, 0, 0, 0) < 0))
+                free_ent = e;
+        }
+        if (!free_ent)
+            free_ent = &rb_depth_tab[rb_depth_rr++ % RB_DEPTH_MAX];
+    }
+    memset(free_ent, 0, sizeof(*free_ent));
+    free_ent->tid = (int)tid;
+    free_ent->pid = (int)pid;
+    return free_ent;
+}
+
+/* Manual number formatting for pre-TLS-swap handler entry logs:
+ * no libc (guest TLS still installed), raw write only. */
+static int rb_buf_adds(char *buf, int n, int cap, const char *s)
+{
+    while (*s && n < cap) buf[n++] = *s++;
+    return n;
+}
+static int rb_buf_adddec(char *buf, int n, int cap, long v)
+{
+    char tmp[20]; int ti = 0;
+    unsigned long u;
+    if (v < 0) { n = rb_buf_adds(buf, n, cap, "-"); u = (unsigned long)-v; }
+    else u = (unsigned long)v;
+    if (!u) tmp[ti++] = '0';
+    while (u) { tmp[ti++] = '0' + (u % 10); u /= 10; }
+    while (ti > 0 && n < cap) buf[n++] = tmp[--ti];
+    return n;
+}
+static int rb_buf_addhex(char *buf, int n, int cap, unsigned long v)
+{
+    char tmp[20]; int ti = 0;
+    if (!v) tmp[ti++] = '0';
+    while (v) {
+        int d = v & 15;
+        tmp[ti++] = d < 10 ? '0' + d : 'a' + d - 10;
+        v >>= 4;
+    }
+    while (ti > 0 && n < cap) buf[n++] = tmp[--ti];
+    return n;
+}
+
 static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -2525,29 +2667,52 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     long res;
 
     uintptr_t saved_tpidr;
+    struct rb_depth_ent *dent = rb_depth_self();
     (void)sig;
-    /* 159 無誌診斷（diag 20261227-1854）：宿主 app filter 對名單外
-     * syscall 回 RET_TRAP 不是 RET_KILL，handler 本來就該進得來；
-     * 無誌代表 handler 沒進去（SIGSYS 被 block/ignore 時 kernel
-     * force-kill）或死在 handler 內（巢狀 SIGSYS 同樣 force-kill，
-     * 原本無 SA_NODEFER）。入口先記 depth 與首見 nr：有 entry
-     * 無後續＝死在該 nr case 內，連 entry 都沒有＝mask/disposition
-     * 格。hstk owner 序列化 handler，depth 全域計數不會誤判併發。 */
+    /* 159 無誌診斷（diag 20261227-1854）：入口先記 depth 與首見
+     * nr。depth 已改 per-(pid,tid)（見 rb_depth_tab）：fork 子
+     * 行程拿新格、不再假巢狀；同 thread 真巢狀才 depth>1，入誌
+     * 補 outer nr/pc、pid/tid、fd 分清來源。巢狀 write/writev
+     * 到 log fd 與 host-pc 巢狀（宿主 code 被 trap）直接
+     * passthrough 回外層，不殺 init；其餘真巢狀翻譯錯誤仍
+     * 入誌後 _exit(70)，不吞。 */
     {
         static unsigned char rb_entry_seen[512];
-        int depth = __sync_add_and_fetch(&rb_sigsys_depth, 1);
+        int depth = __sync_add_and_fetch(&dent->depth, 1);
         if (depth > 1) {
-            char buf[96]; int n = 0;
-            const char *pre = "rbself: SIGSYS nested entry nr=";
-            long v = nr; char tmp[20]; int ti = 0;
-            while (pre[n]) { buf[n] = pre[n]; n++; }
-            if (!v) tmp[ti++] = '0';
-            while (v > 0) { tmp[ti++] = '0' + (v % 10); v /= 10; }
-            while (ti > 0) buf[n++] = tmp[--ti];
-            buf[n++] = '\n';
+            char buf[320]; int n = 0;
+            int log_write = (nr == 64 || nr == 66) &&
+                            ((int)r[0] == rb_log_fd || (int)r[0] == 2);
+            int host_pc = !rb_is_guest_pc((uintptr_t)uc->uc_mcontext.pc);
+            n = rb_buf_adds(buf, n, 300, "rbself: SIGSYS nested entry nr=");
+            n = rb_buf_adddec(buf, n, 300, nr);
+            n = rb_buf_adds(buf, n, 300, " outer_nr=");
+            n = rb_buf_adddec(buf, n, 300, dent->outer_nr);
+            n = rb_buf_adds(buf, n, 300, " outer_pc=0x");
+            n = rb_buf_addhex(buf, n, 300, (unsigned long)dent->outer_pc);
+            n = rb_buf_adds(buf, n, 300, " pc=0x");
+            n = rb_buf_addhex(buf, n, 300,
+                              (unsigned long)uc->uc_mcontext.pc);
+            n = rb_buf_adds(buf, n, 300, " pid=");
+            n = rb_buf_adddec(buf, n, 300, dent->pid);
+            n = rb_buf_adds(buf, n, 300, " tid=");
+            n = rb_buf_adddec(buf, n, 300, dent->tid);
+            n = rb_buf_adds(buf, n, 300, " fd=");
+            n = rb_buf_adddec(buf, n, 300, (long)r[0]);
+            n = rb_buf_adds(buf, n, 300,
+                            log_write ? " passthrough=log-write\n" :
+                            host_pc ? " passthrough=host-pc\n" :
+                                      " fatal=true-nested\n");
             HOST_CALL(__NR_write, rb_log_fd, (long)buf, (long)n, 0, 0, 0);
+            if (log_write || host_pc) {
+                r[0] = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+                __sync_sub_and_fetch(&dent->depth, 1);
+                return;
+            }
             _exit(70);
         }
+        dent->outer_nr = nr;
+        dent->outer_pc = (uintptr_t)uc->uc_mcontext.pc;
         if (nr >= 0 && nr < 512 && !rb_entry_seen[nr]) {
             rb_entry_seen[nr] = 1;
             char buf[160]; int n = 0;
@@ -3528,6 +3693,8 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 HOST_CALL(__NR_dup3, rb_log_fd, 2, 0, 0, 0, 0);
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */
+            rb_hstk_owner_pid = 0;
+            rb_hstk_depth = 0;
             rb_vthreads_reset(); /* exec: altstack/tid_addr do not survive */
             rb_host_tid = HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0); /* child main thread owns host altstack; done: reasserts it */
             memset(rb_fd_kind, 0, sizeof(rb_fd_kind));
@@ -4993,7 +5160,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                (unsigned long)uc->uc_mcontext.pc);
 #endif
 done:
-    __sync_sub_and_fetch(&rb_sigsys_depth, 1);
+    __sync_sub_and_fetch(&dent->depth, 1);
     rb_reassert_host_altstack();
 #ifdef __NR_munmap
     /* Last handler touch before the trampoline returns into
@@ -5025,16 +5192,32 @@ static void * __attribute__((used)) rb_hstk_acquire(void)
     for (;;) {
         int cur = rb_hstk_owner;
         if (cur == 0) {
-            if (__sync_bool_compare_and_swap(&rb_hstk_owner, 0, (int)me))
+            if (__sync_bool_compare_and_swap(&rb_hstk_owner, 0, (int)me)) {
+                rb_hstk_owner_pid = (int)mypid;
+                rb_hstk_depth = 1;
                 return rb_hstk_buf + RB_HSTK_SIZE;
+            }
             continue;
         }
-        if (cur == (int)me)
-            return rb_hstk_buf + RB_HSTK_SIZE;   /* nested entry (should not happen) */
-        /* owner alive? tgkill(pid, owner, 0): 0 = alive, -ESRCH = gone */
-        if (HOST_CALL(__NR_tgkill, mypid, cur, 0, 0, 0, 0) < 0) {
-            if (__sync_bool_compare_and_swap(&rb_hstk_owner, cur, (int)me))
+        if (cur == (int)me && rb_hstk_owner_pid == (int)mypid) {
+            /* True nested entry on the owner thread: hand out the
+             * next slice down instead of the same stack top, which
+             * overwrote the outer handler frame.  Depth 2 gets the
+             * lower half; deeper nesting reuses it (the work entry
+             * logs and exits/passthroughs before using real stack). */
+            int d = __sync_add_and_fetch(&rb_hstk_depth, 1);
+            return rb_hstk_buf + RB_HSTK_SIZE / (d > 1 ? 2 : 1);
+        }
+        /* Owner from another pid is a fork inheritance, not a live
+         * holder in this process: steal outright.  Same-pid owner
+         * alive? tgkill(pid, owner, 0): 0 = alive, -ESRCH = gone. */
+        if (rb_hstk_owner_pid != (int)mypid ||
+            HOST_CALL(__NR_tgkill, mypid, cur, 0, 0, 0, 0) < 0) {
+            if (__sync_bool_compare_and_swap(&rb_hstk_owner, cur, (int)me)) {
+                rb_hstk_owner_pid = (int)mypid;
+                rb_hstk_depth = 1;
                 return rb_hstk_buf + RB_HSTK_SIZE;
+            }
             continue;
         }
         HOST_CALL(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
@@ -5043,7 +5226,13 @@ static void * __attribute__((used)) rb_hstk_acquire(void)
 
 static void __attribute__((used)) rb_hstk_release(void)
 {
-    __sync_lock_release(&rb_hstk_owner);
+    /* Only the outermost release frees the stack; a nested
+     * passthrough return must not unlock under the outer handler. */
+    if (__sync_sub_and_fetch(&rb_hstk_depth, 1) <= 0) {
+        rb_hstk_depth = 0;
+        rb_hstk_owner_pid = 0;
+        __sync_lock_release(&rb_hstk_owner);
+    }
 }
 
 __attribute__((naked)) static void rb_sigsys(int sig, siginfo_t *info, void *ctxv)
