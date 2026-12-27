@@ -79,12 +79,15 @@ object InputEvents {
             lastSingleNanos = timeNanos
             if (p != null) lastSingle = p
             val at = p ?: lastSingle
-            if (at != null) {
-                ev.add(Triple(EV_ABS, ABS_X, at.x))
-                ev.add(Triple(EV_ABS, ABS_Y, at.y))
+            // AE-Plus 單指幀形狀逐字對齊：按下/移動送 ABS_X/Y/
+            // PRESSURE 64；放開不送 ABS 幀，只送 BTN_TOUCH 0。
+            // 舊形狀放開帶座標+pressure 0+TOOL_WIDTH，1.1 客體
+            // 讀走不分發（#80 diag），TOOL_WIDTH 宣告一併拿掉。
+            if (p != null) {
+                ev.add(Triple(EV_ABS, ABS_X, p.x))
+                ev.add(Triple(EV_ABS, ABS_Y, p.y))
+                ev.add(Triple(EV_ABS, ABS_PRESSURE, 64))
             }
-            ev.add(Triple(EV_ABS, ABS_PRESSURE, if (p == null) 0 else 64))
-            ev.add(Triple(EV_ABS, ABS_TOOL_WIDTH, if (p == null) 0 else 15))
             val btn = p != null
             if (btn != lastBtn) {
                 ev.add(Triple(EV_KEY, BTN_TOUCH, if (btn) 1 else 0))

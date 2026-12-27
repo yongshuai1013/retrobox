@@ -504,7 +504,6 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
                 bit_set(b, sz, ABS_X);
                 bit_set(b, sz, ABS_Y);
                 bit_set(b, sz, ABS_PRESSURE);
-                bit_set(b, sz, ABS_TOOL_WIDTH);
             } else if (ev == EV_ABS) {
                 /* ⚠️ Только оси протокола «A». ABS_MT_SLOT здесь был бы ядом:
                  * 2.3 его не понимает, а некоторые проверки на него смотрят. */

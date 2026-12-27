@@ -1074,8 +1074,8 @@ static int rb_fake_fd(const char *content, size_t len)
 {
     int fd = (int)HOST_CALL(__NR_memfd_create, (long)"rbself-fake", 0, 0, 0, 0, 0);
     if (fd < 0) return fd;
-    if (write(fd, content, len) < 0) { /* ignore */ }
-    lseek(fd, 0, SEEK_SET);
+    HOST_CALL(__NR_write, fd, (long)content, (long)len, 0, 0, 0);
+    HOST_CALL(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
     return fd;
 }
 
@@ -2681,8 +2681,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         int depth = __sync_add_and_fetch(&dent->depth, 1);
         if (depth > 1) {
             char buf[320]; int n = 0;
-            int log_write = (nr == 64 || nr == 66) &&
-                            ((int)r[0] == rb_log_fd || (int)r[0] == 2);
+            /* 巢狀 write/writev 任意 fd passthrough（#80 diag：
+             * outer=34 mkdirat、fd=6 非 log fd 被 _exit(70)，
+             * 死得比 #70 早只 6 服務）。fd 是宿主真 fd、write
+             * 不需路徑翻譯，直接 HOST_CALL 回外層；來源多半是
+             * handler 內 libc write（rb_fake_fd 等）或客體 log
+             * fd，兩者 passthrough 都正確。 */
+            int log_write = (nr == 64 || nr == 66);
             int host_pc = !rb_is_guest_pc((uintptr_t)uc->uc_mcontext.pc);
             /* arm64emu-user 形狀：可回 -ENOSYS 走 fallback 的只有
              * 無路徑/fd/記憶體語意的探測類（prctl/getcpu/rseq/
@@ -2712,7 +2717,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             n = rb_buf_adds(buf, n, 300, " fd=");
             n = rb_buf_adddec(buf, n, 300, (long)r[0]);
             n = rb_buf_adds(buf, n, 300,
-                            log_write ? " passthrough=log-write\n" :
+                            log_write ? " passthrough=write\n" :
                             host_pc ? " passthrough=host-pc\n" :
                             enosys_ok ? " enosys-fallback\n" :
                                       " fatal=true-nested\n");
