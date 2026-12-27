@@ -507,7 +507,7 @@ int rb_vpn_socket(int domain, int type, int protocol)
      * 代答根本接不到。給一支普通 UDP fd 當假 raw socket，
      * getsockopt/setsockopt 由 rb_vpn_*sockopt 代答（見下）。 */
     if ((domain == AF_INET || domain == AF_INET6) &&
-        (type & SOCK_TYPE_MASK) == SOCK_RAW && exec_path &&
+        (type & 0xf) == SOCK_RAW && exec_path &&
         (g_str_has_suffix(exec_path, "/system/bin/iptables") ||
          g_str_has_suffix(exec_path, "/system/bin/ip6tables"))) {
         int fd = socket(domain,
