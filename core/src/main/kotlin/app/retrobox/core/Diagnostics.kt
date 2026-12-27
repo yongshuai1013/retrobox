@@ -92,6 +92,11 @@ object Diagnostics {
                     "dbdata/databases/com.android.providers.settings/settings.db",
                     "dbdata/system", "dbdata/system/packages.xml",
                     "dev/input/event0", "dev/input/event1",
+                    "system/usr/keylayout/guest-touch.kl",
+                    "system/usr/keylayout/guest-keys.kl",
+                    "system/usr/keylayout/qwerty.kl",
+                    "system/etc/firmware/TIInit_6.2.31.bts",
+                    "data/rb-sensors.log",
                 )) {
                     val f = File(paths.tree, rel)
                     append(rel).append(": ").append(describe(f))
@@ -109,6 +114,10 @@ object Diagnostics {
                     append('\n')
                 }
             }.toByteArray())
+            // 假 sensors HAL 量測（HTC 1.6 按編輯重啟那格）：
+            // activate/setDelay/poll 走到哪一支，diag 直接判。
+            val sensorsLog = File(paths.tree, "data/rb-sensors.log")
+            if (sensorsLog.isFile) put("rb-sensors.log", tail(sensorsLog))
             put("recovery-info.txt", buildString {
                 append("tmp/recovery.log: ").append(describe(recoveryLog)).append('\n')
                 append("etc/twrp.fstab: ").append(describe(twrpFstab)).append('\n')

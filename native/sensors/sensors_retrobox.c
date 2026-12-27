@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
 
 struct hw_module_t;
 struct hw_device_t;
@@ -95,6 +98,26 @@ typedef struct sensors_module_t {
 #define SENSOR_TYPE_ACCELEROMETER 1
 #define ID_ACCELEROMETER 0
 
+/* 量測入誌（diag 20261227-1837：按簡訊編輯進 Compose，
+ * WindowManager needSensorRunning 後 system_server signal 11；
+ * activate/setDelay/poll 這條路從沒被真機走過，死在哪一支
+ * 分不開）。寫客體 /data/rb-sensors.log，diag 打包帶回；
+ * poll 封頂行數免洗版。只用舊 bionic 有的 open/write。 */
+static int rb_log_count;
+static void rb_log(const char *what, int a, long long b)
+{
+    char buf[128];
+    int n, fd;
+    if (rb_log_count >= 64) return;
+    rb_log_count++;
+    n = snprintf(buf, sizeof buf, "sensors %s a=%d b=%lld\n", what, a, b);
+    if (n <= 0) return;
+    fd = open("/data/rb-sensors.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return;
+    (void)write(fd, buf, (size_t)n);
+    close(fd);
+}
+
 static const sensor_t rb_sensors[] = {
     {
         .name = "RetroBox Accelerometer",
@@ -127,7 +150,11 @@ typedef struct rb_sensors_device {
 static int rb_activate(sensors_poll_device_t *dev, int handle, int enabled)
 {
     rb_sensors_device *d = (rb_sensors_device *)dev;
-    if (handle != ID_ACCELEROMETER) return -22; /* -EINVAL */
+    rb_log("activate", handle, enabled);
+    if (!d) return -22; /* -EINVAL */
+    /* handle 不挑：SensorService 傳的 handle 若與列舉值對不上，
+     * 回錯誤會讓 enable 路徑走沒人測過的分支；假 HAL 只有一顆，
+     * 任何 handle 都當它。 */
     d->enabled = enabled;
     return 0;
 }
@@ -135,7 +162,8 @@ static int rb_activate(sensors_poll_device_t *dev, int handle, int enabled)
 static int rb_set_delay(sensors_poll_device_t *dev, int handle, int64_t ns)
 {
     rb_sensors_device *d = (rb_sensors_device *)dev;
-    if (handle != ID_ACCELEROMETER) return -22;
+    rb_log("setDelay", handle, (long long)ns);
+    if (!d) return -22;
     if (ns < 10000000LL) ns = 10000000LL;
     d->delay_ns = ns;
     return 0;
@@ -148,7 +176,16 @@ static int rb_poll(sensors_poll_device_t *dev, sensors_event_t *data,
     struct timespec ts;
     int64_t delay = d->delay_ns > 0 ? d->delay_ns : 200000000LL;
 
-    if (count <= 0) return 0;
+    /* poll 常駐迴圈：只記前幾筆與啟用後前幾筆，activate 的
+     * 額度不能被開機後的空轉 poll 吃光。 */
+    {
+        static int poll_logged, poll_enabled_logged;
+        if (poll_logged < 4 || (d && d->enabled && poll_enabled_logged < 8)) {
+            if (d && d->enabled) poll_enabled_logged++; else poll_logged++;
+            rb_log("poll", count, d ? d->enabled : -1);
+        }
+    }
+    if (!d || !data || count <= 0) return 0;
     /* 沒啟用時也要阻塞，不能回 0 讓 SensorService 空轉燒 CPU；
      * 啟用時照 delay 節奏回一筆靜止事件。 */
     ts.tv_sec = (time_t)(delay / 1000000000LL);
@@ -190,6 +227,7 @@ static int rb_open(const hw_module_t *module, const char *id,
     d->dev.setDelay = rb_set_delay;
     d->dev.poll = rb_poll;
     d->delay_ns = 200000000LL;
+    rb_log("open", 0, 0);
     *device = &d->dev.common;
     return 0;
 }

@@ -298,7 +298,19 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
         }
         case DEACTIVATE_DATA_CALL:
             setData(false);
-            break;
+            reply(serial, SUCCESS, out);
+            /* 圖標刷新（diag 20261227-1836：Wi-Fi 連上 PDP 有斷、
+             * 關 Wi-Fi 有恢復，但狀態列 3G 圖標不消失）。斷開後
+             * 主動送 DATA_CALL_LIST_CHANGED（空清單），讓
+             * DataConnectionTracker/Phone 狀態列吃到這筆斷開，
+             * 不只靠 ConnectivityService 廣播。 */
+            {
+                Parcel list;
+                format_->dataCallChanged(list, false);
+                unsolicited(UNSOL_DATA_CALL_LIST_CHANGED, list);
+            }
+            unsolicited(UNSOL_NETWORK_STATE_CHANGED);
+            return;
         case DATA_CALL_LIST:
             format_->dataCallList(out, r_.dataConnected, apn_);
             break;

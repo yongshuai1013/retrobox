@@ -344,6 +344,7 @@ void send_raw(Conn* c, uint16_t type, uint32_t seq, uint32_t flags,
 
 void send_thread(Thread* th, uint16_t type, const void* body, size_t blen,
                  std::vector<int>* fds = nullptr) {
+    if (!th || !th->proc) return;
     bool more = !th->todo.empty() || !th->proc->todo.empty();
     send_raw(th->conn, type, ++th->seq, more ? SB_F_MORE : 0, body, blen, fds);
 }
@@ -365,11 +366,13 @@ WorkPtr make_u64_work(uint16_t type, uint64_t v) {
 }
 
 void queue_thread(Thread* th, WorkPtr w) {
+    if (!th || !w) return;
     th->todo.push_back(std::move(w));
     deliver(th);
 }
 
 void queue_proc(Proc* p, WorkPtr w) {
+    if (!p || !w) return;
     p->todo.push_back(std::move(w));
     wake_proc(p);
 }
@@ -379,7 +382,7 @@ bool idle_for_proc_work(const Thread* th) {
 }
 
 void wake_proc(Proc* p) {
-    if (p->todo.empty()) return;
+    if (!p || p->todo.empty()) return;
     // ★ RetroBox: 交易只能由同 channel 的執行緒取走。ch0 交易被 HwBinder
     // 執行緒取走會進 libhwbinder executeCommand 並對 binder 物件呼叫
     // queryLocalInterface slot 而 SEGV（SF 被 BootAnimation 連線時 crash）。
@@ -411,6 +414,8 @@ bool should_spawn(Thread* th) {
 }
 
 void deliver(Thread* th) {
+    if (!th || !th->proc) return;
+    g_last_stage = "deliver";
     Proc* p = th->proc;
     while (th->credits > 0 && th->conn && !th->conn->closed) {
         WorkPtr w;
@@ -467,6 +472,7 @@ void delete_node(Node* n) {
 }
 
 void emit_ref_cmd(Node* n, Thread* prefer, uint32_t op) {
+    if (!n || !n->owner) return;
     sb_ptr_cookie pc{};
     pc.op = op;
     pc.ptr = n->ptr;
@@ -490,7 +496,7 @@ bool node_weak(const Node* n) {
 
 // 只處理「增加」方向：必須在 ACK 之前送到，所以立即執行。
 void node_acquire(Node* n, Thread* prefer) {
-    if (!n->owner) return;
+    if (!n || !n->owner) return;
     if (node_weak(n) && !n->has_weak) {
         n->has_weak = n->pending_weak = true;
         emit_ref_cmd(n, prefer, SB_REF_INCREFS);
@@ -503,12 +509,15 @@ void node_acquire(Node* n, Thread* prefer) {
 
 // 迴圈尾端統一處理「減少」方向，避免跨連線的到達順序造成暫時歸零。
 void node_update(Node* n) {
+    if (!n) return;
+    g_last_stage = "node_update";
     if (!n->owner) {
         if (n->refs.empty() && n->txn_hold == 0) delete_node(n);
         return;
     }
     node_acquire(n, nullptr);
     if (n == g_ctx_mgr[0] || n == g_ctx_mgr[1] || n == g_ctx_mgr[2]) return;  // ★ RetroBox
+    if (!n->owner) return;  // 擁有者已死、參照未清完：不送 release、不刪
     bool strong = node_strong(n), weak = node_weak(n);
     if (!strong && n->has_strong && !n->pending_strong) {
         n->has_strong = false;
@@ -672,6 +681,16 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
                std::vector<Undo>* undo, uint64_t* extra_checked_out,
                uint64_t* fd_expect_out) {
     g_last_stage = "translate";
+    /* 入口校驗（diag 20261227-1830：fatal pc 在 translate 段、
+     * fault=0x18 空指標加偏移、最後交易 code 是合法 PING
+     * 0x5f504e47 且 dsize/osize/esize 全 0）。全零交易本身合法，
+     * 崩的是解參照了空的 from/to/node；進門先擋，壞交易回
+     * FAILED 不崩 daemon。 */
+    if (!from || !to || !undo || (dsize && !data) || (noff && !offs)) {
+        logf("translate 入口空指標 from=%p to=%p dsize=%zu noff=%zu",
+             (void*)from, (void*)to, dsize, noff);
+        return false;
+    }
     uint32_t fd_index = 0;
     uint64_t extra_checked = 0;  // ★ PTR payloads 總長（pad8），與 extra_size 對帳
     uint64_t fd_expect = 0;      // ★ FD + FDA 預期 fd 數，與 SCM_RIGHTS 對帳
@@ -737,6 +756,10 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
                 return false;
             }
             Node* n = src->node;
+            if (!n) {
+                logf("pid %d: handle %u 的節點已消失", from->pid, handle);
+                return false;
+            }
             if (n->owner == to) {
                 put_type(strong ? BINDER_TYPE_BINDER : BINDER_TYPE_WEAK_BINDER);
                 flat_put_ptr(fo, n->ptr);
@@ -905,7 +928,7 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
     size_t dsize = size_t(m.data_size), osize = size_t(m.offsets_size);
     size_t esize = size_t(m.extra_size);
     if (dsize > kMaxMsg || osize > kMaxMsg || esize > kMaxMsg ||
-        sizeof m + dsize + osize + esize > blen) {
+        sizeof m + dsize + osize + esize != blen) {
         logf("pid %d: 交易長度不一致", p->pid);
         for (int f : fds) close(f);
         fail(th, SB_R_FAILED_REPLY);
@@ -917,13 +940,14 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
         fail(th, SB_R_FAILED_REPLY);
         return;
     }
-    if (osize % 8 != 0 || m.channel >= 3) {
+    if (osize % 8 != 0 || m.channel >= 3 || (m.flags & ~0x1fu)) {
         logf("pid %d: 交易表頭異常 offsets=%zu channel=%u", p->pid, osize,
              (unsigned)m.channel);
         for (int f : fds) close(f);
         fail(th, SB_R_FAILED_REPLY);
         return;
     }
+    g_last_stage = "do_transaction:lookup";
     bool oneway = !reply && (m.flags & TF_ONE_WAY);
 
     auto w = make_work(reply ? SB_R_REPLY : SB_R_TRANSACTION);
@@ -990,6 +1014,12 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
     uint8_t* data = w->body.data() + sizeof m;
     const uint64_t* offs = reinterpret_cast<const uint64_t*>(data + dsize);
 
+    if (!target) {
+        logf("pid %d: 交易目標行程不存在 code=%u", p->pid, m.code);
+        fail(th, SB_R_DEAD_REPLY);
+        return;
+    }
+    g_last_stage = "do_transaction:translate";
     std::vector<Undo> undo;
     uint64_t extra_checked = 0, fd_expect = 0;
     if (!translate(p, th, target, data, dsize, offs, osize / 8, w->fds.size(), &undo,
@@ -1041,7 +1071,13 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
              osize / 8, w->fds.size(), oneway ? " oneway" : "", d.c_str());
     }
 
+    g_last_stage = "do_transaction:queue";
     if (reply) {
+        if (!target_thread) {
+            send_failed_reply(in_reply_to, SB_R_DEAD_REPLY);
+            fail(th, SB_R_DEAD_REPLY);
+            return;
+        }
         target_thread->stack = in_reply_to->from_parent;
         in_reply_to->from = nullptr;
         ack(th);
@@ -1049,6 +1085,10 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
         return;
     }
 
+    if (!node) {
+        fail(th, SB_R_DEAD_REPLY);
+        return;
+    }
     node->txn_hold++;
     g_dirty.insert(node);
     node_acquire(node, nullptr);
@@ -1295,6 +1335,7 @@ void handle_message(Conn* c, const sb_hdr& h, const uint8_t* body, size_t blen,
         }
         return;
     }
+    g_last_stage = "handle_message";
     Thread* th = c->thread;
     if (!th) {
         drop_fds();

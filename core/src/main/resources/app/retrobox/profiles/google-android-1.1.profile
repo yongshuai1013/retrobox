@@ -38,3 +38,18 @@ key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
 END
+# 觸控裝置在 KeyInputQueue 裡 name=null、guest-touch.kl 拆分後
+# 不再被載（diag 20261227-1831：EventHub name=guest-touch 有登記，
+# KeyInputQueue 只給鍵盤裝置載 .kl，觸控那支 name=null）。
+# fallback 的 qwerty.kl 一併種 WAKE 映射：哪條路載到哪份，
+# BACK/MENU/HOME/SEARCH/POWER 都是 WAKE 不是 WAKE_DROPPED。
+system/usr/keylayout/qwerty.kl <<END
+key 158 BACK WAKE
+key 139 MENU WAKE
+key 172 HOME WAKE
+key 102 HOME WAKE
+key 217 SEARCH WAKE
+key 114 VOLUME_DOWN WAKE
+key 115 VOLUME_UP WAKE
+key 116 POWER WAKE
+END

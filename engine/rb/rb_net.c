@@ -843,6 +843,38 @@ bool rb_bt_open(const char *path, int flags, int *ret)
          * abort、藍牙停在 Turning on（diag 20261227-1309）。同形狀
          * H4 假控制器一併接住。 */
         mode = RB_HCI_H4;
+    } else if (getenv("GUEST_HCI_TI") && getenv("GUEST_HCI_TI")[0] == '1' &&
+               strstr(path, "TIInit_") && strstr(path, ".bts")) {
+        /* TI 初始化腳本（diag 20261227-1834：/etc/firmware/
+         * TIInit_6.2.31.bts stat ENOENT，bts 切 baud 後 abort、
+         * 藍牙停 Turning on）。假 HCI 不需要真腳本下載的 vendor
+         * 指令序列；給 bts 一份最小 BTS（單一 REMARKS action，
+         * type=6 size=0）讓它走完下載段往下初始化，不把原廠
+         * firmware 檔塞進公開倉、也不靠客體樹裡有沒有這檔。 */
+        FILE *f = tmpfile();
+        if (!f) {
+            *ret = -TARGET_ENOENT;
+            return true;
+        }
+        static const unsigned char remarks[] = { 6, 0, 0 };
+        if (fwrite(remarks, 1, sizeof remarks, f) != sizeof remarks ||
+            fflush(f) != 0 || fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            *ret = -TARGET_EIO;
+            return true;
+        }
+        int fd = dup(fileno(f));
+        fclose(f);
+        if (fd < 0) {
+            *ret = -TARGET_EIO;
+            return true;
+        }
+        if (!(flags & O_CLOEXEC)) {
+            fcntl(fd, F_SETFD, 0);
+        }
+        rb_hci_log("[rb-hci] TIInit stub %s fd=%d", path, fd);
+        *ret = fd;
+        return true;
     } else {
         /* HTC 1.6 bts abort 前開哪個節點 diag 看不到（20261227-1435）：
          * tty 類近失入誌，下一場直接看得出沒接住的是哪個名。 */
