@@ -524,6 +524,14 @@ static const struct {
 } FBWAIT_NODES[] = {
     { "/sys/power/wait_for_fb_sleep", 1 },
     { "/sys/power/wait_for_fb_wake",  0 },
+    /* Android 1.1 SurfaceFlinger opens the pre-rename location
+     * /sys/android_power/wait_for_fb_* (diag 20261227-1300:
+     * "Couldn't open /sys/android_power/wait_for_fb_sleep or
+     * ..._wake", and touch never reached SetupWizard while the
+     * same single-touch frame works on 1.6, whose SF uses
+     * /sys/power).  Same nodes, old name. */
+    { "/sys/android_power/wait_for_fb_sleep", 1 },
+    { "/sys/android_power/wait_for_fb_wake",  0 },
 };
 
 /* Ответ узла wait_for_fb_wake при горящем экране — как у ядра (sysfs отдаёт ровно эти пять байт, без перевода строки). */

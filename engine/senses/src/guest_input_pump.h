@@ -69,6 +69,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -423,6 +424,7 @@ static inline void *gi_pump(void *arg)
     ino_t app_ino = 0;
     int feed = s->fd_feed;
     int fd_guest = s->fd_guest;     /* номер при открытии — для приветствия */
+    int pending_unread = 0;         /* RetroBox: 已轉發、待查客體有沒有 read */
 
     for (;;) {
         if (app < 0) {
@@ -459,6 +461,21 @@ static inline void *gi_pump(void *arg)
             continue;
         }
         if (r == 0) {
+            if (pending_unread) {
+                /* 1.1 分流：轉發後一個 poll 週期（500ms）查
+                 * socketpair 傳送佇列。客體 EventHub read 過，
+                 * SIOCOUTQ 歸零；沒 read，佇列留著（案頭實測
+                 * unix socketpair 行為）。queue=0 而畫面沒反應
+                 * ＝框架收到但丟棄；queue>0 ＝客體根本沒讀。 */
+                int q = -1;
+                char what[96];
+                if (ioctl(feed, SIOCOUTQ, &q) < 0)
+                    q = -1;
+                snprintf(what, sizeof what,
+                         "pump guest unread queue=%d", q);
+                gi_log(what, s, NULL, 0);
+                pending_unread = 0;
+            }
             continue;
         }
         if (p[1].revents && gi_feed_gone(feed, p[1].revents)) {
@@ -484,6 +501,7 @@ static inline void *gi_pump(void *arg)
             if (gi_write_all(feed, buf, whole) < 0) {
                 break;              /* гость закрыл устройство */
             }
+            pending_unread = 1;
             memmove(buf, buf + whole, have - whole);
             have -= whole;
         }

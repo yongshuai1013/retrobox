@@ -366,6 +366,12 @@ class GuestRunner(
             "GUEST_INPUT" to paths.inputSocket.path,
             "GUEST_FB_W" to info.width.toString(),
             "GUEST_FB_H" to info.height.toString(),
+            // fb 物理尺寸照客體 density 算，不給引擎用寫死的
+            // 217dpi 預設：1.6（320x480@160dpi）因此被報成
+            // 37x56mm/219dpi，Sense 版面照 xdpi 放大、底欄被擠出
+            // 畫面下緣（20261227 截圖聯絡人底欄只剩上半）。
+            "GUEST_FB_MM_W" to fbMm(info.width).toString(),
+            "GUEST_FB_MM_H" to fbMm(info.height).toString(),
             "GUEST_FB_HZ" to config.fps.toString(),
             "GUEST_FB_FLIP" to paths.flip.path,
             "GUEST_FB_BPP" to if (config.recoveryMode) "32" else "16",
@@ -500,8 +506,16 @@ class GuestRunner(
             val (w, h) = fbSize()
             env["GUEST_FB_W"] = w.toString()
             env["GUEST_FB_H"] = h.toString()
+            env["GUEST_FB_MM_W"] = fbMm(w).toString()
+            env["GUEST_FB_MM_H"] = fbMm(h).toString()
         }
         return env
+    }
+
+    /** px 換 mm（照客體 density；density 未宣告時退 240）。 */
+    private fun fbMm(px: Int): Int {
+        val dpi = if (info.density > 0) info.density else 240
+        return maxOf(1, (px * 254 + dpi * 5) / (dpi * 10))
     }
 
     /**

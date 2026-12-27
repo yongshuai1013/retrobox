@@ -1408,8 +1408,16 @@ static int rb_is_fake_path(const char *ag)
  * The guest path is already the host path for these two. */
 static int rb_is_host_random(const char *ag)
 {
+    /* Host character devices passed through verbatim.  /dev/null,
+     * /dev/zero and /dev/full join the entropy nodes: the tree has
+     * no device nodes, so guest opens of /dev/null hit ENOENT in
+     * the tree (8.0 diag 20261227-1259, repeated openat -2) and
+     * services that dup it over stdio or probe it fail for no
+     * guest-visible reason.  Guest path == host path for all. */
     return ag && (!strcmp(ag, "/dev/urandom") || !strcmp(ag, "/dev/random") ||
-                  !strcmp(ag, "/dev/hw_random"));
+                  !strcmp(ag, "/dev/hw_random") ||
+                  !strcmp(ag, "/dev/null") || !strcmp(ag, "/dev/zero") ||
+                  !strcmp(ag, "/dev/full"));
 }
 /* Host path for a host-random guest path (hw_random has no host node). */
 static const char *rb_host_random_path(const char *ag)
@@ -2765,6 +2773,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
             host = hpath;
+            if (res == -ENOENT) {
+                char alt[PATH_MAX_RB];
+                if (rb_socket_fallback(ag, alt, sizeof(alt))) {
+                    long r2 = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)alt, r[2], r[3], 0, 0);
+                    if (r2 == 0) { res = 0; host = NULL; }
+                }
+            }
         } else {
             res = HOST_CALL(__NR_newfstatat, r[0], r[1], r[2], r[3], 0, 0);
         }
@@ -2809,6 +2824,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         } else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_statx, AT_FDCWD, (long)hpath, r[2], r[3], r[4], 0);
             host = hpath;
+            if (res == -ENOENT) {
+                char alt[PATH_MAX_RB];
+                if (rb_socket_fallback(ag, alt, sizeof(alt))) {
+                    long r2 = HOST_CALL(__NR_statx, AT_FDCWD, (long)alt, r[2], r[3], r[4], 0);
+                    if (r2 == 0) { res = 0; host = NULL; }
+                }
+            }
         } else {
             res = HOST_CALL(__NR_statx, r[0], r[1], r[2], r[3], r[4], 0);
         }
@@ -2833,7 +2855,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #endif
     {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
-        const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
+        const char *ag = rb_abs_guest_at(r[0], (const char *)r[1], gpath, sizeof(gpath));
         /* Keep the guest's own syscall number and flags word: the
          * previous version always called host faccessat with flags=0,
          * silently dropping AT_EACCESS (and turning a faccessat2
@@ -2849,9 +2871,25 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                             r[2], r[3], 0, 0);
         } else if (ag && rb_pid_file_hostpath(ag, hpath, sizeof(hpath)))
             res = HOST_CALL(nr, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
-        else if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        else if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(nr, AT_FDCWD, (long)hpath, r[2], r[3], 0, 0);
-        else
+            if (res == -ENOENT) {
+                /* bind() re-roots long /dev/socket/<name> paths into
+                 * run/socks/<name>.sock (sun_path limit); the tree
+                 * path then does not exist.  liblog probes
+                 * /dev/socket/logdw with faccessat before connect,
+                 * so every log write died here and logcat stayed
+                 * empty while services aborted invisibly (8.0 diag
+                 * 20261227-1259: 6611 faccessat logdw -> -2).
+                 * Retry the re-rooted location, same as unlinkat. */
+                char alt[PATH_MAX_RB];
+                if (rb_socket_fallback(ag, alt, sizeof(alt))) {
+                    long r2 = HOST_CALL(nr, AT_FDCWD, (long)alt, r[2], r[3], 0, 0);
+                    if (r2 == 0)
+                        res = 0;
+                }
+            }
+        } else
             res = HOST_CALL(nr, r[0], r[1], r[2], r[3], 0, 0);
         if (res < 0)
             rb_log("faccessat %s mode=%lx -> %ld pc=%lx lr=%lx",
