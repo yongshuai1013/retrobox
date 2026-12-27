@@ -305,7 +305,7 @@ int guest_input_try_open(int dirfd, const char *path, int *fd)
     }
     /* ⚠️ Пара — с CLOEXEC: описатель поддельного экрана не должен переживать
      * execve — иначе он утёк бы в каждый порождённый прошивкой процесс. */
-    if (gi_open(fd) < 0) {
+    if (gi_open_kind(fd, in_single() ? (is_keys ? 1 : 0) : -1) < 0) {
         *fd = -1;
     }
     if (*fd >= 0 && *fd < 4096) {

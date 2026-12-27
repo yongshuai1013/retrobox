@@ -294,7 +294,7 @@ class MainActivity : Activity() {
                 thread {
                     val message = try {
                         app.contentResolver.openOutputStream(uri)!!.use {
-                            Diagnostics.write(guest.paths, header, it)
+                            Diagnostics.write(guest.paths, header, it, AndroidSys)
                         }
                         app.getString(R.string.diagnostics_saved)
                     } catch (e: Exception) {

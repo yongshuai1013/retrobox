@@ -25,12 +25,19 @@ service tvout /system/bin/tvoutserver
 # /dbdata/system/packages.xml）。Odin 匯入沒有 dbdata 映像，目錄
 # 不存在時 ConnectivityService 讀 Settings 直接 FATAL、zygote
 # 重拉、動畫循環（diag 20261227-1728，與 AE-Plus #309 同一面牆）。
-# 開機前由 [files] 種目錄樹，init 再照 system 形狀 mkdir/chown。
+# 開機前由 [files] 種目錄樹，init 再 mkdir/chmod。權限開滿 0777：
+# 宿主種子 chmod 0777 後 init 的 mkdir 0770/0771 會把權限收回去
+# （diag 20261227-1804 目錄在、settings.db 生不出來）；真正的
+# 根因另在引擎寫入根清單缺 /dbdata（rb patch 0008），兩格同修。
 on boot
-    mkdir /dbdata 0771 system system
-    mkdir /dbdata/databases 0771 system system
-    mkdir /dbdata/databases/com.android.providers.settings 0770 system system
-    mkdir /dbdata/system 0775 system system
+    mkdir /dbdata 0777 system system
+    mkdir /dbdata/databases 0777 system system
+    mkdir /dbdata/databases/com.android.providers.settings 0777 system system
+    mkdir /dbdata/system 0777 system system
+    chmod 0777 /dbdata
+    chmod 0777 /dbdata/databases
+    chmod 0777 /dbdata/databases/com.android.providers.settings
+    chmod 0777 /dbdata/system
 END
 
 [files]

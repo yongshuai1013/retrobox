@@ -231,7 +231,7 @@ private fun commands(runner: GuestRunner, paths: GuestPaths, info: FirmwareInfo)
                 runner.sendInput(InputEvents.key(it, false, now(), evBytes))
             }
             "shot" -> screenshot(paths, info, File(a[1]))
-            "diag" -> File(a[1]).outputStream().use { Diagnostics.write(paths, "desktop", it) }
+            "diag" -> File(a[1]).outputStream().use { Diagnostics.write(paths, "desktop", it, DesktopSys) }
             "wait" -> Thread.sleep(a[1].toLong() * 1000)
             "screen" -> println("螢幕 " + if (runner.screenOn) "開" else "關")
             "host" -> runner.radioSend(line.trim().substringAfter(' '))

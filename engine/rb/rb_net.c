@@ -855,10 +855,23 @@ bool rb_bt_open(const char *path, int flags, int *ret)
             const char *base = path_prefix();
             char host[PATH_MAX];
             struct stat st;
+            /* /etc 在客體樹是 -> /system/etc 的絕對連結，宿主
+             * stat(tree/etc/...) 會跟到宿主 /system/etc 落空、
+             * 誤報 ENOENT（TIInit 腳本在 system/etc/firmware）。
+             * 第一個候選落空時再試 tree/system + path。 */
+            int stat_ok = 0;
             if (base && path[0] == '/' &&
                 snprintf(host, sizeof(host), "%s%s", base, path) <
                     (int)sizeof(host) &&
                 stat(host, &st) == 0) {
+                stat_ok = 1;
+            } else if (base && path[0] == '/' &&
+                       snprintf(host, sizeof(host), "%s/system%s",
+                                base, path) < (int)sizeof(host) &&
+                       stat(host, &st) == 0) {
+                stat_ok = 1;
+            }
+            if (stat_ok) {
                 rb_hci_log("[rb-hci] bts file open %s flags=0x%x "
                            "stat=ok size=%lld mode=0%o", path, flags,
                            (long long)st.st_size,

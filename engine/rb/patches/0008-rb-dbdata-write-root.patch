@@ -1,0 +1,32 @@
+RetroBox Samsung Galaxy S 2.3.3: /dbdata 是客體自己的可寫分區。
+
+症狀（diag 20261227-1728/1743/1804）：宿主已在客體樹種
+dbdata/databases/com.android.providers.settings/ 目錄樹（guest-info
+present、writable=true、.keep 在），客體 settings.db 仍開不了、
+ConnectivityService FATAL、zygote 重拉、動畫循環，settings.db 與
+packages.xml 永遠生不出來。
+
+根因：path() 只把已存在檔案或 guest_write_roots 底下的路徑映射進
+客體樹；/dbdata 不在清單裡，新建 settings.db 的 open 被送去宿主
+根目錄 /dbdata/...（不存在/不可寫），sqlite 回 unable to open
+database file。目錄存在也沒用——path() 快取的是完整檔案路徑，
+settings.db 本身不存在就走宿主。chmod 不是主因（客體行程宿主
+身分就是 app uid，目錄 0770 也寫得進），但 profile 那邊一併開滿。
+
+治療：/dbdata 進 guest_write_roots，與 /data 同形狀。其他廠商
+分區名（/efs 等）真撞到再逐個加，不整批放行根目錄。
+
+--- a/util/path.c
++++ b/util/path.c
+@@ -118,7 +118,12 @@ static const char *const guest_write_roots[] = {
+      * в дереве нет, гость не создаст — а создав, создаст У СЕБЯ.
+      */
+     "/sys",
++    /*
++     * ★ RetroBox: Samsung Galaxy S 把 settings.db/packages.xml 放
++     * /dbdata 分區。目錄種進樹還不夠，settings.db 本身不存在時
++     * path() 會把新建 open 送去宿主 /dbdata（diag 20261227-1804）。
++     */
++    "/dbdata",
+     NULL
+ };

@@ -35,7 +35,7 @@ object Diagnostics {
         return -1
     }
 
-    fun write(paths: GuestPaths, header: String, out: OutputStream) {
+    fun write(paths: GuestPaths, header: String, out: OutputStream, sys: Sys? = null) {
         ZipOutputStream(out).use { zip ->
             fun put(name: String, data: ByteArray) {
                 zip.putNextEntry(ZipEntry(name))
@@ -95,7 +95,18 @@ object Diagnostics {
                 )) {
                     val f = File(paths.tree, rel)
                     append(rel).append(": ").append(describe(f))
-                        .append(" writable=").append(f.canWrite()).append('\n')
+                        .append(" writable=").append(f.canWrite())
+                    // mode/owner 是宿主值：客體 system uid 與宿主
+                    // app uid 映射不一致時，other 位元決定寫不寫得進
+                    // （diag 20261227-1804 只看得到 writable=true，
+                    // 分不清是權限還是路徑翻譯）。
+                    val st = sys?.stat(f)
+                    if (st != null) {
+                        append(" mode=0").append(Integer.toOctalString(st.mode and 4095))
+                            .append(" uid=").append(st.uid)
+                            .append(" gid=").append(st.gid)
+                    }
+                    append('\n')
                 }
             }.toByteArray())
             put("recovery-info.txt", buildString {

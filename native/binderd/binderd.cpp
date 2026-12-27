@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -118,10 +119,34 @@ void logf(const char* fmt, ...) {
 // 崩潰入誌（diag 20261227-1722：binderd 139、log 只有啟動 4 行，
 // 死在哪一格無從判）。只用 write() 寫一行再以原信號退出，不改
 // 退出碼形狀（139 仍是 139），下一場至少分得清是段錯誤還是 abort。
-void fatal_signal(int sig) {
+// 最後一筆交易（diag 20261227-1802：fatal signal 11 但不知道死在
+// 哪筆交易）。do_transaction/translate 進門就更新，崩潰時一併印出。
+volatile int g_last_pid = 0;
+volatile unsigned g_last_code = 0, g_last_channel = 0, g_last_handle = 0;
+volatile size_t g_last_dsize = 0, g_last_osize = 0, g_last_esize = 0;
+volatile int g_last_reply = 0;
+const char* volatile g_last_stage = "init";
+
+void fatal_signal(int sig, siginfo_t* info, void* uc) {
     const char* name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" : "SIGBUS";
-    char buf[96];
-    int n = snprintf(buf, sizeof buf, "[binderd] fatal signal %d (%s)\n", sig, name);
+    unsigned long pc = 0;
+    if (uc) {
+#if defined(__aarch64__)
+        pc = (unsigned long)((ucontext_t*)uc)->uc_mcontext.pc;
+#elif defined(__x86_64__)
+        pc = (unsigned long)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__arm__)
+        pc = (unsigned long)((ucontext_t*)uc)->uc_mcontext.arm_pc;
+#endif
+    }
+    char buf[320];
+    int n = snprintf(buf, sizeof buf,
+        "[binderd] fatal signal %d (%s) pc=%#lx fault=%p stage=%s "
+        "last pid=%d code=%u channel=%u handle=%u reply=%d "
+        "dsize=%zu osize=%zu esize=%zu\n",
+        sig, name, pc, info ? info->si_addr : nullptr, g_last_stage,
+        g_last_pid, g_last_code, g_last_channel, g_last_handle,
+        g_last_reply, g_last_dsize, g_last_osize, g_last_esize);
     if (n > 0) { ssize_t r = write(2, buf, size_t(n)); (void)r; }
     signal(sig, SIG_DFL);
     raise(sig);
@@ -646,6 +671,7 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
                const uint64_t* offs, size_t noff, size_t nfds_in,
                std::vector<Undo>* undo, uint64_t* extra_checked_out,
                uint64_t* fd_expect_out) {
+    g_last_stage = "translate";
     uint32_t fd_index = 0;
     uint64_t extra_checked = 0;  // ★ PTR payloads 總長（pad8），與 extra_size 對帳
     uint64_t fd_expect = 0;      // ★ FD + FDA 預期 fd 數，與 SCM_RIGHTS 對帳
@@ -867,6 +893,15 @@ void do_transaction(Thread* th, bool reply, const uint8_t* body, size_t blen,
         return;
     }
     memcpy(&m, body, sizeof m);
+    g_last_stage = "do_transaction";
+    g_last_pid = p->pid;
+    g_last_code = m.code;
+    g_last_channel = m.channel;
+    g_last_handle = m.handle;
+    g_last_reply = reply ? 1 : 0;
+    g_last_dsize = size_t(m.data_size);
+    g_last_osize = size_t(m.offsets_size);
+    g_last_esize = size_t(m.extra_size);
     size_t dsize = size_t(m.data_size), osize = size_t(m.offsets_size);
     size_t esize = size_t(m.extra_size);
     if (dsize > kMaxMsg || osize > kMaxMsg || esize > kMaxMsg ||
@@ -1539,9 +1574,15 @@ int main(int argc, char** argv) {
         }
     }
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGSEGV, fatal_signal);
-    signal(SIGABRT, fatal_signal);
-    signal(SIGBUS, fatal_signal);
+    {
+        struct sigaction sa{};
+        sa.sa_sigaction = fatal_signal;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGABRT, &sa, nullptr);
+        sigaction(SIGBUS, &sa, nullptr);
+    }
     signal(SIGUSR1, [](int) { g_dump = 1; });
     setvbuf(stderr, nullptr, _IOLBF, 0);
 

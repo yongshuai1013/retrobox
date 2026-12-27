@@ -115,6 +115,7 @@ struct gi_sess {
     dev_t dev_guest, dev_feed;      /* кто такие концы: номер мог уйти другому файлу */
     ino_t ino_guest, ino_feed;
     unsigned serial;                /* номер сеанса в образе процесса, не повторяется */
+    int kind;                       /* RetroBox: -1 合併, 0 純觸控, 1 純鍵盤（1.6 以前拆裝置） */
     unsigned conns;                 /* сколько раз подключался к стенду */
     char who[16];                   /* поток гостя, открывший устройство (уже очищенный) */
 };
@@ -497,8 +498,30 @@ static inline void *gi_pump(void *arg)
         have += (size_t)n;
         size_t whole = have - have % GI_EVSZ;
         if (whole) {
-            gi_log("pump forward to guest", s, buf, whole);
-            if (gi_write_all(feed, buf, whole) < 0) {
+            /* RetroBox 1.1 分流（diag 20261227-1803）：拆兩裝置後
+             * host input 仍廣播給兩個 pump，觸控幀進 guest-keys、
+             * 按鍵幀進 guest-touch，收到不屬於自己的事件類型。
+             * kind=0 只放 EV_ABS/EV_SYN/BTN_TOUCH，kind=1 只放
+             * EV_KEY（除 BTN_TOUCH）/EV_SYN，kind=-1 合併全放。 */
+            uint8_t out[GI_EVSZ * 64];
+            size_t olen = 0;
+            for (size_t o = 0; o + GI_EVSZ <= whole; o += GI_EVSZ) {
+                const uint8_t *e = buf + o + (GI_EVSZ == 24 ? 16 : 8);
+                unsigned type = e[0] | (e[1] << 8);
+                unsigned code = e[2] | (e[3] << 8);
+                int keep = s->kind < 0 ||
+                    (s->kind == 0 && (type == 3 /* EV_ABS */ ||
+                                      type == 0 /* EV_SYN */ ||
+                                      (type == 1 && code == 0x14a))) ||
+                    (s->kind == 1 && (type == 0 ||
+                                      (type == 1 && code != 0x14a)));
+                if (keep) {
+                    memcpy(out + olen, buf + o, GI_EVSZ);
+                    olen += GI_EVSZ;
+                }
+            }
+            gi_log("pump forward to guest", s, out, olen);
+            if (olen && gi_write_all(feed, out, olen) < 0) {
                 break;              /* гость закрыл устройство */
             }
             pending_unread = 1;
@@ -543,7 +566,7 @@ static inline int gi_spawn(struct gi_sess *s)
 }
 
 /* Открыть сеанс: 0 и гостевой конец в *fd, или −1 и errno. */
-static inline int gi_open(int *fd)
+static inline int gi_open_kind(int *fd, int kind)
 {
     int sv[2];
     struct stat a, b;
@@ -593,6 +616,7 @@ static inline int gi_open(int *fd)
         s->dev_feed = b.st_dev;
         s->ino_feed = b.st_ino;
         s->serial = ++g_gi_serial;
+        s->kind = kind;
         gi_clean_name(s->who, sizeof s->who, name);
         __atomic_add_fetch(&g_gi_used, 1, __ATOMIC_RELEASE);
     }
@@ -615,6 +639,11 @@ static inline int gi_open(int *fd)
     }
     *fd = sv[0];
     return 0;
+}
+
+static inline int gi_open(int *fd)
+{
+    return gi_open_kind(fd, -1);
 }
 
 /*
