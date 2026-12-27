@@ -5257,6 +5257,83 @@ static const int rb_trapped[] = {
 #ifdef __NR_fremovexattr
     __NR_fremovexattr,
 #endif
+    /* 宿主 app seccomp 直接殺（SECCOMP_RET_KILL，SIGSYS 無 handler、
+     * 無死因行）的 syscall 家族：客體 init 呼叫不在 trap 名單的這類
+     * syscall，整行程被殺、只剩 159（diag 20261227-1655：16 服務
+     * 走到 audioserver、init 結束 159，init.out 無 SIGSYS 死因行，
+     * host-pc handler 的 _exit(70) 也沒發生，證明沒進 handler）。
+     * 納入 trap 後 handler 預設回 -ENOSYS 並入誌 nr/pc，下一場
+     * 直接判是哪支，也不再整台死。 */
+#ifdef __NR_io_setup
+    __NR_io_setup, __NR_io_destroy, __NR_io_submit, __NR_io_cancel,
+    __NR_io_getevents,
+#endif
+#ifdef __NR_add_key
+    __NR_add_key, __NR_request_key, __NR_keyctl,
+#endif
+#ifdef __NR_init_module
+    __NR_init_module, __NR_delete_module,
+#endif
+#ifdef __NR_finit_module
+    __NR_finit_module,
+#endif
+#ifdef __NR_kexec_load
+    __NR_kexec_load,
+#endif
+#ifdef __NR_kexec_file_load
+    __NR_kexec_file_load,
+#endif
+#ifdef __NR_swapon
+    __NR_swapon, __NR_swapoff,
+#endif
+#ifdef __NR_quotactl
+    __NR_quotactl,
+#endif
+#ifdef __NR_perf_event_open
+    __NR_perf_event_open,
+#endif
+#ifdef __NR_bpf
+    __NR_bpf,
+#endif
+#ifdef __NR_ptrace
+    __NR_ptrace,
+#endif
+#ifdef __NR_process_vm_readv
+    __NR_process_vm_readv, __NR_process_vm_writev,
+#endif
+#ifdef __NR_move_pages
+    __NR_move_pages, __NR_migrate_pages,
+#endif
+#ifdef __NR_mbind
+    __NR_mbind, __NR_get_mempolicy, __NR_set_mempolicy,
+#endif
+#ifdef __NR_userfaultfd
+    __NR_userfaultfd,
+#endif
+#ifdef __NR_fanotify_init
+    __NR_fanotify_init,
+#endif
+#ifdef __NR_name_to_handle_at
+    __NR_name_to_handle_at, __NR_open_by_handle_at,
+#endif
+#ifdef __NR_acct
+    __NR_acct,
+#endif
+#ifdef __NR_settimeofday
+    __NR_settimeofday,
+#endif
+#ifdef __NR_adjtimex
+    __NR_adjtimex,
+#endif
+#ifdef __NR_clock_settime
+    __NR_clock_settime,
+#endif
+#ifdef __NR_sethostname
+    __NR_sethostname, __NR_setdomainname,
+#endif
+#ifdef __NR_lookup_dcookie
+    __NR_lookup_dcookie,
+#endif
     /* virtualised altstack/tid_addr + early-init passthroughs */
 #ifdef __NR_sigaltstack
     __NR_sigaltstack,

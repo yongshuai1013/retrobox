@@ -7,3 +7,16 @@ include android-2.3
 vendor = samsung
 name = Samsung 2.3（Gingerbread）
 sdk = 9-10
+
+[init]
+# Galaxy S 的 tvout 服務定義在 init.herring.rc，ro.hardware=retrobox
+# 時 init 不 import 它，SurfaceFlinger readyToRun 無限等 tvout 服務
+# （diag 20261227-1700：Waiting for service tvout 反覆刷、卡開機中）。
+# 照原廠形狀補定義（service tvout /system/bin/tvoutserver、user system、
+# group graphics）；同名原廠定義會被 definedServices 自動移除，不重複。
+init += <<END
+
+service tvout /system/bin/tvoutserver
+    user system
+    group graphics
+END

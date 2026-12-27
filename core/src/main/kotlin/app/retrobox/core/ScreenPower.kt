@@ -22,6 +22,8 @@ class ScreenPower(
     private val fifo: Boolean = true,
     /** 1.1 以前 SF 用改名前的 /sys/android_power/wait_for_fb_*。 */
     private val legacy: Boolean = false,
+    /** 量測入誌檔（run/input.log，diag 打包）；null 不寫。 */
+    private val logFile: File? = null,
 ) : Closeable {
     private val events = File(tree, "dev/log/events")
     private var sleep: RandomAccessFile? = null
@@ -69,14 +71,26 @@ class ScreenPower(
                 it.seek(start)
                 it.readFully(data)
             }
-            lastState(data)?.let { on = it }
+            lastState(data)?.let {
+                if (it != on) log("power_screen_state on=$it")
+                on = it
+            }
             pos = len
         }
         if (on != delivered) {
             (if (on) wake else sleep)?.write('0'.code)
             (if (on) legacyWake else legacySleep)?.write('0'.code)
+            // 1.1 量測（diag 20261227-1656：wake 修法後仍全死，
+            // diag 看不到 wake 有沒有寫、客體螢幕狀態是 on 還是
+            // off）：寫入與客體事件都入誌，下一場直接判。
+            log("write ${if (on) "wake" else "sleep"} legacy=$legacy fifo=$fifo")
             delivered = on
         }
+    }
+
+    private fun log(msg: String) {
+        val f = logFile ?: return
+        runCatching { f.appendText("screen ${System.currentTimeMillis()} $msg\n") }
     }
 
     override fun close() {

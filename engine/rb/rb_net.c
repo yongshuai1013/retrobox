@@ -374,8 +374,11 @@ bool rb_hci_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
 
     if (owns(&transport_fds, fd)) {
         /* 假傳輸是 socketpair，不是 tty／SMD：vendor lib 開 UART 後的
-         * termios、modem 線、時鐘 ioctl 一律回成功（查詢類填 0），
-         * 不然它在 USERIAL_OPEN 就判定硬體不存在。 */
+         * termios、modem 線、時鐘 ioctl 一律回成功，不然它在
+         * USERIAL_OPEN 就判定硬體不存在。ioctl 一併入誌：TI bts 在
+         * 0xff36（改 baudrate）後 abort（diag 20261227-1657），
+         * 下一場看它 abort 前最後一支 ioctl 是哪支。 */
+        rb_hci_log("[rb-hci] ioctl fd=%d cmd=0x%x", fd, cmd);
         *ret = 0;
         if (cmd == 0x5401) {            /* TCGETS：kernel termios 36 位元組 */
             uint8_t *t = lock_user(VERIFY_WRITE, arg, 36, 0);
@@ -383,7 +386,12 @@ bool rb_hci_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
             if (!t) {
                 *ret = -TARGET_EFAULT;
             } else {
+                /* 不能回全零：c_cflag=0 是 B0（掛斷），bts 改
+                 * baudrate 時 tcgetattr 讀到 B0 再 tcsetattr 回去
+                 * 形狀不對。回 B115200|CS8|CREAD|CLOCAL 的正常
+                 * UART 形狀（asm-generic termbits）。 */
                 memset(t, 0, 36);
+                stl_le_p(t + 8, 0x1002 | 0x30 | 0x80 | 0x800);
                 unlock_user(t, arg, 36);
             }
         } else if (cmd == 0x5415 || cmd == 0x541B) { /* TIOCMGET／FIONREAD */
@@ -754,8 +762,19 @@ static void *hci_thread(void *arg)
         if (total > 0 && have >= total) {
             bool ok;
             if (hdr != 0) {
-                rb_hci_log("[rb-hci] cmd opcode=0x%04x req_len=%d",
-                        opcode, req_len);
+                /* req 位元組一併入誌：TI vendor 指令（0xfe37
+                 * Start_VS_Lock、0xff36 Update_Uart_Baudrate）回應
+                 * 照 TI 文件是 status-only（diag 20261227-1657 已回
+                 * status-only 仍 abort），下一場要看它寫的版本/
+                 * baudrate 值與 abort 前最後一支 ioctl。 */
+                char hex[3 * 16 + 1];
+                int i, m = req_len < 16 ? req_len : 16;
+                for (i = 0; i < m; i++) {
+                    snprintf(hex + i * 3, 4, "%02x ", req[i]);
+                }
+                hex[m * 3] = 0;
+                rb_hci_log("[rb-hci] cmd opcode=0x%04x req_len=%d req=%s",
+                        opcode, req_len, hex);
             }
             ok = hdr == 0 ||
                       hci_handle_cmd(c, opcode, req, req_len);

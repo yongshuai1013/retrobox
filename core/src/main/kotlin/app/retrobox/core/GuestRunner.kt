@@ -132,12 +132,20 @@ class GuestRunner(
         // 螢幕狀態追蹤全版本都開（覆蓋層與點按喚醒靠它）；具名管道只有
         // screenWait 的版本建，4.2+ 只追蹤、不寫管道（見 ScreenPower）。
         if (!config.recoveryMode) screen =
-            ScreenPower(paths.tree, profile.screenWait, legacy = info.sdk <= 3).also { it.open() }
+            ScreenPower(
+                paths.tree, profile.screenWait, legacy = info.sdk <= 3,
+                // 1.1 量測入誌：wake/sleep 寫入與客體 power_screen_state
+                // 進 run/input.log（diag 打包），判螢幕狀態同步那格。
+                logFile = if (info.sdk <= 4) File(paths.run, "input.log") else null,
+            ).also { it.open() }
         if (!config.recoveryMode) {
             startGpu()
             Gpu.install(File(paths.tree, "system"), if (gpuName != null) config.gpu?.guestLibs else null, info.is64Bit, info.sdk)
             if (profile.softwareKeystore) {
                 KeystoreHal.install(paths.tree, sys, config.guestLibs, info.abi)
+            }
+            if (profile.softwareSensors) {
+                SensorsHal.install(paths.tree, sys, config.guestLibs, info.abi)
             }
             startRadio()
         }

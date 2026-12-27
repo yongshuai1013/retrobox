@@ -72,3 +72,9 @@ system/etc/rb-supplicant.sh <<END
 # ctl.stop 真停（init.svc=stopped）、ctl.start 再起。
 exec /system/bin/sleep 3600
 END
+
+[system]
+# 原廠 sensors.bahamas.so 被 keep-hal 清掉，SensorService 載不到模組、
+# system_server signal 11 重拉、開機重播動畫（diag 20261227-1657）。
+# 裝自家假 sensors HAL（sensors.retrobox.so，見 SensorsHal）。
+sensors-software = true

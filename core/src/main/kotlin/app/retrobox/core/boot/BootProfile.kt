@@ -69,6 +69,14 @@ class BootProfile private constructor(
      * 永遠不註冊。見 KeystoreHal。
      */
     val softwareKeystore: Boolean get() = flag("system.keystore-software")
+
+    /**
+     * 裝自家假 sensors HAL（`sensors.retrobox.so`，Donut 世代介面）。
+     * HTC 1.6 原廠 sensors.bahamas.so 被 keep-hal 清掉，SensorService
+     * 載不到模組、system_server signal 11 重拉（diag 20261227-1657）。
+     * 見 SensorsHal。
+     */
+    val softwareSensors: Boolean get() = flag("system.sensors-software")
     val deletePaths: List<String> get() = list("system.delete")
     val launcher2d: Boolean get() = flag("system.launcher-2d")
     val staticWallpaper: Boolean get() = flag("system.static-wallpaper")

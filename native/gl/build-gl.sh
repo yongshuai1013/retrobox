@@ -88,6 +88,14 @@ $CC -O2 -fPIC -shared -Wall \
     -Wl,-z,max-page-size=4096 -Wl,-soname,keystore.retrobox.so \
     -o "$OUT/keystore.retrobox.so" \
     "$PROJ/native/keystore/keystore_retrobox.c" "$O/libcrypto.so"
+# 假 sensors HAL（HTC 1.6 用，見 native/sensors/）：原廠
+# sensors.bahamas.so 被 keep-hal 清掉後 SensorService 載不到模組，
+# system_server signal 11 重拉。只用舊 bionic 符號。
+$CC -O2 -fPIC -shared -Wall \
+    -Wl,--hash-style=sysv -Wl,--no-undefined \
+    -Wl,-z,max-page-size=4096 -Wl,-soname,sensors.retrobox.so \
+    -o "$OUT/sensors.retrobox.so" \
+    "$PROJ/native/sensors/sensors_retrobox.c"
 # Symbol gate: guest libs are built against android-21 headers but run
 # on 2.3/4.4.  signal/sigemptyset & friends are only exported from
 # API 21 (header-inline before), and fortify __*_chk from API 17;
