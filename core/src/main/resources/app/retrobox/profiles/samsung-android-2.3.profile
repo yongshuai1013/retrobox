@@ -92,7 +92,7 @@ service dbus /system/bin/dbus-daemon --system --nofork
     user bluetooth
     group bluetooth net_bt_admin
 
-service btld /system/bin/sleep 2000000000
+service btld /system/bin/sh /system/etc/rb-bt-stub.sh
     user root
     group bluetooth net_bt_admin
     disabled

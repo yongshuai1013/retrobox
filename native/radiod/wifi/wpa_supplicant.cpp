@@ -282,11 +282,16 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
         return "OK\n";
     }
     if (verb == "SCAN_RESULTS") {
+        // 完整行：BSSID 必須是完整 17 字元 MAC，宿主回報形狀
+        // 不完整就退回預設假 BSSID，不讓 Samsung 解析器拿到截斷行。
+        std::string bssid = r_.host.bssid.size() == 17 ? r_.host.bssid : "02:00:5e:20:00:01";
         std::string s = "bssid / frequency / signal level / flags / ssid\n";
         if (r_.host.online && driver_) {
             char line[256];
-            snprintf(line, sizeof line, "%s\t%d\t%d\t[ESS]\t%s\n", r_.host.bssid.c_str(), r_.host.freq,
-                     r_.host.rssi, clean(r_.host.ssid).c_str());
+            snprintf(line, sizeof line, "%s\t%d\t%d\t[ESS]\t%s\n", bssid.c_str(),
+                     r_.host.freq > 0 ? r_.host.freq : 2412,
+                     r_.host.rssi != 0 ? r_.host.rssi : -50,
+                     clean(r_.host.ssid).c_str());
             s += line;
         }
         return s;
