@@ -61,7 +61,7 @@ object Tweaks {
             if (launcher?.isFile == true) ZipSwap.swap(launcher, LAUNCHER_3D, LAUNCHER_2D)
         }
         if (profile.staticWallpaper) staticWallpaper(tree, sys, info)
-        for (rc in rcFiles(tree, sys)) rewriteRc(rc, profile)
+        for (rc in rcFiles(tree, sys)) rewriteRc(tree, rc, profile)
         File(tree, "init.retrobox.rc").writeText(profile.initRc)
         for ((path, content) in profile.files) {
             // 種子檔的父路徑若是 ramdisk 留下的 symlink（Samsung
@@ -216,7 +216,7 @@ object Tweaks {
     }
 
     /** 套用 `[init]` 的 disable／remove／rewrite。改過的檔案再套一次不會有變化。 */
-    private fun rewriteRc(rc: File, profile: BootProfile) {
+    private fun rewriteRc(tree: File, rc: File, profile: BootProfile) {
         val remove = profile.removeServices.toSet()
         val disable = profile.disableServices.toSet()
         val rewrites = profile.rewrites
@@ -240,7 +240,23 @@ object Tweaks {
             }
         }
         val text = out.joinToString("\n").trimEnd('\n') + "\n"
-        if (text != lines.joinToString("\n")) rc.writeText(text)
+        if (text != lines.joinToString("\n")) {
+            // 首次改寫前留原廠備份給診斷包 guest-rc/original/
+            // （評估匯入原廠 rc 要看真全文）。已有 # RetroBox:
+            // 標記代表舊版已改過、原稿已失，不冒充備份。
+            val original = lines.joinToString("\n")
+            if (!original.contains("# RetroBox:")) {
+                runCatching {
+                    val rel = rc.relativeTo(tree).path
+                    val backup = File(tree, "data/rb-rc-original/$rel")
+                    if (!backup.exists()) {
+                        backup.parentFile?.mkdirs()
+                        backup.writeText(original)
+                    }
+                }
+            }
+            rc.writeText(text)
+        }
     }
 
     /** 從第 [start] 行開始的 service 區塊裡有沒有 [option]。 */

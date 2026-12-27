@@ -2,6 +2,7 @@ package app.retrobox.core
 
 import java.io.File
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -114,6 +115,88 @@ object Diagnostics {
                     append('\n')
                 }
             }.toByteArray())
+            // 原廠 rc 全文（評估匯入 init.<hardware>.rc 用）：根目錄
+            // 全部 *.rc＋etc/init 分散的服務定義。init.retrobox.rc 是
+            // 開機時 profile 生成覆寫的版本，標 host-generated；其餘
+            // 是原廠檔，但可能已被 Tweaks rewrite（disable/remove/
+            // rewrite 原地套用、冪等），改前備份在
+            // data/rb-rc-original/（Tweaks 首次改寫前留存，舊客體
+            // 已改過的沒有備份，清單以 # RetroBox: 標記行數註明）。
+            // 上限：單檔 512KB、總量 4MB，超過截斷並在清單註明，
+            // sha256 是實際打包內容的雜湊。
+            run {
+                val perFile = 512 * 1024
+                var budget = 4 * 1024 * 1024
+                val manifest = StringBuilder()
+                manifest.append("# guest-rc 清單：path size sha256 origin rewritten-markers truncated\n")
+                manifest.append("# origin: host-generated=宿主 profile 生成；original=原廠（可能已 rewrite）；original-backup=Tweaks 改寫前備份\n")
+                val treeCanon = runCatching { paths.tree.canonicalPath }.getOrNull()
+                fun collect(relDir: String, origin: String) {
+                    val dir = if (relDir.isEmpty()) paths.tree else File(paths.tree, relDir)
+                    val files = dir.listFiles()
+                        ?.filter { it.name.endsWith(".rc") }
+                        ?.sortedBy { it.name } ?: return
+                    for (f in files) {
+                        val rel = if (relDir.isEmpty()) f.name else "$relDir/${f.name}"
+                        val inside = treeCanon != null && runCatching {
+                            f.canonicalPath.startsWith(treeCanon)
+                        }.getOrDefault(false)
+                        if (!inside || !f.isFile) {
+                            manifest.append(rel).append(" - - ").append(origin)
+                                .append(" - skipped(symlink-or-not-regular)\n")
+                            continue
+                        }
+                        val limit = minOf(perFile, budget)
+                        if (limit <= 0) {
+                            manifest.append(rel).append(' ').append(f.length())
+                                .append(" - ").append(origin)
+                                .append(" - skipped(total-cap)\n")
+                            continue
+                        }
+                        val data = f.inputStream().use { it.readNBytesCompat(limit) }
+                        budget -= data.size
+                        val truncated = f.length() > data.size
+                        val sha = MessageDigest.getInstance("SHA-256").digest(data)
+                            .joinToString("") { "%02x".format(it) }
+                        val markers = String(data, Charsets.UTF_8)
+                            .split('\n').count { it.trimStart().startsWith("# RetroBox:") }
+                        val o = if (rel == "init.retrobox.rc") "host-generated" else origin
+                        put("guest-rc/$rel", data)
+                        manifest.append(rel).append(' ').append(f.length()).append(' ')
+                            .append(sha).append(' ').append(o).append(' ')
+                            .append(markers).append(' ')
+                            .append(if (truncated) "truncated-to-${data.size}" else "no")
+                            .append('\n')
+                    }
+                }
+                collect("", "original")
+                collect("system/etc/init", "original")
+                collect("vendor/etc/init", "original")
+                collect("system/vendor/etc/init", "original")
+                // Tweaks 改寫前備份（鏡像相對路徑，存在才收）
+                val backupRoot = File(paths.tree, "data/rb-rc-original")
+                if (backupRoot.isDirectory) {
+                    backupRoot.walkTopDown()
+                        .filter { it.isFile && it.name.endsWith(".rc") }
+                        .sortedBy { it.path }
+                        .forEach { f ->
+                            val rel = f.relativeTo(backupRoot).path
+                            val limit = minOf(perFile, budget)
+                            if (limit <= 0) return@forEach
+                            val data = f.inputStream().use { it.readNBytesCompat(limit) }
+                            budget -= data.size
+                            val sha = MessageDigest.getInstance("SHA-256").digest(data)
+                                .joinToString("") { "%02x".format(it) }
+                            put("guest-rc/original/$rel", data)
+                            manifest.append("original/").append(rel).append(' ')
+                                .append(f.length()).append(' ').append(sha)
+                                .append(" original-backup 0 ")
+                                .append(if (f.length() > data.size) "truncated" else "no")
+                                .append('\n')
+                        }
+                }
+                put("guest-rc/MANIFEST.txt", manifest.toString().toByteArray())
+            }
             // 假 sensors HAL 量測（HTC 1.6 按編輯重啟那格）：
             // activate/setDelay/poll 走到哪一支，diag 直接判。
             val sensorsLog = File(paths.tree, "data/rb-sensors.log")
@@ -212,6 +295,17 @@ object Diagnostics {
                 put("recovery/logcat-$name.txt", text.toString().toByteArray())
             }
         }
+    }
+
+    private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
+        val buf = ByteArray(limit)
+        var n = 0
+        while (n < limit) {
+            val r = read(buf, n, limit - n)
+            if (r < 0) break
+            n += r
+        }
+        return buf.copyOf(n)
     }
 
     private fun tail(f: File, limit: Int = 2 shl 20): ByteArray {
