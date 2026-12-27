@@ -66,7 +66,7 @@ END
 | `[wifi]` | `mode` | `wpa_supplicant` 或 `none` |
 | | `socket` | radiod 監聽的 `/dev/socket/<名稱>` |
 | | `init` | Wi-Fi 相關的 init 內容 |
-| `[telephony]` | `ril` | RIL 協定版本（3、5、6、7） |
+| `[telephony]` | `ril` | RIL 協定版本（2＝Donut 以前、3、5、6、7） |
 | | `plmn` | 測試 SIM 的 MCC+MNC（預設 `00101`） |
 | | `apn` | 加進 `apns-conf.xml` 的 APN |
 | | `init` | 行動網路相關的 init 內容 |

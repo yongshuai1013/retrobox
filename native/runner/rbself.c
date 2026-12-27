@@ -1269,6 +1269,16 @@ static int rb_fake_content(const char *ag, char *buf, size_t cap)
              !strcmp(ag, "/sys/fs/selinux/mls") ||
              !strcmp(ag, "/sys/fs/selinux/deny_unknown"))
         c = "0\n";
+    else if (!strcmp(ag, "/proc/sys/kernel/kptr_restrict"))
+        /* 8.0 init set_kptr_restrict: read first, panic
+         * ("Security failure") if unreadable or below adequate.
+         * Report 2 (adequate) so it neither writes nor panics;
+         * Build #39 died here after coldboot was fixed. */
+        c = "2\n";
+    else if (!strcmp(ag, "/proc/sys/kernel/sysrq") ||
+             !strcmp(ag, "/proc/1/oom_score_adj"))
+        /* early-init write_file targets; memfd eats the write. */
+        c = "0\n";
     else if (!strcmp(ag, "/proc/sys/vm/overcommit_memory"))
         /* Android init writes 1 (always overcommit) here at boot; the
          * guest has no host /proc to write to, so report the value it
@@ -1309,7 +1319,13 @@ static int rb_is_fake_path(const char *ag)
  * The guest path is already the host path for these two. */
 static int rb_is_host_random(const char *ag)
 {
-    return ag && (!strcmp(ag, "/dev/urandom") || !strcmp(ag, "/dev/random"));
+    return ag && (!strcmp(ag, "/dev/urandom") || !strcmp(ag, "/dev/random") ||
+                  !strcmp(ag, "/dev/hw_random"));
+}
+/* Host path for a host-random guest path (hw_random has no host node). */
+static const char *rb_host_random_path(const char *ag)
+{
+    return !strcmp(ag, "/dev/hw_random") ? "/dev/urandom" : ag;
 }
 
 /* /dev/__properties__ and every per-context name under it map to the
@@ -2500,7 +2516,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             break;
         }
         if (rb_is_host_random(ag)) {
-            res = HOST_CALL(__NR_openat, AT_FDCWD, (long)ag, flags, r[3], 0, 0);
+            res = HOST_CALL(__NR_openat, AT_FDCWD,
+                            (long)rb_host_random_path(ag),
+                            flags, r[3], 0, 0);
             if (res >= 0 && res < 4096) rb_fd_kind[res] = FD_NONE;
             break;
         }
@@ -2604,7 +2622,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 int flen = rb_fake_content(ag, fbuf, sizeof(fbuf));
                 res = rb_fake_fd(fbuf, flen > 0 ? (size_t)flen : 0);
             } else if (rb_is_host_random(ag)) {
-                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)ag,
+                res = HOST_CALL(__NR_openat, AT_FDCWD, (long)rb_host_random_path(ag),
                                 (long)how->flags, (long)how->mode, 0, 0);
             } else if (rb_is_props_path(ag)) {
                 char pbuf[PATH_MAX_RB];
@@ -2645,7 +2663,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 st->st_size = (off_t)sizeof(fbuf) - 1;
             res = 0;
         } else if (rb_is_host_random(ag)) {
-            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)ag, r[2], r[3], 0, 0);
+            res = HOST_CALL(__NR_newfstatat, AT_FDCWD, (long)rb_host_random_path(ag), r[2], r[3], 0, 0);
         } else if (rb_is_props_path(ag)) {
             host = rb_props_host_for(ag, hpath, sizeof(hpath));
             rb_props_ensure_path(host);
@@ -2690,7 +2708,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 *(long long *)(sx + 40) = (long long)sizeof(fbuf) - 1;
             res = 0;
         } else if (rb_is_host_random(ag)) {
-            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)ag, r[2], r[3], r[4], 0);
+            res = HOST_CALL(__NR_statx, AT_FDCWD, (long)rb_host_random_path(ag), r[2], r[3], r[4], 0);
         } else if (rb_is_props_path(ag)) {
             host = rb_props_host_for(ag, hpath, sizeof(hpath));
             rb_props_ensure_path(host);
@@ -2734,7 +2752,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (ag && rb_is_fake_path(ag))
             res = 0;
         else if (rb_is_host_random(ag))
-            res = HOST_CALL(nr, AT_FDCWD, (long)ag, r[2], r[3], 0, 0);
+            res = HOST_CALL(nr, AT_FDCWD, (long)rb_host_random_path(ag), r[2], r[3], 0, 0);
         else if (rb_is_props_path(ag)) {
             const char *phost = rb_props_host_for(ag, hpath, sizeof(hpath));
             rb_props_ensure_path(phost);

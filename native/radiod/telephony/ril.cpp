@@ -250,7 +250,7 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
                 if (!on) setData(false);
                 unsolicited(UNSOL_RADIO_STATE_CHANGED, Parcel().i32(radioState()));
                 if (on) {
-                    unsolicited(UNSOL_SIM_STATUS_CHANGED);
+                    if (format_->unsolSimStatus()) unsolicited(UNSOL_SIM_STATUS_CHANGED);
                     Parcel strength;
                     format_->signalStrength(strength, online_);
                     unsolicited(UNSOL_SIGNAL_STRENGTH, strength);

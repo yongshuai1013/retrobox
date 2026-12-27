@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// RIL v3（Android 1.x–2.3）的回覆格式。
+// RIL v3（Android 1.6–2.3）的回覆格式；Donut 以前舊格式在檔尾。
 #include "ril_v3.h"
 
 namespace rb {
@@ -35,6 +35,13 @@ void RilV3::dataCallList(Parcel& out, bool connected, const std::string& apn) co
 
 void RilV3::dataCallChanged(Parcel& out, bool) const { out.i32(0); }
 
+void RilV2::simStatus(Parcel& out) const { out.ints({2}); }  // RIL_SIM_READY
+
+void RilV2::signalStrength(Parcel& out, bool registered) const {
+    out.ints({registered ? 20 : 0, 99, -1, -1, -1, -1, -1});
+}
+
+std::unique_ptr<RilFormat> makeRilV2() { return std::make_unique<RilV2>(); }
 std::unique_ptr<RilFormat> makeRilV3() { return std::make_unique<RilV3>(); }
 
 }  // namespace rb

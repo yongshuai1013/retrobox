@@ -4,7 +4,7 @@ package app.retrobox.core.boot
 object BootProfiles {
     /** 版本檔；共用片段由版本檔 include。新增版本時在這裡加上檔名。 */
     private val VERSIONS = listOf(
-        "android-1.x", "android-2.0-2.2", "android-2.3", "android-3.x", "android-4.0", "android-4.1",
+        "android-1.0-1.5", "android-1.x", "android-2.0-2.2", "android-2.3", "android-3.x", "android-4.0", "android-4.1",
         "android-4.2", "android-4.3-4.4", "android-5.x", "android-6.0", "android-7.x", "android-8.0",
     )
 
