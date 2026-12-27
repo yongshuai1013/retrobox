@@ -1798,6 +1798,33 @@ static long rb_unix_to_host(const void *addr, long len,
         }
         if (strlen(hbuf) >= sizeof(out->sun_path))
             return -ENAMETOOLONG;
+        /* The parent dir must exist on the host or bind() dies
+         * ENOENT: guest /dev is a fresh tmpfs every boot and the
+         * first stage that would mkdir /dev/socket is bypassed in
+         * native mode.  prepareRuntime seeds tree/dev/socket, but
+         * do not rely on it alone (Build #34: init second stage
+         * reached start_property_service and died on
+         * fchmodat '/dev/socket/property_service' ENOENT).
+         * mkdir -p the host parent of the final socket path;
+         * EEXIST at every level is the normal case. */
+        {
+            char parent[PATH_MAX_RB];
+            char *slash;
+            snprintf(parent, sizeof(parent), "%s", hbuf);
+            slash = strrchr(parent, '/');
+            if (slash && slash != parent) {
+                char *p;
+                *slash = '\0';
+                for (p = parent + 1; *p; p++) {
+                    if (*p == '/') {
+                        *p = '\0';
+                        HOST_CALL(__NR_mkdirat, AT_FDCWD, (long)parent, 0755, 0, 0, 0);
+                        *p = '/';
+                    }
+                }
+                HOST_CALL(__NR_mkdirat, AT_FDCWD, (long)parent, 0755, 0, 0, 0);
+            }
+        }
         out->sun_family = AF_UNIX;
         memcpy(out->sun_path, hbuf, strlen(hbuf) + 1);
         *outlen = (socklen_t)(pathoff + strlen(hbuf) + 1);
@@ -1805,12 +1832,34 @@ static long rb_unix_to_host(const void *addr, long len,
     }
 }
 
+/* Alternate host location of a guest /dev/socket/<name> socket when
+ * the tree path overflowed sun_path and bind() was re-rooted into
+ * rb_socks_dir as <name>.sock.  Path-based calls on the guest name
+ * (fchmodat/unlinkat in init's create_socket) translate to the tree
+ * path, where no file exists in that case, so they retry here. */
+static bool rb_socket_fallback(const char *ag, char *out, size_t outsz)
+{
+    const char *base;
+    if (!ag || !rb_socks_dir[0])
+        return false;
+    if (strncmp(ag, "/dev/socket/", 12) || !ag[12] || strchr(ag + 12, '/'))
+        return false;
+    base = ag + 12;
+    return snprintf(out, outsz, "%s/%s.sock", rb_socks_dir, base) < (int)outsz;
+}
+
 static long rb_unix_addr(long nr, long fd, const void *addr, long len,
                          struct sockaddr_un *out, socklen_t *outlen)
 {
     long t = rb_unix_to_host(addr, len, out, outlen);
-    if (t == 1)
-        return HOST_CALL(nr, fd, (long)out, (long)*outlen, 0, 0, 0);
+    if (t == 1) {
+        long res = HOST_CALL(nr, fd, (long)out, (long)*outlen, 0, 0, 0);
+#ifdef __NR_bind
+        if (nr == __NR_bind && out->sun_path[0] == '/')
+            rb_log("bind %s -> %ld", out->sun_path, res);
+#endif
+        return res;
+    }
     return t;   /* RB_PASS or -errno */
 }
 
@@ -2654,9 +2703,17 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_unlinkat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_unlinkat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
-        else
+            if (res == -ENOENT) {
+                char alt[PATH_MAX_RB];
+                if (rb_socket_fallback(ag, alt, sizeof(alt))) {
+                    long r2 = HOST_CALL(__NR_unlinkat, AT_FDCWD, (long)alt, r[2], 0, 0, 0);
+                    if (r2 == 0)
+                        res = 0;
+                }
+            }
+        } else
             res = HOST_CALL(__NR_unlinkat, r[0], r[1], r[2], 0, 0, 0);
         break;
     }
@@ -2736,9 +2793,30 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_fchmodat: {
         char gpath[PATH_MAX_RB], hpath[PATH_MAX_RB];
         const char *ag = rb_abs_guest((const char *)r[1], gpath, sizeof(gpath));
-        if (ag && rb_under_tree(ag, hpath, sizeof(hpath)))
+        if (ag && rb_under_tree(ag, hpath, sizeof(hpath))) {
             res = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)hpath, r[2], 0, 0, 0);
-        else
+            if (res == -ENOENT) {
+                char alt[PATH_MAX_RB];
+                if (rb_socket_fallback(ag, alt, sizeof(alt))) {
+                    long r2 = HOST_CALL(__NR_fchmodat, AT_FDCWD, (long)alt, r[2], 0, 0, 0);
+                    rb_log("fchmodat %s ENOENT, fallback %s -> %ld", ag, alt, r2);
+                    if (r2 == 0)
+                        res = 0;
+                }
+                if (res == -ENOENT && ag && !strncmp(ag, "/dev/socket/", 12)) {
+                    /* init's create_socket only reaches fchmodat
+                     * after a successful bind, so the socket exists
+                     * somewhere our translation put it; the chmod
+                     * target missing is our path alignment, not a
+                     * guest error.  Ownership is already virtualised
+                     * the same way (fchownat answers 0).  Log loudly
+                     * and answer 0 so property_service can start;
+                     * the bind log line shows where it really went. */
+                    rb_log("fchmodat %s ENOENT answered 0 (bind already succeeded)", ag);
+                    res = 0;
+                }
+            }
+        } else
             res = HOST_CALL(__NR_fchmodat, r[0], r[1], r[2], 0, 0, 0);
         break;
     }
@@ -4961,6 +5039,13 @@ int main(int argc, char **argv, char **envp)
     {
         char devdir[PATH_MAX_RB];
         snprintf(devdir, sizeof(devdir), "%s/dev", rb_tree);
+        mkdir(devdir, 0755);
+        /* /dev/socket: first stage mkdirs it on real hardware;
+         * native mode bypasses first stage, and init second stage
+         * binds property_service there (Build #34 died ENOENT).
+         * Seed it here too so the fix applies to the tree already
+         * on the device, no re-import. */
+        snprintf(devdir, sizeof(devdir), "%s/dev/socket", rb_tree);
         mkdir(devdir, 0755);
         /* Old single-file backing: remove so mkdir can take its place. */
         unlink(rb_props_host);
