@@ -103,6 +103,12 @@
     <string name="host_sms_send">送到客體</string>
     <string name="host_sms_sent">已送出，看客體簡訊通知</string>
     <string name="host_menu_install_apk">安裝 APK</string>
+    <string name="host_menu_import_file">匯入檔案</string>
+    <string name="host_import_copying">匯入到客體 /sdcard/Download… %1$d%%</string>
+    <string name="host_import_copying_mb">匯入到客體 /sdcard/Download… %1$.1f MB</string>
+    <string name="host_import_done">已匯入客體：/sdcard/Download/%1$s</string>
+    <string name="host_import_failed">匯入失敗：%1$s</string>
+    <string name="host_import_cancelled">已取消匯入，沒有複製</string>
     <string name="host_apk_copying">複製到客體… %1$d%%</string>
     <string name="host_apk_copying_mb">複製到客體… %1$.1f MB</string>
     <string name="host_apk_done">%1$s 已放入客體 /data/app。重啟客體後 PackageManager 掃描安裝、桌面才會出現；若與已裝版本簽名不符，系統會拒絕安裝。</string>

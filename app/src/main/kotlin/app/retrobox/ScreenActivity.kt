@@ -181,7 +181,7 @@ class ScreenActivity : Activity() {
 
     private fun finishInstall(message: String) {
         installing = false
-        val ok = message.contains("已即時安裝完成") || message.contains("已放入客體")
+        val ok = message.contains("已即時安裝完成") || message.contains("已放入客體") || message.contains("已匯入客體")
         runOnUiThread {
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             if (ok) {
@@ -246,6 +246,7 @@ class ScreenActivity : Activity() {
         val items = arrayOf(
             getString(R.string.host_menu_sms),
             getString(R.string.host_menu_install_apk),
+            getString(R.string.host_menu_import_file),
             getString(R.string.key_switch),
         )
         AlertDialog.Builder(this)
@@ -254,7 +255,8 @@ class ScreenActivity : Activity() {
                 when (which) {
                     0 -> showSmsDialog()
                     1 -> pickApk()
-                    2 -> showNext()
+                    2 -> pickImportFile()
+                    3 -> showNext()
                 }
             }
             .show()
@@ -307,8 +309,98 @@ class ScreenActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
-        if (requestCode != REQUEST_APK || resultCode != RESULT_OK || uri == null) return
-        installApk(uri)
+        if (resultCode != RESULT_OK || uri == null) return
+        when (requestCode) {
+            REQUEST_APK -> installApk(uri)
+            REQUEST_IMPORT -> importFile(uri)
+        }
+    }
+
+    /** 匯入檔案：選宿主檔案背景複製進客體 /sdcard/Download，
+     *  淺藍線進度同安裝形狀，不擋客體畫面，可取消複製；
+     *  完成提示客體路徑，失敗講原因。同名自動加 (1)(2)。 */
+    private fun pickImportFile() {
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }, REQUEST_IMPORT)
+    }
+
+    private fun importFile(uri: Uri) {
+        if (guest.info == null) {
+            Toast.makeText(this, R.string.no_firmware, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (installing) {
+            Toast.makeText(this, R.string.host_apk_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        installing = true
+        installCancelled = false
+        var name = contentResolver.query(uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { c ->
+                if (c.moveToFirst()) {
+                    val n = if (!c.isNull(0)) c.getString(0) else null
+                    val s = if (!c.isNull(1)) c.getLong(1) else -1L
+                    n to s
+                } else null to -1L
+            } ?: (null to -1L)
+        val total = name.second
+        val rawName = (name.first ?: "imported-file").substringAfterLast('/')
+            .substringAfterLast('\\').trim()
+        val safeName = rawName.ifBlank { "imported-file" }
+        showInstall(getString(R.string.host_import_copying, 0), 0, true)
+        thread(name = "guest-import-file") {
+            var part: File? = null
+            val message = try {
+                val dir = File(guest.paths.sdcard, "Download").apply { mkdirs() }
+                var dest = File(dir, safeName)
+                if (dest.exists()) {
+                    val dot = safeName.lastIndexOf('.')
+                    val base = if (dot > 0) safeName.substring(0, dot) else safeName
+                    val ext = if (dot > 0) safeName.substring(dot) else ""
+                    var i = 1
+                    while (dest.exists()) { dest = File(dir, "$base ($i)$ext"); i++ }
+                }
+                part = File(dir, ".rb-import.part")
+                if (part.exists()) part.delete()
+                var done = 0L
+                var lastPct = -1
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException(getString(R.string.host_apk_open_failed))
+                input.use { ins ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            if (installCancelled)
+                                throw IllegalStateException(getString(R.string.host_import_cancelled))
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                showInstall(
+                                    if (pct >= 0) getString(R.string.host_import_copying, pct)
+                                    else getString(R.string.host_import_copying_mb, done / 1048576.0),
+                                    if (pct >= 0) pct else null, true)
+                            }
+                        }
+                    }
+                }
+                if (!part.renameTo(dest))
+                    throw IllegalStateException(getString(R.string.host_apk_move_failed))
+                part = null
+                getString(R.string.host_import_done, dest.name)
+            } catch (e: Exception) {
+                part?.delete()
+                getString(R.string.host_import_failed, e.message ?: e.javaClass.simpleName)
+            }
+            finishInstall(message)
+        }
     }
 
     private fun installApk(uri: Uri) {
@@ -453,5 +545,6 @@ class ScreenActivity : Activity() {
         const val EXTRA_ID = "guest"
         private const val REQUEST_BLUETOOTH = 1
         private const val REQUEST_APK = 2
+        private const val REQUEST_IMPORT = 3
     }
 }
