@@ -75,6 +75,13 @@ END
 [bluetooth]
 # radiod 連客體真 dbus-daemon 的 /dev/socket/dbus 註冊 org.bluez；
 # dbus 服務若定義在 herring rc 就整格斷。照 AOSP 形狀補定義。
+# btld 同理：原廠定義在 init.herring.rc（ro.hardware=retrobox 不
+# import），Samsung bluedroid 先 setprop soft_onoff=1 起 btld、
+# 等它 running 才往下走；定義不存在就 btld timeout 20/20、
+# bluetoothd 永遠沒起、org.bluez 無人註冊刷屏（diag
+# 20261227-2046）。補 sleep stub＋原廠 soft_onoff 觸發器，
+# btld running 同步寫 /dev/rb/bt 1 讓 radiod 註冊 org.bluez
+# （真 bluetoothd 配假 HCI 不盲做，假 bluez 形狀照舊）。
 init += <<END
 
 on boot
@@ -84,6 +91,24 @@ service dbus /system/bin/dbus-daemon --system --nofork
     socket dbus stream 660 bluetooth bluetooth
     user bluetooth
     group bluetooth net_bt_admin
+
+service btld /system/bin/sleep 2000000000
+    user root
+    group bluetooth net_bt_admin
+    disabled
+    oneshot
+
+on property:service.brcm.bt.soft_onoff=1
+    start btld
+
+on property:service.brcm.bt.soft_onoff=0
+    stop btld
+
+on property:init.svc.btld=running
+    write /dev/rb/bt 1
+
+on property:init.svc.btld=stopped
+    write /dev/rb/bt 0
 END
 
 [telephony]

@@ -122,32 +122,42 @@ class ScreenActivity : Activity() {
      *  pm 階段不定進度＋已等秒數；完成/失敗留在條上講清原因。 */
     private fun installBarView(): LinearLayout {
         val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.rgb(34, 34, 34))
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            visibility = View.GONE
+            setPadding(dp(12), dp(2), dp(12), dp(2))
         }
         installStatus = TextView(this).apply {
             setTextColor(Color.LTGRAY)
-            textSize = 13f
-            maxLines = 2
-        }
-        installProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
+            textSize = 12f
+            maxLines = 1
         }
         installCancel = TextView(this).apply {
             text = "✕"
-            textSize = 16f
+            textSize = 14f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
             contentDescription = getString(android.R.string.cancel)
-            setPadding(dp(10), dp(4), dp(4), dp(4))
+            setPadding(dp(10), dp(2), dp(4), dp(2))
             setOnClickListener { installCancelled = true }
         }
-        bar.addView(installStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.2f))
-        bar.addView(installProgress, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        bar.addView(installCancel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        row.addView(installStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row.addView(installCancel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        // 永帥定形狀：淺藍細線貼在最下面操作列上面，進度走線長。
+        installProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            val lightBlue = android.content.res.ColorStateList.valueOf(Color.rgb(100, 181, 246))
+            progressTintList = lightBlue
+            indeterminateTintList = lightBlue
+            progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(Color.rgb(40, 40, 40))
+        }
+        bar.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        bar.addView(installProgress, LinearLayout.LayoutParams(MATCH_PARENT, dp(3)))
         installBar = bar
         return bar
     }
@@ -156,6 +166,9 @@ class ScreenActivity : Activity() {
         runOnUiThread {
             installBar?.visibility = View.VISIBLE
             installStatus?.text = text
+            val lightBlue = android.content.res.ColorStateList.valueOf(Color.rgb(100, 181, 246))
+            installProgress?.progressTintList = lightBlue
+            installProgress?.indeterminateTintList = lightBlue
             if (pct == null) {
                 installProgress?.isIndeterminate = true
             } else {
@@ -168,14 +181,22 @@ class ScreenActivity : Activity() {
 
     private fun finishInstall(message: String) {
         installing = false
+        val ok = message.contains("已即時安裝完成") || message.contains("已放入客體")
         runOnUiThread {
-            installBar?.visibility = View.VISIBLE
-            installStatus?.text = message
-            installProgress?.isIndeterminate = false
-            installProgress?.progress = 100
-            installCancel?.visibility = View.GONE
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            installBar?.postDelayed({ if (!installing) installBar?.visibility = View.GONE }, 8000)
+            if (ok) {
+                // 完成線消失，不留花樣。
+                installBar?.visibility = View.GONE
+            } else {
+                installBar?.visibility = View.VISIBLE
+                installStatus?.text = message
+                installProgress?.isIndeterminate = false
+                installProgress?.progress = 100
+                installProgress?.progressTintList =
+                    android.content.res.ColorStateList.valueOf(Color.rgb(229, 115, 115))
+                installCancel?.visibility = View.GONE
+                installBar?.postDelayed({ if (!installing) installBar?.visibility = View.GONE }, 8000)
+            }
         }
     }
 

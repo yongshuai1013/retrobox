@@ -129,7 +129,7 @@ private:
         bool enabled = true;
     };
 
-    void onPacket();
+    void onPacket(int fd);
     std::string command(const std::string& cmd, const std::string& from);
     void event(const std::string& text);
     void stateEvent(int state, const std::string& bssid);
@@ -144,6 +144,7 @@ private:
 
     Radio& r_;
     int fd_ = -1;
+    int fd2_ = -1;   /* /data/misc/wifi/<iface> alias (Samsung shape) */
     std::vector<std::string> monitors_;
     std::vector<Network> networks_;
     int nextId_ = 0;

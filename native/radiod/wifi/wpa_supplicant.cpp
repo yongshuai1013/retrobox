@@ -96,21 +96,48 @@ bool Wpa::start() {
         return false;
     }
     chmod(path.c_str(), 0660);
-    r_.loop.watch(fd_, POLLIN, [this](short) { onPacket(); });
+    r_.loop.watch(fd_, POLLIN, [this](short) { onPacket(fd_); });
+    /* Samsung 2.3 的 WifiHW 不連 /dev/socket/wpa_eth0，連
+     * ctrl_interface 目錄下的 /data/misc/wifi/eth0（diag
+     * 20261227-2046：ctrl_conn NULL 刷屏、supplicant died 連帶
+     * WifiStateTracker NPE 重拉 zygote）。同一個假 supplicant
+     * 在該路徑再綁一份 datagram socket，命令/事件形狀相同。 */
+    {
+        std::string dir = r_.cfg.tree + "/data/misc/wifi";
+        std::string alias = dir + "/" + ifaceName(r_.cfg.wpaSocket);
+        mkdir((r_.cfg.tree + "/data").c_str(), 0771);
+        mkdir((r_.cfg.tree + "/data/misc").c_str(), 0771);
+        mkdir(dir.c_str(), 0770);
+        if (alias.size() < sizeof a.sun_path) {
+            sockaddr_un a2{};
+            a2.sun_family = AF_UNIX;
+            strcpy(a2.sun_path, alias.c_str());
+            unlink(alias.c_str());
+            fd2_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (fd2_ >= 0 && bind(fd2_, (sockaddr*)&a2, sizeof a2) == 0) {
+                chmod(alias.c_str(), 0660);
+                r_.loop.watch(fd2_, POLLIN, [this](short) { onPacket(fd2_); });
+                logf("wpa ctrl alias %s", alias.c_str());
+            } else {
+                logf("wpa ctrl alias 綁定失敗 %s：%s", alias.c_str(), strerror(errno));
+                if (fd2_ >= 0) { close(fd2_); fd2_ = -1; }
+            }
+        }
+    }
     return true;
 }
 
-void Wpa::onPacket() {
+void Wpa::onPacket(int fd) {
     char buf[4096];
     sockaddr_un from{};
     socklen_t flen = sizeof from;
-    ssize_t n = recvfrom(fd_, buf, sizeof buf - 1, 0, (sockaddr*)&from, &flen);
+    ssize_t n = recvfrom(fd, buf, sizeof buf - 1, 0, (sockaddr*)&from, &flen);
     if (n <= 0 || flen <= offsetof(sockaddr_un, sun_path)) return;
     std::string client(from.sun_path, strnlen(from.sun_path, flen - offsetof(sockaddr_un, sun_path)));
     std::string cmd(buf, strnlen(buf, n));
     std::string reply = command(cmd, client);
     debugf("wpa %s → %.60s", cmd.c_str(), reply.c_str());
-    if (sendto(fd_, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0)
+    if (sendto(fd, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0)
         logf("回覆 wpa 命令失敗：%s", strerror(errno));
 }
 
