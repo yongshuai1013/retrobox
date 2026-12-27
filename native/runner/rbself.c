@@ -310,7 +310,11 @@ static void __attribute__((used, noreturn)) rb_exec_supervise(long child)
             sigemptyset(&set);
             sigaddset(&set, sig);
             sigprocmask(SIG_UNBLOCK, &set, NULL);
-            HOST_CALL(129 /* kill */, getpid(), sig, 0, 0, 0, 0);
+            /* Raw getpid: libc getpid reads the pid cached in host
+             * TLS, which is still init's (see execve fork below) --
+             * kill(getpid()) would signal init, not this stub. */
+            long self_pid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+            HOST_CALL(129 /* kill */, self_pid, sig, 0, 0, 0, 0);
             HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
         }
         if (w != -EINTR) {
@@ -3211,7 +3215,21 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * — other guest threads are other "processes" only until
          * they exec themselves).  Fork failure falls back to the
          * original in-place load. */
-        long parent_pid = getpid();
+        /* Raw getpid/getppid only here: libc getpid reads the pid
+         * cached in host TLS, and the handler runs on the host TLS
+         * saved at startup -- copied across raw forks, it still
+         * names init, so parent_pid came out as init's pid, the
+         * child's real ppid never matched, and the child exited
+         * 127 while the stub's wait4 got ECHILD (exit 70).  SIGCHLD
+         * to SIG_DFL before the fork for that same wait4: a guest
+         * SIG_IGN/SA_NOCLDWAIT (or a reaping handler) inherited by
+         * the stub would auto-reap the child before wait4 sees it. */
+        long parent_pid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+        struct sigaction chld_sa;
+        memset(&chld_sa, 0, sizeof(chld_sa));
+        chld_sa.sa_handler = SIG_DFL;
+        sigemptyset(&chld_sa.sa_mask);
+        sigaction(SIGCHLD, &chld_sa, NULL);
         long pid = HOST_CALL(220 /* __NR_fork: not exposed by bionic headers on aarch64 */, 0, 0, 0, 0, 0, 0);
         if (pid == 0) {
             /* child: new guest process.  PDEATHSIG SIGKILL ties us to
@@ -3220,7 +3238,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
              * Guest prctl PDEATHSIG is faked in the trap handler so it
              * cannot overwrite this. */
             HOST_CALL(__NR_prctl, 1 /* PR_SET_PDEATHSIG */, SIGKILL, 0, 0, 0, 0);
-            if (getppid() != parent_pid) {
+            if (HOST_CALL(__NR_getppid, 0, 0, 0, 0, 0, 0) != parent_pid) {
                 HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
                 _exit(127);
             }
@@ -3252,7 +3270,8 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             r[1] = (greg_t)(sp + sizeof(uintptr_t));
             r[2] = (greg_t)(sp + sizeof(uintptr_t) + (argc + 1) * sizeof(uintptr_t));
             rb_log("execve %s -> entry %lx (interp %d) [forked pid %d]",
-                   ag, (unsigned long)uc->uc_mcontext.pc, img.has_interp, (int)getpid());
+                   ag, (unsigned long)uc->uc_mcontext.pc, img.has_interp,
+                   (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
             saved_tpidr = 0;   /* fresh program: kernel would give 0 */
             rb_last_tpidr = 0;
             rb_last_tpidr_pid = 0;
@@ -3269,7 +3288,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
              * stack with host TLS; goto done releases the handler
              * stack lock via the trampoline first. */
             rb_log("execve %s forked child pid=%ld; parent pid=%d supervising",
-                   ag, pid, (int)getpid());
+                   ag, pid, (int)parent_pid);
             memset(r, 0, 31 * sizeof(greg_t));
             r[0] = (greg_t)pid;
             uc->uc_mcontext.pc = (greg_t)(uintptr_t)rb_exec_supervise;

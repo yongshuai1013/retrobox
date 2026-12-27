@@ -467,10 +467,16 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
                 }
             } else if (ev == EV_ABS && in_single()) {
                 /* Однопальцевый: EventHub увидит ABS_X/ABS_Y и BTN_TOUCH и
-                 * заведёт SingleTouchInputMapper вместо мультитачевого. */
+                 * заведёт SingleTouchInputMapper вместо мультитачевого.
+                 * RetroBox: ABS_TOOL_WIDTH тоже — KeyInputQueue 1.x грузит
+                 * его как Size (без него в журнале «Size: unknown values»,
+                 * diag 20261227-1156), а настоящий Synaptics RMI (G1)
+                 * шлёт его в каждом отчёте; хост шлёт синхронно
+                 * (InputEvents.kt singleTouch). */
                 bit_set(b, sz, ABS_X);
                 bit_set(b, sz, ABS_Y);
                 bit_set(b, sz, ABS_PRESSURE);
+                bit_set(b, sz, ABS_TOOL_WIDTH);
             } else if (ev == EV_ABS) {
                 /* ⚠️ Только оси протокола «A». ABS_MT_SLOT здесь был бы ядом:
                  * 2.3 его не понимает, а некоторые проверки на него смотрят. */
@@ -519,6 +525,9 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
             break;
         case ABS_PRESSURE:
             ai.maximum = 255;
+            break;
+        case ABS_TOOL_WIDTH:
+            ai.maximum = 15;      /* Synaptics RMI: w — четыре бита */
             break;
         case ABS_MT_TOUCH_MAJOR:
         case ABS_MT_WIDTH_MAJOR:

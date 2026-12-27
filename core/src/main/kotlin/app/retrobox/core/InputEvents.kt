@@ -30,6 +30,7 @@ object InputEvents {
     private const val ABS_X = 0x00
     private const val ABS_Y = 0x01
     private const val ABS_PRESSURE = 0x18
+    private const val ABS_TOOL_WIDTH = 0x1c
 
     data class Pointer(val id: Int, val x: Int, val y: Int)
 
@@ -44,12 +45,22 @@ object InputEvents {
                    singleTouch: Boolean = false): ByteArray {
         val ev = ArrayList<Triple<Int, Int, Int>>()
         if (singleTouch) {
+            // 照 1.x 真驅動（G1 Synaptics RMI）的完整形狀：每幀都報
+            // ABS_PRESSURE 與 ABS_TOOL_WIDTH，放開時兩者歸零。舊版放開
+            // 只送 BTN_TOUCH=0、pressure 留在 50：cupcake 的
+            // KeyInputQueue 靠 BTN_TOUCH 判 down/up 不受影響，但
+            // 1.1（sdk2）若 down 狀態另看 pressure，UP 就永遠不生成、
+            // 按鈕 click 不成立（20261227-1156 diag：classes=0x3、
+            // X/Y/Pressure 軸齊、Size unknown、觸控無反應）。
+            // TOOL_WIDTH 引擎端 ST 宣告同步補上（guest_input.c，
+            // 範圍 0..15 照 Synaptics w），Size 不再 unknown。
             val p = pointers.firstOrNull()
             if (p != null) {
                 ev.add(Triple(EV_ABS, ABS_X, p.x))
                 ev.add(Triple(EV_ABS, ABS_Y, p.y))
-                ev.add(Triple(EV_ABS, ABS_PRESSURE, 50))
             }
+            ev.add(Triple(EV_ABS, ABS_PRESSURE, if (p == null) 0 else 50))
+            ev.add(Triple(EV_ABS, ABS_TOOL_WIDTH, if (p == null) 0 else 6))
             ev.add(Triple(EV_KEY, BTN_TOUCH, if (p == null) 0 else 1))
             ev.add(Triple(EV_SYN, SYN_REPORT, 0))
             return encode(ev, timeNanos, eventBytes)

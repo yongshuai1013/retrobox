@@ -18,7 +18,6 @@ import java.nio.ByteOrder
 /** 把客體 framebuffer 等比例畫到螢幕上，並把觸控轉給客體。 */
 class GuestView(context: Context, private val guest: Guest) : SurfaceView(context), SurfaceHolder.Callback {
     private val info = guest.info
-    private val evBytes = if (info?.is64Bit == true) 24 else 16
 
     // fb 尺寸不是固定的：recovery 路用 TWRP 主題原生解析度
     // （GuestRunner 同一支 Recovery.themeResolution，scale=1.0
@@ -84,8 +83,8 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
         if (action == MotionEvent.ACTION_DOWN) wakeGesture = !guest.screenOn
         if (wakeGesture) {
             if (action == MotionEvent.ACTION_UP) {
-                guest.sendInput(InputEvents.key(InputEvents.KEY_POWER, true, System.nanoTime(), evBytes))
-                guest.sendInput(InputEvents.key(InputEvents.KEY_POWER, false, System.nanoTime(), evBytes))
+                guest.sendInput(InputEvents.key(InputEvents.KEY_POWER, true, System.nanoTime(), guest.inputEventBytes))
+                guest.sendInput(InputEvents.key(InputEvents.KEY_POWER, false, System.nanoTime(), guest.inputEventBytes))
             }
             return true
         }
@@ -98,8 +97,14 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
                 pointers.add(InputEvents.Pointer(event.getPointerId(i), x, y))
             }
         }
-        guest.sendInput(InputEvents.touchFrame(pointers, System.nanoTime(), evBytes,
-            singleTouch = (info?.sdk ?: 99) <= 4 && !guest.recoveryMode))
+        // sdk 每次觸控即時讀，不用建構時快取的 info：引擎端宣告
+        // （GuestRunner 以開機當下 info.sdk 切 GUEST_INPUT_ST）與
+        // 這裡送的事件形狀必須一致，快取若是匯入前／換客體前的
+        // 舊值（或 null→99），1.1 就會收到 MT 幀——ABS_MT_* 被
+        // 那代 KeyInputQueue 全忽略、只剩 BTN_TOUCH 在 (0,0)
+        // 生成 DOWN/UP，畫面看起來就是觸控全死（20261227-1156）。
+        guest.sendInput(InputEvents.touchFrame(pointers, System.nanoTime(), guest.inputEventBytes,
+            singleTouch = (guest.info?.sdk ?: 99) <= 4 && !guest.recoveryMode))
         return true
     }
 

@@ -221,9 +221,20 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
         case GET_IMSI:
             out.str(imsi_.c_str());
             break;
-        case SIM_IO:
-            out.i32(0x94).i32(0x04).str(nullptr);  // 找不到檔案
+        case SIM_IO: {
+            int32_t command = in.i32();
+            if (command == 0xf2) {  // STATUS
+                // HTC Tattoo 1.6 的 IccFileHandler 不查 sw，直接讀 payload[18..21]
+                // （低 nibble 依序 3、10、3、10）；payload 為 null 會 NPE 崩掉
+                // com.android.phone。回 22 bytes 的 hex 字串，前 18 bytes 填零。
+                out.i32(0x90).i32(0x00).str("000000000000000000"
+                                            "000000000000000000"
+                                            "030A030A");
+            } else {
+                out.i32(0x94).i32(0x04).str(nullptr);  // 找不到檔案
+            }
             break;
+        }
         case SIGNAL_STRENGTH:
             format_->signalStrength(out, registered);
             break;
