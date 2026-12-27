@@ -119,7 +119,19 @@ class GuestSettingsActivity : Activity() {
         uploadRecoveryButton.isEnabled = enabled
         recoveryStatus.text = if (Recovery.present(guest.paths) ||
             guest.paths.recoveryImage.isFile) {
-            getString(R.string.recovery_present)
+            val (kind, source) = Recovery.classify(guest.paths)
+            val kindText = getString(when (kind) {
+                Recovery.Kind.STOCK -> R.string.recovery_kind_stock
+                Recovery.Kind.TWRP -> R.string.recovery_kind_twrp
+                Recovery.Kind.THIRD_PARTY -> R.string.recovery_kind_third
+                Recovery.Kind.UNKNOWN -> R.string.recovery_kind_unknown
+            })
+            val sourceText = getString(when (source) {
+                Recovery.Source.FIRMWARE -> R.string.recovery_source_firmware
+                Recovery.Source.UPLOAD -> R.string.recovery_source_upload
+                Recovery.Source.UNKNOWN -> R.string.recovery_source_unknown
+            })
+            getString(R.string.recovery_present_kind, kindText, sourceText)
         } else {
             getString(R.string.recovery_absent)
         }
@@ -166,7 +178,7 @@ class GuestSettingsActivity : Activity() {
                     out.toByteArray()
                 } ?: throw IllegalStateException("cannot open recovery image")
                 val info = guest.info ?: throw IllegalStateException(getString(R.string.no_firmware))
-                Recovery.install(guest.paths, AndroidSys, bytes, info.is64Bit)
+                Recovery.install(guest.paths, AndroidSys, bytes, info.is64Bit, app.retrobox.core.Recovery.Source.UPLOAD)
                 getString(R.string.recovery_uploaded)
             } catch (e: Exception) {
                 getString(R.string.recovery_upload_failed, e.message ?: e.javaClass.simpleName)

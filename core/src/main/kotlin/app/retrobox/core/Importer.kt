@@ -129,7 +129,7 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             // 但位元數跟新客體不符時清掉，免得拿錯位元數的 recovery 開機。
             val recoveryImage = recovery
             if (recoveryImage != null) {
-                runCatching { Recovery.install(paths, sys, recoveryImage, info.is64Bit) }
+                runCatching { Recovery.install(paths, sys, recoveryImage, info.is64Bit, Recovery.Source.FIRMWARE) }
                     .onFailure {
                         if (paths.recovery.exists()) sys.deleteTree(paths.recovery)
                         paths.recoveryImage.delete()
