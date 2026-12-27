@@ -16,6 +16,7 @@
 // 只有設定了對應的 GUEST_* 環境變數才生效，否則行為與原本相同。
 #include "qemu/osdep.h"
 #include "qemu.h"
+#include "qemu/path.h"
 #include "user-internals.h"
 
 #include <netinet/in.h>
@@ -847,8 +848,26 @@ bool rb_bt_open(const char *path, int flags, int *ret)
          * tty 類近失入誌，下一場直接看得出沒接住的是哪個名。 */
         if (!strncmp(path, "/dev/tty", 8) || !strncmp(path, "/dev/bt", 7))
             rb_hci_log("[rb-hci] open MISS %s flags=0x%x", path, flags);
-        if (rb_bts_pid && getpid() == rb_bts_pid)
-            rb_hci_log("[rb-hci] bts file open %s flags=0x%x", path, flags);
+        if (rb_bts_pid && getpid() == rb_bts_pid) {
+            /* 結果一併入誌：TIInit 腳本是開到還是 ENOENT，
+             * 只記路徑分不開（diag 20261227-1742）。stat 客體
+             * 樹對應宿主路徑，成功帶大小、失敗帶 errno。 */
+            const char *base = path_prefix();
+            char host[PATH_MAX];
+            struct stat st;
+            if (base && path[0] == '/' &&
+                snprintf(host, sizeof(host), "%s%s", base, path) <
+                    (int)sizeof(host) &&
+                stat(host, &st) == 0) {
+                rb_hci_log("[rb-hci] bts file open %s flags=0x%x "
+                           "stat=ok size=%lld mode=0%o", path, flags,
+                           (long long)st.st_size,
+                           (unsigned)(st.st_mode & 07777));
+            } else {
+                rb_hci_log("[rb-hci] bts file open %s flags=0x%x "
+                           "stat=errno=%d", path, flags, errno);
+            }
+        }
         return false;
     }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {

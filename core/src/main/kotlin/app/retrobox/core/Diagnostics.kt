@@ -81,6 +81,23 @@ object Diagnostics {
                     else -> "missing"
                 }
             }
+            // Samsung dbdata 與舊版輸入裝置現場：種子目錄在不在、
+            // 是不是 symlink、可不可寫，diag 直接判（20261227-1743
+            // dbdata 種了仍 FATAL、1.1 輸入分發全死）。
+            put("guest-info.txt", buildString {
+                for (rel in listOf(
+                    "dbdata", "dbdata/databases",
+                    "dbdata/databases/com.android.providers.settings",
+                    "dbdata/databases/com.android.providers.settings/.keep",
+                    "dbdata/databases/com.android.providers.settings/settings.db",
+                    "dbdata/system", "dbdata/system/packages.xml",
+                    "dev/input/event0", "dev/input/event1",
+                )) {
+                    val f = File(paths.tree, rel)
+                    append(rel).append(": ").append(describe(f))
+                        .append(" writable=").append(f.canWrite()).append('\n')
+                }
+            }.toByteArray())
             put("recovery-info.txt", buildString {
                 append("tmp/recovery.log: ").append(describe(recoveryLog)).append('\n')
                 append("etc/twrp.fstab: ").append(describe(twrpFstab)).append('\n')

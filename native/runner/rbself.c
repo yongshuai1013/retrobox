@@ -5334,6 +5334,47 @@ static const int rb_trapped[] = {
 #ifdef __NR_lookup_dcookie
     __NR_lookup_dcookie,
 #endif
+    /* 第二批（diag 20261227-1740：#58 擴充後 init 仍 159、
+     * 無死因行）。Android app seccomp 封鎖家族全納入 trap，
+     * handler 預設回 -ENOSYS 並入誌 nr/pc，下一場直接判
+     * 是哪支、不再整台死。數字是 arm64 generic 號寫死，
+     * 工具鏈 headers 缺新號也不漏。clone/clone3 不納：
+     * handler 內重發子行程會回到 handler，形狀不成立；
+     * 已允許的熱路徑（read/write/futex/gettid 等）不納。 */
+    30 /* ioprio_set */, 31 /* ioprio_get */,
+    58 /* vhangup */,
+    92 /* personality */, 116 /* syslog */,
+    180, 181, 182, 183, 184, 185, /* mq_* */
+    186, 187, 188, 189, /* msg* */
+    190, 191, 192, 193, /* sem* */
+    194, 195, 196, 197, /* shm* */
+    228 /* mlock */, 229 /* munlock */,
+    230 /* mlockall */, 231 /* munlockall */,
+    232 /* mincore */, 234 /* remap_file_pages */,
+    262 /* fanotify_init */, 263 /* fanotify_mark */,
+    266 /* clock_adjtime */, 272 /* kcmp */,
+    274 /* sched_setattr */, 275 /* sched_getattr */,
+    283 /* membarrier */,
+    288 /* pkey_mprotect */, 289 /* pkey_alloc */,
+    290 /* pkey_free */, 292 /* io_pgetevents */,
+    293 /* rseq */,
+    424 /* pidfd_send_signal */,
+    425, 426, 427, /* io_uring_* */
+    428, 429, 430, 431, 432, 433, /* open_tree/move_mount/fs* */
+    434 /* pidfd_open */, 436 /* close_range */,
+    438 /* pidfd_getfd */, 440 /* process_madvise */,
+    441 /* epoll_pwait2 */, 442 /* mount_setattr */,
+    443 /* quotactl_fd */,
+    444, 445, 446, /* landlock_* */
+    447 /* memfd_secret */, 448 /* process_mrelease */,
+    449 /* futex_waitv */, 450 /* set_mempolicy_home_node */,
+    451 /* cachestat */, 452 /* fchmodat2 */,
+    453 /* map_shadow_stack */,
+    454, 455, 456, /* futex_wake/requeue/pi */
+    457, 458, /* statmount/listmount */
+    459, 460, 461, /* lsm_* */
+    462 /* mseal */,
+    463, 464, 465, 466, /* *xattrat */
     /* virtualised altstack/tid_addr + early-init passthroughs */
 #ifdef __NR_sigaltstack
     __NR_sigaltstack,

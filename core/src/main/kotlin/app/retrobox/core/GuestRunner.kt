@@ -562,6 +562,11 @@ class GuestRunner(
         for (d in listOf("graphics", "input", "log")) File(dev, d).mkdirs()
         for (f in listOf("main", "events", "radio", "system")) File(dev, "log/$f").createNewFile()
         File(dev, "input/event0").createNewFile()
+        // 1.6 以前拆觸控/鍵盤兩裝置（見 guest_input.c）：event1
+        // 是鍵盤，EventHub 掃目錄才找得到。dev 每場重建。
+        if (!config.recoveryMode && info.sdk <= 4) {
+            File(dev, "input/event1").createNewFile()
+        }
         File(dev, "rb").mkdirs()
         File(dev, "socket").mkdirs()
         // 8.0 起 init early-init 等 ueventd 寫 /dev/.coldboot_done、

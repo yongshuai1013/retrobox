@@ -64,10 +64,26 @@ object Tweaks {
         for (rc in rcFiles(tree, sys)) rewriteRc(rc, profile)
         File(tree, "init.retrobox.rc").writeText(profile.initRc)
         for ((path, content) in profile.files) {
-            val f = safeChild(tree, path, sys) ?: continue
-            f.parentFile?.mkdirs()
+            // 種子檔的父路徑若是 ramdisk 留下的 symlink（Samsung
+            // /dbdata 形狀，diag 20261227-1743：[files] 種了卻
+            // settings.db 仍開不了），safeChild 會整格跳過、客體
+            // 看到的還是連結指向的不存在目錄。種子就是要把這個
+            // 位置實體化：中間連結刪掉換真目錄，每次開機前重種，
+            // 不靠匯入那一次。目錄權限開滿，客體 system uid 與
+            // 宿主 app uid 映射不一致時也寫得進去。
+            var f = tree
+            val parts = path.split('/').filter { it.isNotEmpty() }
+            for ((i, part) in parts.withIndex()) {
+                f = File(f, part)
+                if (i < parts.size - 1) {
+                    if (sys.isSymlink(f) || (f.exists() && !f.isDirectory)) sys.deleteTree(f)
+                    f.mkdirs()
+                    runCatching { sys.chmod(f, 0b111111111) }
+                }
+            }
             if (sys.isSymlink(f)) sys.deleteTree(f)
             f.writeText(content)
+            runCatching { sys.chmod(f, 0b110110110) }
             // system/bin 是給客體直接執行的（例如 sdcard 的替身），要可執行
             if (path.startsWith("system/bin/")) f.setExecutable(true, false)
         }

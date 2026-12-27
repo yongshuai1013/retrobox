@@ -195,6 +195,20 @@ static void in_path_init(void)
  * прошивке — в ней нет разбора мультитача, — а не по номеру поколения;
  * `cmd st:1|0` перекрывает улику, `cmd st:auto` возвращает её.
  */
+/* 1.6 以前拆兩裝置：event0 純觸控、event1 純鍵盤。合併裝置
+ * classes=keyboard|touchscreen 時，舊 EventHub 把它當第一支
+ * 鍵盤映射 publicID=0，KeyInputQueue 只登記 id=0，觸控事件
+ * 的 deviceId 對不上整批丟（1.1 diag 20261227-1739：螢幕
+ * on=true、guest-touch.kl 載入、鍵與觸控一起死；真機 G1
+ * 本來就是觸控與鍵盤分開兩支）。host input 廣播給兩個
+ * pump，各裝置只宣告自己那半能力，另一半事件被 EventHub
+ * 依 classes 自然忽略。kind: 0=觸控/合併, 1=鍵盤。 */
+static signed char in_kind[4096];
+static int in_fd_kind(int fd)
+{
+    return (fd >= 0 && fd < 4096) ? in_kind[fd] : 0;
+}
+
 static int in_single(void)
 {
     static int val = -1;
@@ -266,7 +280,10 @@ int guest_input_try_open(int dirfd, const char *path, int *fd)
     if (strncmp(rel, "./", 2) == 0) {
         rel += 2;
     }
-    if (strcmp(path, "/dev/input/event0") != 0 &&
+    int is_keys = in_single() &&
+        (strcmp(path, "/dev/input/event1") == 0 ||
+         (strcmp(rel, "event1") == 0 && in_dir_is_dev_input(dirfd)));
+    if (!is_keys && strcmp(path, "/dev/input/event0") != 0 &&
         !(strcmp(rel, "event0") == 0 && in_dir_is_dev_input(dirfd))) {
         if (strcmp(rel, "event0") == 0) {
             /* 近失入誌：裸名 event0 但 dirfd 不是 /dev/input，
@@ -291,7 +308,11 @@ int guest_input_try_open(int dirfd, const char *path, int *fd)
     if (gi_open(fd) < 0) {
         *fd = -1;
     }
-    guest_twrp_log("input open fd=%d", *fd);
+    if (*fd >= 0 && *fd < 4096) {
+        in_kind[*fd] = is_keys ? 1 : 0;
+    }
+    guest_twrp_log("input open fd=%d kind=%s", *fd,
+                   is_keys ? "keys" : "touch");
     return 1;
 }
 
@@ -374,7 +395,7 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
      * разошлось бы с тем, что видно в логе.
      */
     if (nr == _IOC_NR(EVIOCGNAME(0))) {
-        const char *nm = "guest-touch";
+        const char *nm = in_fd_kind(fd) ? "guest-keys" : "guest-touch";
         size_t n = strlen(nm) + 1;
 
         if (host && sz) {
@@ -387,7 +408,7 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
         return 1;
     }
     if (nr == _IOC_NR(EVIOCGPHYS(0))) {
-        const char *nm = "guestvm/input0";
+        const char *nm = in_fd_kind(fd) ? "guestvm/input1" : "guestvm/input0";
         size_t n = strlen(nm) + 1;
 
         if (host && sz) {
@@ -459,13 +480,19 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
             if (ev == 0) {                    /* какие типы событий бывают */
                 bit_set(b, sz, EV_SYN);
                 bit_set(b, sz, EV_KEY);
-                bit_set(b, sz, EV_ABS);
-            } else if (ev == EV_KEY) {
-                bit_set(b, sz, BTN_TOUCH);    /* объявлен, но не шлётся */
-                for (unsigned i = 0; i < ARRAY_SIZE(in_keys); i++) {
-                    bit_set(b, sz, in_keys[i]);
+                if (!in_fd_kind(fd)) {
+                    bit_set(b, sz, EV_ABS);
                 }
-            } else if (ev == EV_ABS && in_single()) {
+            } else if (ev == EV_KEY) {
+                if (!in_single() || !in_fd_kind(fd)) {
+                    bit_set(b, sz, BTN_TOUCH);
+                }
+                if (!in_single() || in_fd_kind(fd)) {
+                    for (unsigned i = 0; i < ARRAY_SIZE(in_keys); i++) {
+                        bit_set(b, sz, in_keys[i]);
+                    }
+                }
+            } else if (ev == EV_ABS && in_single() && !in_fd_kind(fd)) {
                 /* Однопальцевый: EventHub увидит ABS_X/ABS_Y и BTN_TOUCH и
                  * заведёт SingleTouchInputMapper вместо мультитачевого.
                  * RetroBox: ABS_TOOL_WIDTH тоже — KeyInputQueue 1.x грузит
