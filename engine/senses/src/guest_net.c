@@ -725,6 +725,27 @@ static size_t make_link(char *buf, const struct nlmsghdr *req, uint32_t port)
     return NLMSG_ALIGN(h->nlmsg_len);
 }
 
+/* RetroBox: tun0-tun3 в дампе линков — 4.4 /system/bin/ip резолвит
+ * ll_name_to_index("tun0") по дампу и без записи выходит с ошибкой. */
+static size_t make_tun_link(char *buf, const struct nlmsghdr *req,
+                            uint32_t port, int t)
+{
+    struct nlmsghdr *h = (struct nlmsghdr *)buf;
+    struct ifinfomsg *ifi;
+    char name[8];
+
+    snprintf(name, sizeof(name), "tun%d", t);
+    put_head(h, RTM_NEWLINK, NLM_F_MULTI, req, port, sizeof(*ifi));
+    ifi = (struct ifinfomsg *)NLMSG_DATA(h);
+    ifi->ifi_family = AF_UNSPEC;
+    ifi->ifi_type = 65534;              /* ARPHRD_NONE (tun) */
+    ifi->ifi_index = RB_TUN_INDEX + t;
+    ifi->ifi_flags = 0x00001u | 0x00040u | 0x00010u; /* UP|RUNNING|POINTOPOINT */
+    ifi->ifi_change = 0xffffffffu;
+    put_attr(h, IFLA_IFNAME, name, strlen(name) + 1);
+    return NLMSG_ALIGN(h->nlmsg_len);
+}
+
 /* Одна запись дампа адресов: адрес на нашем интерфейсе. */
 static size_t make_addr(char *buf, const struct nlmsghdr *req, uint32_t port)
 {
