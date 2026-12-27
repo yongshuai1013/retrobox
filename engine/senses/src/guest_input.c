@@ -280,9 +280,10 @@ int guest_input_try_open(int dirfd, const char *path, int *fd)
     if (strncmp(rel, "./", 2) == 0) {
         rel += 2;
     }
-    int is_keys = in_single() &&
-        (strcmp(path, "/dev/input/event1") == 0 ||
-         (strcmp(rel, "event1") == 0 && in_dir_is_dev_input(dirfd)));
+    /* AE-Plus 形狀（sdk2 真機成立）：一支 event0 合併觸控+按鍵
+     * 同 fd、keylayout 一份按裝置名命中、無第二支鍵盤裝置。
+     * 舊拆裝置形狀觸控/鍵一起死（diag 20261227-2048）。 */
+    int is_keys = 0;
     if (!is_keys && strcmp(path, "/dev/input/event0") != 0 &&
         !(strcmp(rel, "event0") == 0 && in_dir_is_dev_input(dirfd))) {
         if (strcmp(rel, "event0") == 0) {
@@ -305,7 +306,7 @@ int guest_input_try_open(int dirfd, const char *path, int *fd)
     }
     /* ⚠️ Пара — с CLOEXEC: описатель поддельного экрана не должен переживать
      * execve — иначе он утёк бы в каждый порождённый прошивкой процесс. */
-    if (gi_open_kind(fd, in_single() ? (is_keys ? 1 : 0) : -1) < 0) {
+    if (gi_open_kind(fd, -1) < 0) {
         *fd = -1;
     }
     if (*fd >= 0 && *fd < 4096) {
@@ -348,7 +349,6 @@ static const unsigned in_keys[] = {
     KEY_VOLUMEDOWN,    /* 114 */
     KEY_VOLUMEUP,      /* 115 */
     KEY_POWER,         /* 116 */
-    143,               /* 假喚醒鍵（keylayout UNKNOWN WAKE_DROPPED） */
 };
 
 /* Ответ на EVIOCG* — 1, если обработали. arg — ГОСТЕВОЙ адрес. */
@@ -488,7 +488,7 @@ int guest_input_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
                 if (!in_single() || !in_fd_kind(fd)) {
                     bit_set(b, sz, BTN_TOUCH);
                 }
-                if (!in_single() || in_fd_kind(fd)) {
+                if (1) { /* 合併裝置：觸控與按鍵同支宣告 */
                     for (unsigned i = 0; i < ARRAY_SIZE(in_keys); i++) {
                         bit_set(b, sz, in_keys[i]);
                     }

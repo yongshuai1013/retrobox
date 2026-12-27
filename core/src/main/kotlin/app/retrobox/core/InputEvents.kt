@@ -15,9 +15,6 @@ object InputEvents {
     const val KEY_VOLUMEDOWN = 114
     const val KEY_VOLUMEUP = 115
     const val KEY_POWER = 116
-    /** 1.1 PMS preprocess 喚醒假鍵：keylayout 映射 WAKEUP WAKE，
-     *  觸控 DOWN 前先送，讓 PMS 認螢幕開著、觸控不被整批丟。 */
-    const val KEY_WAKEUP = 143
 
     private const val EV_SYN = 0
     private const val EV_KEY = 1
@@ -39,6 +36,8 @@ object InputEvents {
 
     /** 單指模式最後座標：放開幀要帶它，UP 才落在按下的位置。 */
     @Volatile private var lastSingle: Pointer? = null
+    /** BTN_TOUCH 只在變化時送（AE-Plus 形狀）。 */
+    @Volatile private var lastBtn = false
 
     /**
      * 目前所有按著的手指；空清單代表全部放開。[timeNanos] 為單調時鐘。
@@ -65,16 +64,23 @@ object InputEvents {
             // 放開幀帶最後座標（舊版放開缺 X/Y，UP 落在 (0,0) 或被丟），
             // pressure 給滿 255、tool width 給滿 15，不讓低 pressure
             // 被當未觸及。照真 Synaptics 每幀完整報欄位。
+            // AE-Plus 形狀：ABS 先行、pressure 64、BTN_TOUCH 在
+            // ABS 之後且只送變化（每幀重送 BTN_TOUCH=1 會讓舊
+            // KeyInputQueue 把 move 當重複 down 丟掉嫌疑）。
             val p = pointers.firstOrNull()
             if (p != null) lastSingle = p
             val at = p ?: lastSingle
-            ev.add(Triple(EV_KEY, BTN_TOUCH, if (p == null) 0 else 1))
             if (at != null) {
                 ev.add(Triple(EV_ABS, ABS_X, at.x))
                 ev.add(Triple(EV_ABS, ABS_Y, at.y))
             }
-            ev.add(Triple(EV_ABS, ABS_PRESSURE, if (p == null) 0 else 255))
+            ev.add(Triple(EV_ABS, ABS_PRESSURE, if (p == null) 0 else 64))
             ev.add(Triple(EV_ABS, ABS_TOOL_WIDTH, if (p == null) 0 else 15))
+            val btn = p != null
+            if (btn != lastBtn) {
+                ev.add(Triple(EV_KEY, BTN_TOUCH, if (btn) 1 else 0))
+                lastBtn = btn
+            }
             ev.add(Triple(EV_SYN, SYN_REPORT, 0))
             return encode(ev, timeNanos, eventBytes)
         }

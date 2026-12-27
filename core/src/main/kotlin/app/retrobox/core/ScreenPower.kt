@@ -87,13 +87,19 @@ class ScreenPower(
                 if (lastGuestState != it) log("power_screen_state on=$it")
                 lastGuestState = it
                 guestStateSeen = true
-                on = it
+                // AE-Plus 形狀：legacy（sdk<=4）螢幕永不睡。
+                // wait_for_fb_wake 恆 awake、sleep 永不送，客體
+                // PMS 不會因認螢幕關著整批丟觸控/下巴鍵。客體
+                // 回報 off 只入誌，宿主狀態維持 on。
+                on = if (legacy) true else it
             }
             pos = len
         }
         val now = System.currentTimeMillis()
-        val legacyRewrite = legacy && fifo && on && !guestStateSeen &&
-            now - startedAt < 120_000 && now - lastLegacyWrite >= 2_000
+        // legacy 永不睡：wake 每 2 秒重寫全場（AE wait_for_fb_wake
+        // 普通檔 awake 立刻回的等價形狀），SF 每次讀都立刻醒。
+        val legacyRewrite = legacy && fifo && on &&
+            now - lastLegacyWrite >= 2_000
         if (on != delivered || legacyRewrite) {
             (if (on) wake else sleep)?.write('0'.code)
             (if (on) legacyWake else legacySleep)?.write('0'.code)

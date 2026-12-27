@@ -120,17 +120,10 @@ class GuestView(context: Context, private val guest: Guest) : SurfaceView(contex
         // 舊值（或 null→99），1.1 就會收到 MT 幀——ABS_MT_* 被
         // 那代 KeyInputQueue 全忽略、只剩 BTN_TOUCH 在 (0,0)
         // 生成 DOWN/UP，畫面看起來就是觸控全死（20261227-1156）。
-        // 1.1 RawEvent 閘門（diag 20261227-1855：幀/keylayout/螢幕
-        // SF 狀態都排除，剩 PMS preprocessEvent——PMS 認螢幕關著時
-        // 非 WAKE 事件整批丟，觸控永遠不是 WAKE）。sdk<=4 每次
-        // DOWN 先送一支 WAKE 假鍵（143，keylayout WAKEUP WAKE）
-        // 把 PMS 喚醒，緊接的觸控幀才過得了 preprocess。
-        if (action == MotionEvent.ACTION_DOWN &&
-            (guest.info?.sdk ?: 99) <= 4 && !guest.recoveryMode
-        ) {
-            guest.sendInput(InputEvents.key(InputEvents.KEY_WAKEUP, true, System.nanoTime(), guest.inputEventBytes))
-            guest.sendInput(InputEvents.key(InputEvents.KEY_WAKEUP, false, System.nanoTime(), guest.inputEventBytes))
-        }
+        // sdk<=4 不送假喚醒鍵（AE-Plus 形狀：無 143，sdk2
+        // KeycodeLabels 無 UNKNOWN/WAKEUP，keylayout 整行作廢，
+        // diag 20261227-2048）。螢幕永不睡由 ScreenPower legacy
+        // 保證，觸控直接送。
         guest.sendInput(InputEvents.touchFrame(pointers, System.nanoTime(), guest.inputEventBytes,
             singleTouch = (guest.info?.sdk ?: 99) <= 4 && !guest.recoveryMode))
         return true

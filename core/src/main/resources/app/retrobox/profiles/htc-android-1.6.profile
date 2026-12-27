@@ -46,15 +46,14 @@ setprop wlan.driver.status ok
 exec /system/bin/sleep 2
 END
 system/usr/keylayout/guest-keys.kl <<END
-key 158 BACK WAKE
-key 139 MENU WAKE
+key 158 BACK WAKE_DROPPED
+key 139 MENU WAKE_DROPPED
 key 172 HOME WAKE
 key 102 HOME WAKE
-key 217 SEARCH WAKE
+key 217 SEARCH WAKE_DROPPED
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
-key 143 UNKNOWN WAKE_DROPPED
 END
 system/etc/rb-wlan-unloader.sh <<END
 #!/system/bin/sh
