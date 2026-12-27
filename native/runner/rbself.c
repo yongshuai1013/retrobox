@@ -1284,18 +1284,21 @@ static bool rb_parse_proc_attr(const char *ag, bool *is_self, int *kind_out)
     } else if (!strncmp(ag, "/proc/self/task/", 16)) {
         const char *t = strchr(ag + 16, '/');
         if (!t || strncmp(t, "/attr/", 6)) return false;
-        p = t + 7;
+        p = t + 6;
         self = true;
     } else if (!strncmp(ag, "/proc/", 6) && ag[6] >= '0' && ag[6] <= '9') {
         char *end;
         long pid = strtol(ag + 6, &end, 10);
         if (pid <= 0) return false;
         if (!strncmp(end, "/attr/", 6)) {
-            p = end + 7;
+            p = end + 6; /* "/attr/" is 6 chars; +7 ate the first letter
+         * ("urrent") and /proc/<pid>/attr/current ENOENTed,
+         * hwservicemanager could not get its own context
+         * (diag 20261227-1556). */
         } else if (!strncmp(end, "/task/", 6)) {
             const char *t = strchr(end + 6, '/');
             if (!t || strncmp(t, "/attr/", 6)) return false;
-            p = t + 7;
+            p = t + 6;
         } else {
             return false;
         }

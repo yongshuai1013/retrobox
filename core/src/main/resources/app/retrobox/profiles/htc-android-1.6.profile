@@ -50,3 +50,19 @@ system/etc/rb-wlan-unloader.sh <<END
 setprop wlan.driver.status unloaded
 exec /system/bin/sleep 2
 END
+
+[engine]
+# Donut framework 真的等 supplicant stopped 才判關閉成功；4.4 的
+# ctl.stop 改寫（guest_fwinit）套到這裡會 Unable to stop Wi-Fi
+# （diag 20261227-1600）。HTC 1.6 放行真 stop，下面的佔位腳本
+# 也不 trap TERM，stop 能真的停、start 能真的再起。
+GUEST_SUPPLICANT_STOP_REAL = 1
+
+[files]
+system/etc/rb-supplicant.sh <<END
+#!/system/bin/sh
+# RetroBox HTC 1.6：假 supplicant 佔位，不 trap TERM。
+# radiod 的 wpa socket 常駐，服務形狀跟著 framework 開關走：
+# ctl.stop 真停（init.svc=stopped）、ctl.start 再起。
+exec /system/bin/sleep 3600
+END

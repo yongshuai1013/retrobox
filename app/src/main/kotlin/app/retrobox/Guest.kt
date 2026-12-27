@@ -82,6 +82,12 @@ class Guest internal constructor(private val app: Context, val id: String) {
                     loaded = loaded.copy(density = declared).withDisplay(profile)
                         .copy(nativeMode = loaded.nativeMode, proxy = loaded.proxy, vendor = loaded.vendor, brand = loaded.brand)
                 }
+                // 自癒結果落盤：只在記憶體改，diag 的 info.txt 永遠
+                // 看不到 vendor/brand、下一場還要重判（diag
+                // 20261227-1557）。存檔失敗不擋開機。
+                if (loaded != FirmwareInfo.load(paths.info)) {
+                    runCatching { loaded.save(paths.info) }
+                }
             }
             infoCache = stamp to loaded
             return loaded

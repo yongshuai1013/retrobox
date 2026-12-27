@@ -511,6 +511,11 @@ static int hci_reply_params(RbHciConn *c, uint16_t opcode,
 
     memset(out, 0, 16);
     switch (opcode) {
+    case 0x0C03: /* Reset：Command Complete 只有 status。舊 TI BTIPS
+                  * （HTC 1.6 bts）收到多帶 16 位元組的回應後 abort
+                  * （diag 20261227-1600：Reset 後 0x1001 再 abort，
+                  * 回應 len=20 超出標準形狀），照標準只回 status。 */
+        return 0;
     case 0x1001: /* Read Local Version：HCI 4.0、Qualcomm (0x001D) */
         out[0] = 6;
         out[3] = 6;

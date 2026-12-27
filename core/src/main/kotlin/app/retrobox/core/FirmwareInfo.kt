@@ -120,7 +120,15 @@ data class FirmwareInfo(
                 // manufacturer 優先：HTC 的 manufacturer=HTC，
                 // brand 是 htc_wwe 這種地區形狀。
                 vendor = normalizeVendor(map["ro.product.manufacturer"] ?: map["ro.product.brand"] ?: ""),
-                brand = normalizeVendor(map["ro.product.brand"] ?: ""),
+                // ADP1（Android Dev Phone 1）是 HTC 代工、Google 品牌，
+                // build.prop 的 brand 不保證寫 google（diag
+                // 20261227-1557 guest-touch.kl 仍沒載入）；機型明寫
+                // Dev Phone 就認 google 品牌，廠商×版本檔才挑得到。
+                brand = if ((map["ro.product.model"] ?: "").contains("Dev Phone", ignoreCase = true)) {
+                    "google"
+                } else {
+                    normalizeVendor(map["ro.product.brand"] ?: "")
+                },
             )
         }
     }

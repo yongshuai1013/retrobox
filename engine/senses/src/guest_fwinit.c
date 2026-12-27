@@ -639,9 +639,16 @@ static void prop_maybe_drop_supplicant_stop(unsigned char *m)
     name[PROP_NAME_MAX] = '\0';
     memcpy(value, m + 4 + PROP_NAME_MAX, PROP_VALUE_MAX);
     value[PROP_VALUE_MAX] = '\0';
+    /* HTC 1.6 (Donut) framework waits for a real stopped transition
+     * when Wi-Fi is switched off; rewriting its stop manufactures
+     * "Unable to stop Wi-Fi" (diag 20261227-1600).  The HTC profile
+     * sets GUEST_SUPPLICANT_STOP_REAL=1 and its placeholder does not
+     * trap TERM, so let the stop through there. */
     if (strcmp(name, "ctl.stop") == 0 &&
         (strcmp(value, "wpa_supplicant") == 0 ||
-         strcmp(value, "p2p_supplicant") == 0)) {
+         strcmp(value, "p2p_supplicant") == 0) &&
+        !(getenv("GUEST_SUPPLICANT_STOP_REAL") &&
+          getenv("GUEST_SUPPLICANT_STOP_REAL")[0] == '1')) {
         memset(m + 4 + PROP_NAME_MAX, 0, PROP_VALUE_MAX);
         memcpy(m + 4 + PROP_NAME_MAX, "rb_no_such_svc", 14);
     }
