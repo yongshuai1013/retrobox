@@ -271,6 +271,7 @@ static int rb_tls_log_count;
  * TLS -- never inside the SIGSYS handler, whose handler-stack lock
  * and altstack must be released first. */
 static volatile int rb_sup_child;
+static int rb_fake_pdeathsig; /* guest-visible PDEATHSIG; host one is the supervisor SIGKILL */
 static void rb_sup_forward(int sig)
 {
     if (rb_sup_child > 0)
@@ -3210,9 +3211,19 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * — other guest threads are other "processes" only until
          * they exec themselves).  Fork failure falls back to the
          * original in-place load. */
+        long parent_pid = getpid();
         long pid = HOST_CALL(220 /* __NR_fork: not exposed by bionic headers on aarch64 */, 0, 0, 0, 0, 0, 0);
         if (pid == 0) {
-            /* child: new guest process */
+            /* child: new guest process.  PDEATHSIG SIGKILL ties us to
+             * the supervisor stub: SIGKILL/SIGSTOP cannot be forwarded,
+             * so init kill -9 on the recorded pid must not orphan us.
+             * Guest prctl PDEATHSIG is faked in the trap handler so it
+             * cannot overwrite this. */
+            HOST_CALL(__NR_prctl, 1 /* PR_SET_PDEATHSIG */, SIGKILL, 0, 0, 0, 0);
+            if (getppid() != parent_pid) {
+                HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
+                _exit(127);
+            }
             rb_binder_after_fork_exec();
             rb_hstk_owner = 0;   /* handler stack lock is per-process state */
             rb_vthreads_reset(); /* exec: altstack/tid_addr do not survive */
@@ -3757,7 +3768,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_prctl
     case __NR_prctl: {
         long opt = r[0];
-        if (opt == 8) { rb_keepcaps = r[1] != 0; res = 0; }                 /* SET_KEEPCAPS */
+        if (opt == 1) { rb_fake_pdeathsig = (int)r[1]; res = 0; }           /* SET_PDEATHSIG: host one is supervisor's */
+        else if (opt == 2) { if (r[1]) *(int *)(uintptr_t)r[1] = rb_fake_pdeathsig; res = 0; }
+        else if (opt == 8) { rb_keepcaps = r[1] != 0; res = 0; }                 /* SET_KEEPCAPS */
         else if (opt == 7) {                                                 /* GET_KEEPCAPS */
             if (r[1]) *(int *)(uintptr_t)r[1] = rb_keepcaps;
             res = 0;
