@@ -136,19 +136,19 @@ class ScreenActivity : Activity() {
         key("⌕", R.string.key_search, InputEvents.KEY_SEARCH)
         key("⏻", R.string.key_power, InputEvents.KEY_POWER)
         switchKey = button("⇄", R.string.key_switch) { if (it.actionMasked == MotionEvent.ACTION_UP) showNext() }
-        button("✕", R.string.key_host_menu) { if (it.actionMasked == MotionEvent.ACTION_UP) showHostMenu() }
+        button("⋮", R.string.key_host_menu) { if (it.actionMasked == MotionEvent.ACTION_UP) showHostMenu() }
+        button("✕", R.string.key_leave) { if (it.actionMasked == MotionEvent.ACTION_UP) finish() }
         bar.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         return bar
     }
 
 
-    /** 下巴列 ✕ 的宿主選單（照 App 現有深色對話框形狀）：
-     *  簡訊模擬、切換系統、離開畫面。 */
+    /** 下巴列 ✕ 旁邊 ⋮ 的宿主選單（照 App 現有深色對話框形狀）：
+     *  簡訊模擬、切換系統。✕ 本身維持離開畫面。 */
     private fun showHostMenu() {
         val items = arrayOf(
             getString(R.string.host_menu_sms),
             getString(R.string.key_switch),
-            getString(R.string.key_leave),
         )
         AlertDialog.Builder(this)
             .setTitle(R.string.host_menu_title)
@@ -156,7 +156,6 @@ class ScreenActivity : Activity() {
                 when (which) {
                     0 -> showSmsDialog()
                     1 -> showNext()
-                    2 -> finish()
                 }
             }
             .show()
