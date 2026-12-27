@@ -1,10 +1,12 @@
 package app.retrobox.core
 
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
 
 /**
  * boot.img 裡的 ramdisk 解包（gzip + cpio newc）。
@@ -30,8 +32,145 @@ object Ramdisk {
         return boot.copyOfRange(start.toInt(), (start + ramdiskSize).toInt())
     }
 
+    /**
+     * Samsung Odin 包沒有 boot.img，init/init.rc 在 zImage 內嵌的
+     * initramfs 裡（2026-12-27 段 0 實證 GT-I9000：zImage magic
+     * 0x016f2818、gzip piggy 在 offset 16541、解出的 vmlinux 裡
+     * cpio newc 在 offset 143360，共 194 項含 /init 與 /init.rc）。
+     * 掃 gzip piggy 解出 vmlinux，再找含 init 與 init.rc 且能完整
+     * 走到 TRAILER 的 cpio，回傳裸 cpio 位元組給 [extract]。
+     * piggy 不是 gzip（LZMA/XZ 世代）時直接報錯，不猜。
+     */
+    fun fromZImage(zImage: ByteArray): ByteArray {
+        if (zImage.size < 64 || zImage.u32(36) != 0x016f2818L) {
+            throw IOException("zImage 格式錯誤（magic 不符）")
+        }
+        var tried = 0
+        var i = 0
+        // piggy 緊跟在解壓 stub 後面（實證 16KB 處）；只掃前 1MiB，
+        // 避免在壓縮資料裡逐一試假 gzip 標頭。
+        while (i + 10 < minOf(zImage.size, 1 shl 20) && tried < 64) {
+            if (zImage[i] == 0x1f.toByte() && zImage[i + 1] == 0x8b.toByte() &&
+                zImage[i + 2] == 8.toByte()
+            ) {
+                tried++
+                val vmlinux = runCatching {
+                    gunzipBounded(zImage, i, 128 shl 20)
+                }.getOrNull()
+                if (vmlinux != null) findInitramfs(vmlinux)?.let { return it }
+            }
+            i++
+        }
+        throw IOException("zImage 裡找不到 gzip piggy 或 initramfs（init/init.rc）")
+    }
+
+    /**
+     * 解 gzip piggy。不能直接用 GZIPInputStream 讀到底：piggy 後面
+     * 跟著長度欄位與其他段落，尾巴不是第二個 gzip 成員，讀到尾巴
+     * 可能整包報錯。手寫標頭解析＋Inflater nowrap，只解 deflate
+     * 本體，trailer 與尾巴一律不看。
+     */
+    private fun gunzipBounded(data: ByteArray, start: Int, limit: Int): ByteArray {
+        if (data.size - start < 18 || data[start] != 0x1f.toByte() ||
+            data[start + 1] != 0x8b.toByte() || data[start + 2] != 8.toByte()
+        ) {
+            throw IOException("不是 gzip")
+        }
+        val flg = data[start + 3].toInt() and 0xff
+        var o = start + 10
+        if (flg and 0x04 != 0) { // FEXTRA
+            if (o + 2 > data.size) throw IOException("gzip 標頭不完整")
+            o += 2 + data.u16(o)
+        }
+        if (flg and 0x08 != 0) { // FNAME
+            while (o < data.size && data[o] != 0.toByte()) o++
+            o++
+        }
+        if (flg and 0x10 != 0) { // FCOMMENT
+            while (o < data.size && data[o] != 0.toByte()) o++
+            o++
+        }
+        if (flg and 0x02 != 0) o += 2 // FHCRC
+        if (o >= data.size) throw IOException("gzip 標頭不完整")
+        val inflater = Inflater(true)
+        try {
+            inflater.setInput(data, o, data.size - o)
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(65536)
+            while (!inflater.finished()) {
+                val n = inflater.inflate(buf)
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    if (out.size() > limit) throw IOException("zImage 解壓後過大")
+                } else {
+                    throw IOException("gzip 資料不完整")
+                }
+            }
+            return out.toByteArray()
+        } finally {
+            inflater.end()
+        }
+    }
+
+    /** 在 vmlinux 裡找 cpio newc 起點：能走到 TRAILER 且含 init/init.rc 才算。 */
+    private fun findInitramfs(vmlinux: ByteArray): ByteArray? {
+        val magics = listOf("070701", "070702").map { it.toByteArray(Charsets.ISO_8859_1) }
+        var from = 0
+        while (true) {
+            val at = magics.map { indexOf(vmlinux, it, from) }.filter { it >= 0 }.minOrNull()
+                ?: return null
+            if (cpioHasInit(vmlinux, at)) return vmlinux.copyOfRange(at, vmlinux.size)
+            from = at + 1
+        }
+    }
+
+    private fun indexOf(data: ByteArray, needle: ByteArray, from: Int): Int {
+        outer@ for (i in from..data.size - needle.size) {
+            for (j in needle.indices) if (data[i + j] != needle[j]) continue@outer
+            return i
+        }
+        return -1
+    }
+
+    private fun cpioHasInit(data: ByteArray, start: Int): Boolean {
+        var o = start
+        var hasInit = false
+        var hasRc = false
+        var entries = 0
+        while (o + 110 <= data.size && entries < 100000) {
+            val head = String(data, o, 6, Charsets.ISO_8859_1)
+            if (head != "070701" && head != "070702") return false
+            fun field(i: Int): Long = try {
+                String(data, o + 6 + i * 8, 8, Charsets.ISO_8859_1).toLong(16)
+            } catch (e: NumberFormatException) {
+                -1L
+            }
+            val size = field(6)
+            val nameSize = field(11).toInt()
+            if (nameSize !in 1..4096 || size < 0 || size > 64L shl 20) return false
+            val nameStart = o + 110
+            if (nameStart + nameSize > data.size) return false
+            val name = String(data, nameStart, nameSize - 1, Charsets.UTF_8)
+                .trimStart('/').removePrefix("./")
+            if (name == "TRAILER!!!") return hasInit && hasRc
+            if (name == "init") hasInit = true
+            if (name == "init.rc") hasRc = true
+            val dataStart = nameStart + nameSize + ((4 - (110 + nameSize) % 4) % 4)
+            o = (dataStart + size + ((4 - size % 4) % 4)).toInt()
+            entries++
+        }
+        return false
+    }
+
     fun extract(ramdisk: ByteArray, dest: File, sys: Sys) {
-        val input: InputStream = GZIPInputStream(ByteArrayInputStream(ramdisk))
+        // boot.img 的 ramdisk 是 gzip+cpio；zImage 抽出的是裸 cpio。
+        val input: InputStream = if (ramdisk.size >= 2 &&
+            ramdisk[0] == 0x1f.toByte() && ramdisk[1] == 0x8b.toByte()
+        ) {
+            GZIPInputStream(ByteArrayInputStream(ramdisk))
+        } else {
+            ByteArrayInputStream(ramdisk)
+        }
         val header = ByteArray(110)
         // cpio newc 的 hardlink：同 (dev, ino) 且 nlink > 1 的條目只有
         // 一份帶資料（GNU cpio 放最後一份），其餘 filesize 為 0。

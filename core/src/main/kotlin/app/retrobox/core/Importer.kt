@@ -6,8 +6,10 @@ import java.io.IOException
 import java.io.InputStream
 
 /**
- * 從韌體壓縮檔建立客體根目錄。接受原廠映像（boot.img ＋ system.img，可巢狀）和
- * Google SDK 模擬器映像（ramdisk.img ＋ system.img；ext4 或 YAFFS2）。
+ * 從韌體壓縮檔建立客體根目錄。接受原廠映像（boot.img ＋ system.img，可巢狀）、
+ * Google SDK 模擬器映像（ramdisk.img ＋ system.img；ext4 或 YAFFS2），以及
+ * Samsung Odin 單 tar 包（factoryfs.rfs ＋ zImage；其餘 modem/param/Sbl/
+ * boot.bin/cache.rfs 第一版忽略，cache 裡的 CSC 更新包不接、data 用空的）。
  * Android 8.0 起的原廠映像另有 vendor.img（Treble），會解到客體樹的 /vendor。
  * 先建在 tree.new，全部成功才取代舊系統；舊系統的 /data 會清除，sdcard 保留。
  */
@@ -25,18 +27,27 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             val vendorRaw = File(tmp, "vendor.raw")
             var boot: ByteArray? = null
             var ramdisk: ByteArray? = null
+            var zImage: ByteArray? = null
             var recovery: ByteArray? = null
             var gotVendor = false
             var gotSystem = false
+            var gotFactoryFs = false
             progress(Stage.UNPACK, 0)
             Archives.walk(source) { name, data ->
                 when (name.substringAfterLast('/').lowercase()) {
                     "boot.img" -> boot = readBounded(data, 64 shl 20)
                     "ramdisk.img" -> ramdisk = readBounded(data, 64 shl 20)
+                    // Odin 包的 kernel：initramfs 內嵌在 zImage 裡。
+                    "zimage" -> zImage = readBounded(data, 64 shl 20)
                     // 恢復模式用：原廠 factory 包的 image zip 裡有 recovery.img，
                     // 保留下來解到獨立的 recovery 樹（SDK 映像多半沒有）。
                     "recovery.img" -> recovery = readBounded(data, 64 shl 20)
-                    "system.img" -> {
+                    // factoryfs.rfs 是 Odin 包的 /system（RFS/FAT32）；
+                    // writeRaw 對非 sparse 映像就是原樣複製（零區塊留空洞）。
+                    "system.img", "factoryfs.rfs" -> {
+                        if (name.substringAfterLast('/').lowercase() == "factoryfs.rfs") {
+                            gotFactoryFs = true
+                        }
                         var last = 0L
                         SparseImage.writeRaw(data, raw) {
                             if (it - last >= 8L shl 20) {
@@ -53,15 +64,30 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
                         gotVendor = true
                     }
                 }
-                !gotSystem || (boot == null && ramdisk == null) || !gotVendor
+                // Odin 包沒有 vendor.img：factoryfs+zImage 齊了就停，
+                // 不掃完整包（cache/modem 只是 skip，重複項目也不會覆寫）。
+                !((gotSystem && (boot != null || ramdisk != null) && gotVendor) ||
+                    (gotFactoryFs && zImage != null))
             }
             val bootRamdisk = boot?.let { Ramdisk.fromBootImage(it) } ?: ramdisk
-                ?: throw IOException("壓縮檔裡找不到 boot.img 或 ramdisk.img")
-            if (!gotSystem) throw IOException("壓縮檔裡找不到 system.img")
+                ?: zImage?.let { Ramdisk.fromZImage(it) }
+                ?: throw IOException("壓縮檔裡找不到 boot.img、ramdisk.img 或 zImage")
+            if (!gotSystem) throw IOException("壓縮檔裡找不到 system.img 或 factoryfs.rfs")
+            // Odin 的 zImage 就是原廠 kernel，保留給分區備份組 boot.img；
+            // 只有真的用它當 ramdisk 來源時才保留，混合包不配錯對。
+            if (boot == null && ramdisk == null) {
+                zImage?.let { File(tmp, "kernel").writeBytes(it) }
+            }
 
             progress(Stage.SYSTEM, 0)
             val system = File(tree, "system")
-            extractSystem(raw, system) { if (it % 100 == 0) progress(Stage.SYSTEM, it.toLong()) }
+            // RFS 的 .btfs 帶 uid/gid：先記下（路徑換成啟用後的位置，
+            // rename 後 inode 不變），啟用後追記進 owners 對照表。
+            val ownerEntries = ArrayList<Triple<File, Int, Int>>()
+            extractSystem(raw, system, { if (it % 100 == 0) progress(Stage.SYSTEM, it.toLong()) }) { file, uid, gid ->
+                val rel = file.path.removePrefix(tree.path)
+                ownerEntries.add(Triple(File(paths.tree.path + rel), uid, gid))
+            }
             raw.delete()
             if (gotVendor) {
                 extractSystem(vendorRaw, File(tree, "vendor"), "vendor") { }
@@ -76,7 +102,7 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
 
             progress(Stage.CONFIGURE, 0)
             val prop = File(system, "build.prop")
-            if (!prop.isFile) throw IOException("system.img 裡沒有 build.prop")
+            if (!prop.isFile) throw IOException("system 裡沒有 build.prop")
             var info = FirmwareInfo.parseBuildProp(prop.readText())
             // 1.x 的模擬器映像沒寫 ABI，改看 libc 的 ELF 檔頭
             // （64 位元映像的 libc 在 lib64，舊映像在 lib）。
@@ -118,6 +144,11 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             val keptKernel = File(tmp, "kernel")
             if (keptKernel.isFile) keptKernel.copyTo(paths.kernel, overwrite = true) else paths.kernel.delete()
             paths.owners.delete()
+            // Tweaks 可能已刪掉部分檔案；只登記啟用後還在的項目。
+            FileOwners.append(
+                paths.owners, sys,
+                ownerEntries.filter { it.first.exists() || sys.isSymlink(it.first) },
+            )
             paths.sdcard.mkdirs()
             info.save(paths.info)
             return info
@@ -126,13 +157,20 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
         }
     }
 
-    private fun extractSystem(raw: File, dest: File, progress: (Int) -> Unit) =
-        extractSystem(raw, dest, "system", progress)
+    private fun extractSystem(
+        raw: File, dest: File, progress: (Int) -> Unit,
+        ownerSink: ((File, Int, Int) -> Unit)? = null,
+    ) = extractSystem(raw, dest, "system", progress, ownerSink)
 
-    private fun extractSystem(raw: File, dest: File, partition: String, progress: (Int) -> Unit) {
+    private fun extractSystem(
+        raw: File, dest: File, partition: String, progress: (Int) -> Unit,
+        ownerSink: ((File, Int, Int) -> Unit)? = null,
+    ) {
         val head = ByteArray(2112)
         raw.inputStream().use { it.readUpTo(head) }
-        if (Yaffs2.matches(head)) {
+        if (Rfs.matches(head)) {
+            Rfs(raw).use { it.extract(dest, sys, progress, ownerSink) }
+        } else if (Yaffs2.matches(head)) {
             raw.inputStream().buffered(1 shl 16).use { Yaffs2.extract(it, dest, sys, progress) }
         } else {
             // 較新的 SDK 映像是 GPT 磁碟映像:真正的分割區在 1 MiB 之後。

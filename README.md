@@ -8,7 +8,7 @@
 ## 使用方式
 
 1. 安裝 APK（原始碼包不含 APK，見「建置」；需要 arm64 手機，Android 7.1 以上）。
-2. 按「匯入韌體」，直接選原廠映像壓縮檔（例如 Nexus S 的 `soju-grk39f-factory-….tgz`，或裝著它的 `.zip`）。不必先解壓縮。要再裝一套就按「新增一套系統」。
+2. 按「匯入韌體」，直接選原廠映像壓縮檔（例如 Nexus S 的 `soju-grk39f-factory-….tgz`，或裝著它的 `.zip`；Samsung Odin 單 tar 包如 Galaxy S 的 `JVN_JV9_JVQ.tar`／`.tar.md5` 也可，匯入器認 factoryfs.rfs＋zImage，開機修補待真機判）。不必先解壓縮。要再裝一套就按「新增一套系統」。
 3. 按那套系統的「開機」。第一次開機要做 dexopt，需要幾分鐘；之後快很多。
 4. 畫面下方的按鍵：返回、主畫面、選單、搜尋、電源（長按＝客體的電源選單）、⇄（有兩套以上在執行時，切換到下一套）、離開畫面（客體在背景繼續執行，通知列可以關機）。
 5. 客體螢幕關閉時（逾時或按電源鍵）點一下畫面即可喚醒。
@@ -109,7 +109,7 @@ Android 2.3–4.1（API 9–16）的客體用 AOSP 模擬器的 emugl：客體�
 
 ```
 app/            Android App（Kotlin；系統清單、設定、前景服務、畫面、按鍵、匯入、診斷、手機端網路／藍牙橋接）
-core/           純 Kotlin：韌體匯入（zip/tgz/稀疏映像/ext4/ramdisk）、開機前調整、執行器
+core/           純 Kotlin：韌體匯入（zip/tgz/Odin tar/稀疏映像/ext4/RFS/ramdisk/zImage）、開機前調整、執行器
 desktop/        在 x86_64 Linux 上跑 core 的測試工具（匯入、開機、觸控、截圖）
 native/binderd/ 本專案寫的 binder 服務程式
 native/radiod/  本專案寫的網路背景程式（wifi/、telephony/、bluetooth/、vpn/；含 lwIP）
