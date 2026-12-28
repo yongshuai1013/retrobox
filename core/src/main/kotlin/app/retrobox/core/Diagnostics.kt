@@ -297,6 +297,53 @@ object Diagnostics {
         }
     }
 
+    /**
+     * iOS 6 客體（PortQuarry）的診斷包，形狀同 Android 客體的 zip：
+     * info.txt＋日誌本體。session log 是客體設定裡 opt-in 的
+     * Diagnostic log（filesDir/Diagnostics/Logs），沒開就沒有；
+     * crash record（Diagnostics/Crashes）永遠有，含 previous/current
+     * 兩份行程筆記。取捨同上游 DiagnosticLog.export：最新 3 份
+     * session log、最新 3 份 crash report，單檔尾端 4MB。
+     * 缺席也寫進 info.txt，免得「沒開日誌」跟「匯出壞了」分不清。
+     */
+    fun writeIos(filesDir: File, header: String, out: OutputStream) {
+        ZipOutputStream(out).use { zip ->
+            fun put(name: String, data: ByteArray) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(data)
+                zip.closeEntry()
+            }
+            val logsDir = File(filesDir, "Diagnostics/Logs")
+            val crashesDir = File(filesDir, "Diagnostics/Crashes")
+            val logs = logsDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("session-") && it.name.endsWith(".log") }
+                ?.sortedByDescending { it.name }?.take(3)?.reversed().orEmpty()
+            val crashes = crashesDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("crash-") && it.name.endsWith(".txt") }
+                ?.sortedByDescending { it.name }?.take(3)?.reversed().orEmpty()
+            val notes = listOf("previous.txt", "current.txt")
+                .map { File(crashesDir, it) }.filter { it.isFile }
+            val probe = File(filesDir, "ios-native-probe.txt")
+            put("info.txt", buildString {
+                append(header).append('\n')
+                append("session logs: ").append(logs.size)
+                if (logs.isEmpty()) append(" (diagnostic log off or never recorded)")
+                append('\n')
+                for (f in logs) append("  Logs/").append(f.name)
+                    .append(" (").append(f.length()).append(" bytes)\n")
+                append("crash reports: ").append(crashes.size).append('\n')
+                for (f in crashes + notes) append("  Crashes/").append(f.name)
+                    .append(" (").append(f.length()).append(" bytes)\n")
+                append("ios-native-probe.txt: ")
+                    .append(if (probe.isFile) "present (${probe.length()} bytes)" else "missing")
+                    .append('\n')
+            }.toByteArray())
+            for (f in logs) put("ios6/Logs/${f.name}", tail(f, 4 shl 20))
+            for (f in crashes + notes) put("ios6/Crashes/${f.name}", tail(f, 4 shl 20))
+            if (probe.isFile) put("ios-native-probe.txt", tail(probe))
+        }
+    }
+
     private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
         val buf = ByteArray(limit)
         var n = 0

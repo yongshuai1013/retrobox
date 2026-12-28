@@ -275,13 +275,15 @@ class MainActivity : Activity() {
                 val stopped = !IosGuestHost.guestRunning
                 menu.menu.add(0, ITEM_SETTINGS, 0, R.string.guest_settings)
                 menu.menu.add(0, ITEM_REIMPORT, 1, R.string.reimport_firmware).isEnabled = stopped
-                menu.menu.add(0, ITEM_DELETE, 2, R.string.delete).isEnabled = stopped
+                menu.menu.add(0, ITEM_DIAGNOSTICS, 2, R.string.export_diagnostics)
+                menu.menu.add(0, ITEM_DELETE, 3, R.string.delete).isEnabled = stopped
                 menu.setOnMenuItemClickListener { item ->
                     when (item.itemId) {
                         ITEM_SETTINGS -> startActivity(
                             Intent(this@MainActivity, GuestSettingsActivity::class.java)
                                 .putExtra(GuestSettingsActivity.EXTRA_GUEST, ScreenActivity.IOS_ID))
                         ITEM_REIMPORT -> chooseFirmware(ScreenActivity.IOS_ID, false)
+                        ITEM_DIAGNOSTICS -> chooseDiagnostics(ScreenActivity.IOS_ID)
                         ITEM_DELETE -> confirm(
                             getString(R.string.delete_warning, getString(R.string.ios6_title))) { deleteIos6() }
                     }
@@ -326,7 +328,7 @@ class MainActivity : Activity() {
                 }
                 ITEM_RENAME -> rename(guest)
                 ITEM_REIMPORT -> confirm(getString(R.string.reimport_warning)) { chooseFirmware(guest.id, false) }
-                ITEM_DIAGNOSTICS -> chooseDiagnostics(guest)
+                ITEM_DIAGNOSTICS -> chooseDiagnostics(guest.id)
                 ITEM_DELETE -> confirm(getString(R.string.delete_warning, Guests.displayName(this, guest))) {
                     cards.remove(guest.id)?.let { list.removeView(it.view) }
                     Guests.delete(this, guest)
@@ -399,8 +401,8 @@ class MainActivity : Activity() {
         return name?.lowercase(Locale.ROOT)?.endsWith(".ipsw") == true
     }
 
-    private fun chooseDiagnostics(guest: Guest) {
-        diagnosticsTarget = guest.id
+    private fun chooseDiagnostics(id: String) {
+        diagnosticsTarget = id
         val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.ROOT).format(Date())
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
@@ -425,23 +427,44 @@ class MainActivity : Activity() {
                 }
             }
             REQUEST_DIAGNOSTICS -> {
-                val guest = Guests.get(this, diagnosticsTarget ?: return)
+                val target = diagnosticsTarget ?: return
                 val app = applicationContext
-                val header = "RetroBox ${packageManager.getPackageInfo(packageName, 0).versionName}\n" +
+                val base = "RetroBox ${packageManager.getPackageInfo(packageName, 0).versionName}\n" +
                     "${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (${Build.VERSION.SDK_INT})\n" +
-                    "kernel ${System.getProperty("os.version")}, ${Build.SUPPORTED_ABIS.joinToString()}\n" +
-                    "GPU: ${guest.gpuName ?: "software"}, running: ${Guests.active().size}\n" +
-                    "last: ${guest.lastMessage}"
-                thread {
-                    val message = try {
-                        app.contentResolver.openOutputStream(uri)!!.use {
-                            Diagnostics.write(guest.paths, header, it, AndroidSys)
+                    "kernel ${System.getProperty("os.version")}, ${Build.SUPPORTED_ABIS.joinToString()}\n"
+                if (target == ScreenActivity.IOS_ID) {
+                    val prefs = getSharedPreferences("portquarry", MODE_PRIVATE)
+                    val header = base +
+                        "guest: iPhone 4, iOS 6.0 (PortQuarry), running: ${IosGuestHost.guestRunning}\n" +
+                        "firmware: ${prefs.getString("firmware", "")}\n" +
+                        "diagnostic log: ${if (prefs.getBoolean("diagnosticLog", false)) "on" else "off"}"
+                    thread {
+                        val message = try {
+                            app.contentResolver.openOutputStream(uri)!!.use {
+                                Diagnostics.writeIos(filesDir, header, it)
+                            }
+                            app.getString(R.string.diagnostics_saved)
+                        } catch (e: Exception) {
+                            e.message ?: e.javaClass.simpleName
                         }
-                        app.getString(R.string.diagnostics_saved)
-                    } catch (e: Exception) {
-                        e.message ?: e.javaClass.simpleName
+                        runOnUiThread { Toast.makeText(app, message, Toast.LENGTH_LONG).show() }
                     }
-                    runOnUiThread { Toast.makeText(app, message, Toast.LENGTH_LONG).show() }
+                } else {
+                    val guest = Guests.get(this, target)
+                    val header = base +
+                        "GPU: ${guest.gpuName ?: "software"}, running: ${Guests.active().size}\n" +
+                        "last: ${guest.lastMessage}"
+                    thread {
+                        val message = try {
+                            app.contentResolver.openOutputStream(uri)!!.use {
+                                Diagnostics.write(guest.paths, header, it, AndroidSys)
+                            }
+                            app.getString(R.string.diagnostics_saved)
+                        } catch (e: Exception) {
+                            e.message ?: e.javaClass.simpleName
+                        }
+                        runOnUiThread { Toast.makeText(app, message, Toast.LENGTH_LONG).show() }
+                    }
                 }
             }
         }
