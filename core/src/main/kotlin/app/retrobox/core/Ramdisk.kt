@@ -1,5 +1,8 @@
 package app.retrobox.core
 
+import app.retrobox.core.boot.BootImage
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -9,27 +12,38 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.Inflater
 
 /**
- * boot.img 裡的 ramdisk 解包（gzip + cpio newc）。
- * Android 8.0 的原廠映像多半是 header v0 或 v1：兩者的 kernel_size /
- * ramdisk_size / page_size 欄位位置相同，ramdisk 也都緊跟在 kernel 之後，
- * 所以同一個偏移公式適用（v1 多出的 recovery_dtbo 段落在 ramdisk 之後）。
- * header v3 起（Android 11+）欄位搬移，公式不再成立，直接報錯。
+ * boot.img 裡的 ramdisk 解包（cpio newc，外層壓縮認 gzip／xz／
+ * bzip2／lz4 frame／lz4 legacy／裸 cpio，依檔頭分流）。
+ * header 解析一律走 [BootImage.parse]（v0–v4），不再自己算偏移：
+ * Android 11+ 的 boot/recovery 是 header v3/v4、ramdisk 多半 lz4，
+ * 舊公式在那裡必死（2026-12-28 參考 amg 後接線）。
  */
 object Ramdisk {
-    fun fromBootImage(boot: ByteArray): ByteArray {
-        if (boot.size < 2048 || String(boot, 0, 8, Charsets.ISO_8859_1) != "ANDROID!") {
-            throw IOException("boot.img 格式錯誤")
+    fun fromBootImage(boot: ByteArray): ByteArray =
+        BootImage.parse(boot).ramdisk(boot)
+
+    /**
+     * 依檔頭開 ramdisk 的 cpio 串流。不認得的壓縮（zstd 等）明確
+     * 報錯，不當裸 cpio 硬解出垃圾。
+     */
+    private fun open(ramdisk: ByteArray): InputStream {
+        fun magic(vararg bytes: Int): Boolean =
+            ramdisk.size >= bytes.size &&
+                bytes.indices.all { ramdisk[it] == bytes[it].toByte() }
+        val raw = ByteArrayInputStream(ramdisk)
+        return when {
+            magic(0x1f, 0x8b) -> GZIPInputStream(raw)
+            magic(0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00) -> XZCompressorInputStream(raw)
+            magic(0x42, 0x5a, 0x68) -> BZip2CompressorInputStream(raw) // "BZh"
+            magic(0x04, 0x22, 0x4d, 0x18) -> Lz4InputStream(ramdisk, legacy = false)
+            magic(0x02, 0x21, 0x4c, 0x18) -> Lz4InputStream(ramdisk, legacy = true)
+            magic(0x30, 0x37, 0x30, 0x37, 0x30) -> raw // cpio "07070x"
+            else -> throw IOException(
+                "ramdisk 壓縮格式不支援（檔頭 " +
+                    ramdisk.take(4).joinToString(" ") { "%02x".format(it) } +
+                    "；認得 gzip/xz/bzip2/lz4/裸 cpio）"
+            )
         }
-        val kernelSize = boot.u32(8)
-        val ramdiskSize = boot.u32(16)
-        val page = boot.u32(36)
-        // v1 起偏移 40 是 header_version；v0 在那裡是 unused[0]（通常為 0）。
-        val headerVersion = boot.u32(40)
-        if (headerVersion >= 3) throw IOException("不支援的 boot image header v$headerVersion（需要 v0–v2）")
-        if (page !in 2048L..16384L) throw IOException("boot.img 分頁大小異常：$page")
-        val start = page * (1 + (kernelSize + page - 1) / page)
-        if (start + ramdiskSize > boot.size) throw IOException("boot.img 不完整")
-        return boot.copyOfRange(start.toInt(), (start + ramdiskSize).toInt())
     }
 
     /**
@@ -163,20 +177,14 @@ object Ramdisk {
     }
 
     /**
-     * ramdisk（gzip+cpio 或裸 cpio）裡的條目名集合，不解資料本體。
+     * ramdisk（壓縮 cpio 或裸 cpio）裡的條目名集合，不解資料本體。
      * 給「這份 ramdisk 能不能合成 recovery」這類先判用；格式不對
      * 回空集合，不丟例外（判不出就當沒有）。
      */
     fun entryNames(ramdisk: ByteArray): Set<String> {
         val names = HashSet<String>()
         runCatching {
-            val input: InputStream = if (ramdisk.size >= 2 &&
-                ramdisk[0] == 0x1f.toByte() && ramdisk[1] == 0x8b.toByte()
-            ) {
-                GZIPInputStream(ByteArrayInputStream(ramdisk))
-            } else {
-                ByteArrayInputStream(ramdisk)
-            }
+            val input = open(ramdisk)
             val header = ByteArray(110)
             while (true) {
                 input.readFully(header)
@@ -199,14 +207,8 @@ object Ramdisk {
     }
 
     fun extract(ramdisk: ByteArray, dest: File, sys: Sys) {
-        // boot.img 的 ramdisk 是 gzip+cpio；zImage 抽出的是裸 cpio。
-        val input: InputStream = if (ramdisk.size >= 2 &&
-            ramdisk[0] == 0x1f.toByte() && ramdisk[1] == 0x8b.toByte()
-        ) {
-            GZIPInputStream(ByteArrayInputStream(ramdisk))
-        } else {
-            ByteArrayInputStream(ramdisk)
-        }
+        // boot.img 的 ramdisk 是壓縮 cpio；zImage 抽出的是裸 cpio。
+        val input = open(ramdisk)
         val header = ByteArray(110)
         // cpio newc 的 hardlink：同 (dev, ino) 且 nlink > 1 的條目只有
         // 一份帶資料（GNU cpio 放最後一份），其餘 filesize 為 0。
@@ -320,5 +322,146 @@ object Ramdisk {
                 }
             }
         }
+    }
+}
+
+/**
+ * lz4 ramdisk 解碼（frame 與 legacy 兩種容器），純 Kotlin 不引 native
+ * 依賴（lz4-java 帶 .so、APK 變大；block 格式本身簡單）。checksum
+ * 只跳過不驗：後面的 cpio 結構本身會擋壞資料。
+ * frame：magic 04224d18＋FLG/BD 表頭＋block 串（u32le 長度，
+ * 高位＝未壓縮），block-linked 時 match 可回指前 64KiB，故保留
+ * history 前綴。legacy：magic 02214c18（Android kernel initramfs
+ * 形），每塊 u32le 壓縮長度＋資料，解出固定 8MiB（末塊除外）。
+ */
+private class Lz4InputStream(
+    private val data: ByteArray,
+    private val legacy: Boolean,
+) : InputStream() {
+    private var pos = 4
+    private var blockChecksum = false
+    private var contentChecksum = false
+    private val maxBlock: Int
+    private var out = ByteArray(0)
+    private var outPos = 0
+    private var outLen = 0
+    private var history = ByteArray(0)
+    private var done = false
+
+    init {
+        if (legacy) {
+            maxBlock = 8 shl 20
+        } else {
+            if (data.size < 7) throw IOException("lz4 frame 表頭截短")
+            val flg = data[4].toInt() and 0xff
+            val bd = data[5].toInt() and 0xff
+            if (flg shr 6 != 1) throw IOException("lz4 frame 版本不支援")
+            blockChecksum = flg and 0x10 != 0
+            contentChecksum = flg and 0x04 != 0
+            pos = 6
+            if (flg and 0x08 != 0) pos += 8 // content size
+            if (flg and 0x01 != 0) pos += 4 // dict id
+            pos += 1 // header checksum
+            if (pos > data.size) throw IOException("lz4 frame 表頭截短")
+            maxBlock = when ((bd shr 4) and 7) {
+                4 -> 64 shl 10
+                5 -> 256 shl 10
+                6 -> 1 shl 20
+                7 -> 4 shl 20
+                else -> throw IOException("lz4 frame block 大小異常")
+            }
+        }
+    }
+
+    /** 解下一塊進 [out]（64KiB history 前綴＋本塊）；沒了回 false。 */
+    private fun refill(): Boolean {
+        while (!done) {
+            val buf = ByteArray(65536 + maxBlock)
+            history.copyInto(buf, 65536 - history.size)
+            val len: Int
+            if (legacy) {
+                if (pos + 4 > data.size) { done = true; return false }
+                val compSize = data.u32(pos).toInt(); pos += 4
+                if (compSize == 0) { done = true; return false }
+                if (compSize < 0 || pos + compSize > data.size) {
+                    throw IOException("lz4 legacy block 超出範圍")
+                }
+                len = decodeBlock(pos, compSize, buf, 65536)
+                pos += compSize
+            } else {
+                if (pos + 4 > data.size) throw IOException("lz4 frame 截短")
+                val raw = data.u32(pos); pos += 4
+                if (raw == 0L) {
+                    if (contentChecksum) pos += 4
+                    done = true; return false
+                }
+                val size = (raw and 0x7fffffffL).toInt()
+                if (pos + size > data.size) throw IOException("lz4 frame block 超出範圍")
+                len = if (raw and 0x80000000L != 0L) {
+                    if (size > maxBlock) throw IOException("lz4 frame block 過大")
+                    data.copyInto(buf, 65536, pos, pos + size); size
+                } else {
+                    decodeBlock(pos, size, buf, 65536)
+                }
+                pos += size
+                if (blockChecksum) pos += 4
+            }
+            out = buf; outPos = 65536; outLen = 65536 + len
+            val histFrom = maxOf(0, outLen - 65536)
+            history = buf.copyOfRange(histFrom, outLen)
+            if (len > 0) return true
+        }
+        return false
+    }
+
+    /** lz4 block 本體：literal／match 序列，寫入 dst[dstStart..]，回長度。 */
+    private fun decodeBlock(srcOff: Int, srcLen: Int, dst: ByteArray, dstStart: Int): Int {
+        var s = srcOff
+        val sEnd = srcOff + srcLen
+        var d = dstStart
+        fun extLen(first: Int): Int {
+            var n = first
+            if (n == 15) {
+                var b: Int
+                do {
+                    if (s >= sEnd) throw IOException("lz4 block 截短")
+                    b = data[s++].toInt() and 0xff
+                    n += b
+                } while (b == 255)
+            }
+            return n
+        }
+        while (s < sEnd) {
+            val token = data[s++].toInt() and 0xff
+            val litLen = extLen(token shr 4)
+            if (s + litLen > sEnd || d + litLen > dst.size) {
+                throw IOException("lz4 literal 超出範圍")
+            }
+            data.copyInto(dst, d, s, s + litLen)
+            s += litLen; d += litLen
+            if (s >= sEnd) break // 末序列只有 literal
+            if (s + 2 > sEnd) throw IOException("lz4 block 截短")
+            val offset = data.u16(s); s += 2
+            if (offset == 0 || offset > d) throw IOException("lz4 match offset 異常")
+            val matchLen = extLen(token and 0xf) + 4
+            if (d + matchLen > dst.size) throw IOException("lz4 match 超出範圍")
+            var m = d - offset
+            repeat(matchLen) { dst[d++] = dst[m++] }
+        }
+        return d - dstStart
+    }
+
+    override fun read(): Int {
+        if (outPos >= outLen && !refill()) return -1
+        return out[outPos++].toInt() and 0xff
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (outPos >= outLen && !refill()) return -1
+        val n = minOf(len, outLen - outPos)
+        out.copyInto(b, off, outPos, outPos + n)
+        outPos += n
+        return n
     }
 }

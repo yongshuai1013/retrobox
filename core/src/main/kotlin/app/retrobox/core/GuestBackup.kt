@@ -93,9 +93,8 @@ object GuestBackup {
             val data = readBounded(bootFile, 256 shl 20)
             val info = BootImage.parse(data)
             val ramdisk = info.ramdisk(data)
-            if (ramdisk.size < 2 || ramdisk[0] != 0x1f.toByte() || ramdisk[1] != 0x8b.toByte()) {
-                throw IOException("boot.img 的 ramdisk 不是 gzip 格式（新版 Android 的 lz4 映像不受支援）")
-            }
+            if (ramdisk.isEmpty()) throw IOException("boot.img 裡沒有 ramdisk")
+            // 壓縮格式（gzip/xz/bzip2/lz4/裸 cpio）由 Ramdisk 依檔頭分流。
             Ramdisk.extract(ramdisk, paths.tree, sys)
             applied.add("boot.img")
             progress("boot.img")
