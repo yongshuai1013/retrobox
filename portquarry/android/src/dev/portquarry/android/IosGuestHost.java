@@ -115,87 +115,9 @@ public abstract class IosGuestHost extends Activity {
         });
     }
 
-    /**
-     * Whole-guest backup for the guest settings page (same shape as Android
-     * guests there): one .pqbackup file with every record and imported app,
-     * no firmware. The guest must be stopped first.
-     */
-    /** Progress for whole-guest transfers on the settings page; pct null = indeterminate. */
+    /** Progress for native-image export on the settings page; pct null = indeterminate. */
     public interface TransferProgress {
         void update(String label, Integer pct);
-    }
-
-    public static String exportBackup(android.content.Context context, Uri destination)
-            throws IOException {
-        return exportBackup(context, destination, null);
-    }
-
-    public static String exportBackup(android.content.Context context, Uri destination,
-                                      TransferProgress progress) throws IOException {
-        if (guestRunning) throw new IOException("guest is running");
-        File staged = File.createTempFile("portquarry-backup-", ".pqbackup", context.getCacheDir());
-        try {
-            String version = "";
-            try {
-                version = context.getPackageManager()
-                    .getPackageInfo(context.getPackageName(), 0).versionName;
-            } catch (Exception ignored) { }
-            if (progress != null) progress.update("備份中…", null);
-            String summary = NativeRuntime.nativeExportAll(
-                new File(context.getFilesDir(), "ios6-data").getAbsolutePath(),
-                new File(context.getFilesDir(), "Documents").getAbsolutePath(),
-                staged.getAbsolutePath(), version == null ? "" : version);
-            try (InputStream input = new FileInputStream(staged);
-                 OutputStream output = context.getContentResolver()
-                     .openOutputStream(destination, "wt")) {
-                if (output == null) throw new IOException("Cannot write the selected file");
-                copyStream(input, output, staged.length(), progress, "寫入備份檔…");
-            }
-            return summary;
-        } catch (IOException | RuntimeException error) {
-            // Do not leave a partial backup under a name the user may trust later.
-            try {
-                DocumentsContract.deleteDocument(context.getContentResolver(), destination);
-            } catch (Exception ignored) { }
-            throw error;
-        } finally {
-            if (staged.exists() && !staged.delete()) {
-                Log.w(TAG, "Unable to remove the temporary backup");
-            }
-        }
-    }
-
-    /** Restore counterpart of {@link #exportBackup}; replaces all records and imported apps. */
-    public static String importBackup(android.content.Context context, Uri source)
-            throws IOException {
-        return importBackup(context, source, null);
-    }
-
-    public static String importBackup(android.content.Context context, Uri source,
-                                      TransferProgress progress) throws IOException {
-        if (guestRunning) throw new IOException("guest is running");
-        File staged = File.createTempFile("portquarry-import-", ".pqbackup", context.getCacheDir());
-        try {
-            long total = -1;
-            try (Cursor cursor = context.getContentResolver().query(source,
-                    new String[] {OpenableColumns.SIZE}, null, null, null)) {
-                if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0))
-                    total = cursor.getLong(0);
-            } catch (RuntimeException ignored) { }
-            try (InputStream input = context.getContentResolver().openInputStream(source);
-                 FileOutputStream output = new FileOutputStream(staged)) {
-                copyStream(input, output, total, progress, "讀取備份檔…");
-            }
-            if (progress != null) progress.update("還原中…", null);
-            return NativeRuntime.nativeImportAll(
-                new File(context.getFilesDir(), "ios6-data").getAbsolutePath(),
-                new File(context.getFilesDir(), "Documents").getAbsolutePath(),
-                staged.getAbsolutePath());
-        } finally {
-            if (staged.exists() && !staged.delete()) {
-                Log.w(TAG, "Unable to remove the temporary import");
-            }
-        }
     }
 
     /**
@@ -217,7 +139,7 @@ public abstract class IosGuestHost extends Activity {
         File root = new File(context.getFilesDir(), name);
         if (!name.matches("firmware-[0-9a-f-]{36}") || !root.isDirectory())
             throw new IOException("no iOS firmware is installed");
-        File staged = File.createTempFile("portquarry-ipsw-", ".ipsw", context.getCacheDir());
+        File staged = File.createTempFile("retrobox-ipsw-", ".ipsw", context.getCacheDir());
         try {
             if (progress != null) progress.update("打包映像…", null);
             String summary = NativeRuntime.nativeExportIpsw(
@@ -226,7 +148,7 @@ public abstract class IosGuestHost extends Activity {
             try (InputStream input = new FileInputStream(staged);
                  OutputStream output = context.getContentResolver()
                      .openOutputStream(destination, "wt")) {
-                if (output == null) throw new IOException("Cannot write the selected file");
+                if (output == null) throw new IOException("無法寫入所選檔案");
                 copyStream(input, output, staged.length(), progress, "寫入映像檔…");
             }
             return summary;
@@ -246,24 +168,17 @@ public abstract class IosGuestHost extends Activity {
         return IOS_GUEST_ID.equals(getIntent().getStringExtra(EXTRA_GUEST));
     }
 
-    private static final String TAG = "PortQuarry";
+    private static final String TAG = "RetroBoxIos";
     private static final int OPEN_ARCHIVE = 1;
     private static final int OPEN_IPA = 2;
     private static final int ADD_IPA = 3;
     private static final int EXPORT_LOG = 4;
-    private static final int EXPORT_ALL = 9;
-    private static final int IMPORT_ALL = 10;
     private static final String FIRMWARE_KEY = "firmware";
-    private static final String SAFARI_ADDRESS = "safariAddress";
-    private static final String APPEARANCE_KEY = "appearance";
-    private static final String APPEARANCE_SYSTEM = "system";
-    private static final String APPEARANCE_LIGHT = "light";
-    private static final String APPEARANCE_DARK = "dark";
     private static final int PIXEL_WIDTH = 640;
     private static final int PIXEL_HEIGHT = 960;
     static final int GUEST_WIDTH = 320;
     static final int GUEST_HEIGHT = 480;
-    // The palette for the chosen appearance. applyPalette() sets these before any view uses them.
+    // RetroBox dark palette. applyPalette() sets these before any view uses them.
     private boolean darkAppearance;
     private int BACKGROUND;
     private int SURFACE;
@@ -278,10 +193,10 @@ public abstract class IosGuestHost extends Activity {
     private int ICON;
     private int WARNING;
     private static final long FRAME_INTERVAL_NS = 1_000_000_000L / 60;
-    // "adb shell setprop log.tag.PortQuarryTouch VERBOSE" logs touches and changed frames from the next resume.
-    private static final String TOUCH_TAG = "PortQuarryTouch";
+    // "adb shell setprop log.tag.RetroBoxIosTouch VERBOSE" logs touches and changed frames from the next resume.
+    private static final String TOUCH_TAG = "RetroBoxIosTouch";
 
-    private final HandlerThread guestThread = new HandlerThread("PortQuarry guest");
+    private final HandlerThread guestThread = new HandlerThread("RetroBox guest");
     private final Runnable tick = this::renderNext;
     private final Runnable checkDownload = this::checkFirmwareDownload;
     private final Handler main = new Handler(android.os.Looper.getMainLooper());
@@ -345,7 +260,6 @@ public abstract class IosGuestHost extends Activity {
     /** Why the screen stays on, read and written on the UI thread. */
     private boolean screenOnForDownload;
     private boolean screenOnForGuest;
-    private boolean screenOnForTransfer;
 
     @Override
     public void onCreate(Bundle state) {
@@ -355,9 +269,8 @@ public abstract class IosGuestHost extends Activity {
             return;
         }
         preferences = getSharedPreferences("portquarry", MODE_PRIVATE);
-        boolean dark = resolveDarkAppearance(appearancePreference());
-        applyPalette(dark);
-        setTheme(themeFor(dark));
+        applyPalette(true);
+        setTheme(themeFor(true));
         super.onCreate(state);
         NativeRuntime.nativeSetWindowServer(true);
         File crashReport = DiagnosticLog.startCrashRecord(this, diagnosticDetails());
@@ -462,7 +375,7 @@ public abstract class IosGuestHost extends Activity {
     private void copyWithProgress(InputStream source, File archive, String label,
                                   long total, int fromPct, int toPct, boolean cancellable)
             throws IOException {
-        if (source == null) throw new IOException("Cannot read the selected file");
+        if (source == null) throw new IOException("無法讀取所選檔案");
         long done = 0;
         int lastPct = -1;
         try (InputStream input = source; FileOutputStream output = new FileOutputStream(archive)) {
@@ -535,10 +448,6 @@ public abstract class IosGuestHost extends Activity {
         placeholder.setGravity(Gravity.CENTER);
         placeholder.setBackgroundColor(SCREEN);
         placeholder.setPadding(dp(24), dp(10), dp(24), dp(10));
-        View device = new View(this);
-        device.setBackground(icon(QuarryIcon.Shape.DEVICE, ACCENT, 36));
-        placeholder.addView(device, new LinearLayout.LayoutParams(dp(36), dp(36)));
-
         placeholderTitle = text(22, TEXT, true);
         placeholderTitle.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams titlePosition = new LinearLayout.LayoutParams(-1, -2);
@@ -556,13 +465,13 @@ public abstract class IosGuestHost extends Activity {
         firmwareChoices = new LinearLayout(this);
         firmwareChoices.setOrientation(LinearLayout.VERTICAL);
         firmwareChoices.setGravity(Gravity.CENTER_HORIZONTAL);
-        addAction(firmwareChoices, "Download iOS 6.0", null, view -> downloadFirmware());
-        addAction(firmwareChoices, "Choose File", QuarryIcon.Shape.FOLDER, view -> pickArchive());
-        addAction(firmwareChoices, "Copy Link", null, view -> copyLink("iOS 6 firmware", FirmwareDownload.SOURCE));
-        addAction(firmwareChoices, "Open in Browser", null, view -> openLink(FirmwareDownload.SOURCE));
+        addAction(firmwareChoices, "下載 iOS 6.0", null, view -> downloadFirmware());
+        addAction(firmwareChoices, "選擇檔案", QuarryIcon.Shape.FOLDER, view -> pickArchive());
+        addAction(firmwareChoices, "複製連結", null, view -> copyLink("iOS 6 韌體", FirmwareDownload.SOURCE));
+        addAction(firmwareChoices, "在瀏覽器開啟", null, view -> openLink(FirmwareDownload.SOURCE));
         placeholder.addView(firmwareChoices, new LinearLayout.LayoutParams(-1, -2));
 
-        placeholderAction = action("Open iOS 6", null, view -> openHome());
+        placeholderAction = action("開啟 iOS 6", null, view -> openHome());
         placeholderAction.setPadding(dp(20), 0, dp(20), 0);
         LinearLayout.LayoutParams buttonPosition = new LinearLayout.LayoutParams(-2, dp(48));
         buttonPosition.topMargin = dp(18);
@@ -573,7 +482,7 @@ public abstract class IosGuestHost extends Activity {
         LinearLayout.LayoutParams progressPosition = new LinearLayout.LayoutParams(dp(30), dp(30));
         progressPosition.topMargin = dp(15);
         placeholder.addView(progress, progressPosition);
-        cancelDownload = addAction(placeholder, "Cancel Download", null, view -> {
+        cancelDownload = addAction(placeholder, "取消下載", null, view -> {
             if (installBar != null) installBar.hide();
             main.removeCallbacks(checkDownload);
             keepScreenOnForDownload(false);
@@ -631,19 +540,18 @@ public abstract class IosGuestHost extends Activity {
         return drawable;
     }
 
-    /** Host menu, same shape as an Android guest's: simulated SMS, install APP, import file, settings. */
+    /** Host menu, same shape as an Android guest's: simulated SMS, install APP, import file. */
     private void showHostMenu() {
         if (busy || sleeping) return;
         screen.cancelTouch();
         String[] items = {"\u6a21\u64ec\u6536\u5230\u7c21\u8a0a", "\u5b89\u88dd APP",
-            "\u532f\u5165\u6a94\u6848", "\u8a2d\u5b9a"};
+            "\u532f\u5165\u6a94\u6848"};
         dialogBuilder()
             .setTitle("\u9078\u55ae")
             .setItems(items, (dialog, which) -> {
                 if (which == 0) showSmsDialog();
                 else if (which == 1) pickArchive(ADD_IPA);
-                else if (which == 2) new GuestFiles("/data", false);
-                else showSettings();
+                else new GuestFiles("/data", false);
             })
             .show();
     }
@@ -694,188 +602,15 @@ public abstract class IosGuestHost extends Activity {
         startActivity(list);
     }
 
-    private void showSettings() {
-        if (busy || sleeping) return;
-        screen.cancelTouch();
-        boolean ready = firmwareRoot() != null;
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(22), dp(8), dp(22), dp(6));
-        TextView firmware = text(15, TEXT, true);
-        firmware.setText("Firmware");
-        panel.addView(firmware);
-        TextView version = text(13, MUTED, false);
-        version.setText(ready ? "iPhone 4 · iOS 6.0" : "No firmware installed");
-        LinearLayout.LayoutParams versionPosition = new LinearLayout.LayoutParams(-1, -2);
-        versionPosition.topMargin = dp(3);
-        panel.addView(version, versionPosition);
-        File installed = firmwareRoot();
-        boolean outdated = installed != null
-            && !new File(installed, "System/Library/TextInput/TextInput_ja.bundle").isDirectory();
-        if (outdated) {
-            // Firmware installed before 0.5.34 left out the keyboards for languages other than
-            // English and Chinese (and before 0.5.33 Chinese too, which iOS 6 needs to type at all
-            // once its language is Chinese). The Japanese keyboard is one of those newly kept.
-            TextView keyboards = text(13, WARNING, false);
-            keyboards.setText("Installed by an older PortQuarry without the keyboards for other languages. "
-                + "They type English instead, and installs from before 0.5.33 can't type at all with iOS 6 "
-                + "set to Chinese. Tap Reinstall iOS 6.0 below to add them; your data and apps stay.");
-            LinearLayout.LayoutParams keyboardsPosition = new LinearLayout.LayoutParams(-1, -2);
-            keyboardsPosition.topMargin = dp(6);
-            panel.addView(keyboards, keyboardsPosition);
-        }
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(panel);
-        AlertDialog dialog = dialogBuilder()
-            .setTitle("\u9078\u55ae")
-            .setView(scroll)
-            .setPositiveButton("Done", null)
-            .create();
-        addHeading(panel, "Appearance");
-        addAction(panel, "Appearance · " + appearanceLabel(), null, view -> chooseAppearance(dialog));
-        TextView appearanceDetails = text(13, MUTED, false);
-        appearanceDetails.setText("Follow System uses this device's appearance for menus and dialogs. "
-            + "The guest screen and its boot screen stay black, as on the real iPhone 4.");
-        panel.addView(appearanceDetails, new LinearLayout.LayoutParams(-1, -2));
-        if (!ready) {
-            addAction(panel, "Download iOS 6.0", null, view -> {
-                dialog.dismiss();
-                downloadFirmware();
-            });
-            addAction(panel, "Copy Link", null, view -> copyLink("iOS 6 firmware", FirmwareDownload.SOURCE));
-            addAction(panel, "Open in Browser", null, view -> openLink(FirmwareDownload.SOURCE));
-        }
-        if (ready) {
-            Button reinstall = addAction(panel, "Reinstall iOS 6.0…", null, view -> {
-                dialog.dismiss();
-                confirmReinstall();
-            });
-            if (outdated) {
-                // Firmware from an older PortQuarry lacks parts; then this is the way to fix it.
-                reinstall.setTextColor(0xFFFFFFFF);
-                reinstall.setBackground(new RippleDrawable(ColorStateList.valueOf(0x3fffffff), surface(ACCENT, 10, 0), null));
-            }
-        }
-        addAction(panel, ready ? "Replace Firmware from a File…" : "Choose File",
-            QuarryIcon.Shape.FOLDER, view -> {
-                dialog.dismiss();
-                pickArchive();
-            });
-        if (ready) {
-            addAction(panel, "Add App to Home…", QuarryIcon.Shape.FOLDER, view -> {
-                dialog.dismiss();
-                pickArchive(ADD_IPA);
-            });
-            addAction(panel, "Open IPA…", QuarryIcon.Shape.FOLDER, view -> {
-                dialog.dismiss();
-                pickArchive(OPEN_IPA);
-            });
-            addAction(panel, "Restart iOS 6", null, view -> {
-                dialog.dismiss();
-                openHome();
-            });
-            addAction(panel, "Settings", null, view -> {
-                dialog.dismiss();
-                openSystemApp("Settings", "com.apple.Preferences", null);
-            });
-            addAction(panel, "Safari", null, view -> {
-                dialog.dismiss();
-                openSafari();
-            });
-            addAction(panel, "Photos", null, view -> {
-                dialog.dismiss();
-                openSystemApp("Photos", "com.apple.mobileslideshow", null);
-            });
-        }
-        if (firmwareRoot() != null) {
-            addHeading(panel, "Guest files");
-            addAction(panel, "Firmware (Read Only)", null, v -> new GuestFiles("/firmware", false));
-            addAction(panel, "Guest Data", null, v -> new GuestFiles("/data", false));
-            addHeading(panel, "Move to another device");
-            addAction(panel, "Export All Records…", QuarryIcon.Shape.FOLDER, view -> {
-                dialog.dismiss();
-                chooseBackupDestination();
-            });
-            addAction(panel, "Import All Records…", QuarryIcon.Shape.FOLDER, view -> {
-                dialog.dismiss();
-                confirmImportAll();
-            });
-            TextView transferDetails = text(13, MUTED, false);
-            transferDetails.setText("One file with every iOS 6 record — notes, contacts, photos, messages, "
-                + "Safari and app data — plus your imported apps. Firmware is not included. Importing "
-                + "replaces all current records and imported apps on this device. Keep the backup file "
-                + "somewhere safe; it may contain personal data.");
-            panel.addView(transferDetails, new LinearLayout.LayoutParams(-1, -2));
-        }
-        addHeading(panel, "Your apps");
-        for (File application : importedApplications()) {
-            String name = application.getName().replaceFirst("(?i)\\.ipa$", "");
-            addAction(panel, name, null, view -> showAppDetails(dialog, application, name));
-        }
-        addAction(panel, "BuzzBee", null, view -> showAppDetails(dialog, null, "BuzzBee"));
-        addHeading(panel, "Diagnostic log");
-        android.widget.Switch record = new android.widget.Switch(themedContext());
-        record.setText("Record diagnostic log");
-        record.setTextColor(TEXT);
-        record.setMinHeight(dp(48));
-        record.setChecked(preferences.getBoolean(DiagnosticLog.ENABLED_KEY, false));
-        record.setOnCheckedChangeListener((button, checked) -> {
-            preferences.edit().putBoolean(DiagnosticLog.ENABLED_KEY, checked).apply();
-            if (checked) DiagnosticLog.start(this, diagnosticDetails());
-            else DiagnosticLog.stop();
-        });
-        panel.addView(record, new LinearLayout.LayoutParams(-1, -2));
-        TextView recordDetails = text(13, MUTED, false);
-        recordDetails.setText("Keeps what PortQuarry and iOS 6 apps print, crashes, and memory use for "
-            + "the last 10 launches. Turn it on, reproduce the problem, then export the log and send it with "
-            + "your report. A short crash report is always kept, even while the log is off, and Export Log "
-            + "includes it.");
-        panel.addView(recordDetails, new LinearLayout.LayoutParams(-1, -2));
-        addAction(panel, "Export Log…", null, view -> {
-            dialog.dismiss();
-            chooseLogDestination();
-        });
-        addHeading(panel, "Community");
-        addAction(panel, "Discord", null, view -> openLink("https://discord.gg/eGzEaP6TzR"));
-        addAction(panel, "Telegram", null, view -> openLink("https://t.me/atomsprout"));
-        addAction(panel, "Report a Problem…", null, view -> openLink("https://github.com/atomsprout/portquarry/issues/new"));
-        addHeading(panel, "About");
-        addAction(panel, "Source Code on GitHub", null, view -> openLink("https://github.com/atomsprout/portquarry"));
-        addAction(panel, "Releases", null, view -> openLink("https://github.com/atomsprout/portquarry/releases"));
-        String appVersion = appVersionName();
-        if (!appVersion.isEmpty()) {
-            addHeading(panel, "Version " + appVersion);
-        }
-        dialog.show();
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setBackgroundDrawable(new InsetDrawable(surface(SURFACE, 18, EDGE), dp(10)));
-        }
-        Button done = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        done.setAllCaps(false);
-        done.setTextColor(ACCENT);
-    }
 
-    /** The stored appearance choice, defaulting to following the device. */
-    private String appearancePreference() {
-        String value = preferences.getString(APPEARANCE_KEY, APPEARANCE_SYSTEM);
-        return APPEARANCE_LIGHT.equals(value) || APPEARANCE_DARK.equals(value) ? value : APPEARANCE_SYSTEM;
-    }
-
-    private String appearanceLabel() {
-        switch (appearancePreference()) {
-            case APPEARANCE_LIGHT: return "White mode";
-            case APPEARANCE_DARK: return "Black mode";
-            default: return "Follow system";
-        }
-    }
 
     private int themeFor(boolean dark) {
         return dark ? android.R.style.Theme_Material_NoActionBar
             : android.R.style.Theme_Material_Light_NoActionBar;
     }
 
-    /** A context for dialogs and themed widgets, so light mode stays light after an in-place switch. */
+    /** A context for dialogs and themed widgets in the RetroBox dark shape. */
     private Context themedContext() {
         return new ContextThemeWrapper(this, themeFor(darkAppearance));
     }
@@ -884,13 +619,6 @@ public abstract class IosGuestHost extends Activity {
         return new AlertDialog.Builder(themedContext());
     }
 
-    private boolean resolveDarkAppearance(String mode) {
-        if (APPEARANCE_LIGHT.equals(mode)) return false;
-        if (APPEARANCE_DARK.equals(mode)) return true;
-        int night = getResources().getConfiguration().uiMode
-            & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return night == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-    }
 
     /** Sets every colour the hand-built UI draws. Views are rebuilt by buildMainLayout(). */
     private void applyPalette(boolean dark) {
@@ -924,49 +652,7 @@ public abstract class IosGuestHost extends Activity {
         }
     }
 
-    private void chooseAppearance(AlertDialog settings) {
-        final String[] modes = { APPEARANCE_SYSTEM, APPEARANCE_LIGHT, APPEARANCE_DARK };
-        String current = appearancePreference();
-        int checked = 0;
-        for (int index = 0; index < modes.length; index++) {
-            if (modes[index].equals(current)) checked = index;
-        }
-        dialogBuilder()
-            .setTitle("Appearance")
-            .setSingleChoiceItems(new String[] { "Follow system", "White mode", "Black mode" }, checked,
-                (chooser, which) -> {
-                    chooser.dismiss();
-                    settings.dismiss();
-                    setAppearance(modes[which]);
-                })
-            .setNegativeButton("Cancel", null)
-            .show();
-    }
 
-    /**
-     * Applies a new appearance to the running activity without recreating it: the
-     * iOS 6 process and its open apps keep running. A new palette rebuilds the
-     * layout and setTheme gives later dialogs the matching style.
-     */
-    private void setAppearance(String mode) {
-        preferences.edit().putString(APPEARANCE_KEY, mode).apply();
-        boolean dark = resolveDarkAppearance(mode);
-        if (dark == darkAppearance) return;
-        boolean wasBooting = booting;
-        booting = false;
-        bootRevealing = false;
-        // Stop the old BootView's animator before the layout (and that view) is replaced.
-        bootView.hideBoot();
-        applyPalette(dark);
-        setTheme(themeFor(dark));
-        buildMainLayout();
-        if (running && !busy) screen.show(presentPixels);
-        if (wasBooting) {
-            booting = true;
-            bootView.showBoot(firmwareRoot());
-        }
-        updateControls("");
-    }
 
     private Button addAction(LinearLayout panel, String label, QuarryIcon.Shape shape, View.OnClickListener click) {
         Button button = action(label, shape, click);
@@ -976,23 +662,17 @@ public abstract class IosGuestHost extends Activity {
         return button;
     }
 
-    private void addHeading(LinearLayout panel, String label) {
-        TextView heading = text(14, MUTED, true);
-        heading.setText(label);
-        heading.setPadding(0, dp(14), 0, dp(2));
-        panel.addView(heading);
-    }
 
     private void copyLink(String label, Uri link) {
         getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(label, link.toString()));
-        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show();
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "連結已複製", Toast.LENGTH_SHORT).show();
     }
 
     private void openLink(Uri link) {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, link));
         } catch (ActivityNotFoundException error) {
-            copyLink("Link", link);
+            copyLink("連結", link);
         }
     }
 
@@ -1092,25 +772,25 @@ public abstract class IosGuestHost extends Activity {
     /** Downloads iOS 6.0 from Apple again and installs it over the current copy, as Replace Firmware does. */
     private void confirmReinstall() {
         dialogBuilder()
-            .setTitle("Reinstall iOS 6.0?")
-            .setMessage("PortQuarry downloads iOS 6.0 from Apple again (930 MB; use Wi-Fi) and installs it in place "
-                + "of the current copy. Your iOS 6 data, settings and added apps stay. iOS 6 stops while it installs "
-                + "and starts again when it is done; if the download or install fails, the current copy keeps working.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Reinstall", (ignored, which) -> downloadFirmware())
+            .setTitle("重新安裝 iOS 6.0？")
+            .setMessage(重新從 Apple 下載 iOS 6.0（930 MB，建議用 Wi-Fi）並就地安裝，取代"
+                + 目前這份。你的 iOS 6 資料、設定與加入的 App 都保留。安裝期間 iOS 6 會停止，"
+                + "完成後重新啟動；下載或安裝失敗時，目前這份照常可用。")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("重新安裝", (ignored, which) -> downloadFirmware())
             .show();
     }
 
     private void downloadFirmware() {
         try {
             if (!firmwareDownload.active() && getFilesDir().getUsableSpace() < FirmwareDownload.REQUIRED_SPACE) {
-                throw new IOException("Free up about 3.2 GB before downloading and installing iOS 6.");
+                throw new IOException("下載安裝 iOS 6 前，先清出約 3.2 GB 空間。");
             }
             firmwareDownload.start(this);
             checkFirmwareDownload();
         } catch (IOException | IllegalArgumentException | IllegalStateException error) {
             keepScreenOnForDownload(false);
-            fail("Firmware download", false, error);
+            fail("韌體下載", false, error);
         }
     }
 
@@ -1127,7 +807,7 @@ public abstract class IosGuestHost extends Activity {
 
     private void updateKeepScreenOn() {
         int flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
-        int desired = screenOnForDownload || screenOnForGuest || screenOnForTransfer ? flag : 0;
+        int desired = screenOnForDownload || screenOnForGuest ? flag : 0;
         if ((getWindow().getAttributes().flags & flag) != desired) {
             getWindow().setFlags(desired, flag);
         }
@@ -1146,8 +826,8 @@ public abstract class IosGuestHost extends Activity {
             waitingForDownload = true;
             busy = true;
             String message = status.code == DownloadManager.STATUS_PAUSED
-                ? "Waiting for the Apple download to continue"
-                : "Downloading from Apple";
+                ? "等待 Apple 下載繼續"
+                : "從 Apple 下載中";
             updateControls(message + " · " + status.bytes / 1_000_000 + " of 930 MB");
             showInstall(message + " · " + status.bytes / 1_000_000 + " of 930 MB",
                 (int) Math.min(100, status.bytes * 100 / 930_000_000L), false);
@@ -1156,7 +836,7 @@ public abstract class IosGuestHost extends Activity {
             keepScreenOnForDownload(false);
             waitingForDownload = false;
             firmwareDownload.clear();
-            fail("Firmware download", false, error);
+            fail("韌體下載", false, error);
         }
     }
 
@@ -1167,14 +847,6 @@ public abstract class IosGuestHost extends Activity {
             return;
         }
         super.onActivityResult(request, result, data);
-        if (request == EXPORT_ALL && result == RESULT_OK && data != null && data.getData() != null) {
-            exportAllRecords(data.getData());
-            return;
-        }
-        if (request == IMPORT_ALL && result == RESULT_OK && data != null && data.getData() != null) {
-            importAllRecords(data.getData());
-            return;
-        }
         if (request == IMPORT_FILE || request == EXPORT_FILE || request == IMPORT_ZIP || request == IMPORT_TREE) {
             GuestFiles owner = picker;
             picker = null;
@@ -1212,7 +884,7 @@ public abstract class IosGuestHost extends Activity {
                 return;
             }
         } catch (SecurityException error) {
-            fail("Firmware import", false, error);
+            fail("韌體匯入", false, error);
             return;
         }
         importArchive(uri, null, false);
@@ -1232,8 +904,8 @@ public abstract class IosGuestHost extends Activity {
 
     private void lookUpRootKey(Uri uri, boolean downloaded) {
         busy = true;
-        updateControls("Looking up the firmware key…");
-        showInstall("Looking up the firmware key…", null, false);
+        updateControls("查詢韌體金鑰中…");
+        showInstall("查詢韌體金鑰中…", null, false);
         new Thread(() -> {
             try {
                 String[] keys = FirmwareDownload.keys();
@@ -1241,7 +913,7 @@ public abstract class IosGuestHost extends Activity {
             } catch (IOException error) {
                 onUi(() -> requestRootKey(uri, downloaded, error.getMessage()));
             }
-        }, "PortQuarry firmware key").start();
+        }, "RetroBox firmware key").start();
     }
 
     private void requestRootKey(Uri uri, boolean downloaded, String reason) {
@@ -1249,11 +921,11 @@ public abstract class IosGuestHost extends Activity {
         key.setSingleLine(true);
         key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         AlertDialog dialog = dialogBuilder()
-            .setTitle("iOS 6 root file system key")
-            .setMessage(reason + "\n\nEnter the 72-character root file system key for iPhone3,1 build 10A403.")
+            .setTitle("iOS 6 根檔案系統金鑰")
+            .setMessage(reason + "\n\n輸入 iPhone3,1 build 10A403 的 72 字元根檔案系統金鑰。")
             .setView(key)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Install", null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("安裝", null)
             .create();
         dialog.setOnDismissListener(ignored -> {
             busy = false;
@@ -1263,7 +935,7 @@ public abstract class IosGuestHost extends Activity {
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String value = key.getText().toString().trim();
             if (!FirmwareDownload.isRootKey(value)) {
-                key.setError("Enter all 72 hexadecimal characters.");
+                key.setError("輸入完整的 72 個十六進位字元。");
                 return;
             }
             dialog.setOnDismissListener(null);
@@ -1275,21 +947,21 @@ public abstract class IosGuestHost extends Activity {
 
     private void importArchive(Uri uri, String[] keys, boolean downloaded) {
         busy = true;
-        updateControls("Importing and verifying firmware…");
-        showInstall("Importing and verifying firmware…", null, false);
+        updateControls("匯入並驗證韌體中…");
+        showInstall("匯入並驗證韌體中…", null, false);
         worker.post(() -> {
             String generation = "firmware-" + UUID.randomUUID();
             File destination = new File(getFilesDir(), generation);
             File previous = firmwareRoot();
             try (ParcelFileDescriptor archive = getContentResolver().openFileDescriptor(uri, "r")) {
-                if (archive == null) throw new IOException("Unable to open the selected firmware");
+                if (archive == null) throw new IOException("無法開啟所選韌體");
                 if (keys == null) {
                     NativeRuntime.nativeImport(archive.getFd(), destination.getAbsolutePath());
                 } else {
                     NativeRuntime.nativeInstallIpsw(archive.getFd(), keys[0], keys[1], keys[2],
                         destination.getAbsolutePath(),
                         getCacheDir().getAbsolutePath(), (stage, fraction) -> {
-                            String label = stage == 0 ? "Verifying the IPSW" : stage == 1 ? "Decrypting the disk image" : "Unpacking iOS 6";
+                            String label = stage == 0 ? "驗證 IPSW 中" : stage == 1 ? "解密磁碟映像中" : "解包 iOS 6 中";
                             // Stage fractions mapped onto one advancing bar.
                             int base = stage == 0 ? 0 : stage == 1 ? 20 : 50;
                             int span = stage == 0 ? 20 : stage == 1 ? 30 : 50;
@@ -1303,7 +975,7 @@ public abstract class IosGuestHost extends Activity {
                 }
                 if (!preferences.edit().putString(FIRMWARE_KEY, generation).commit()) {
                     deleteTree(destination);
-                    throw new IOException("Unable to select the imported firmware");
+                    throw new IOException("無法選用匯入的韌體");
                 }
                 closeGuest();
                 if (downloaded || firmwareDownload.active()) firmwareDownload.clear();
@@ -1318,7 +990,7 @@ public abstract class IosGuestHost extends Activity {
             } catch (IOException | SecurityException error) {
                 if (!generation.equals(preferences.getString(FIRMWARE_KEY, ""))) deleteTree(destination);
                 if (downloaded) firmwareDownload.clear();
-                fail("Firmware import", false, error);
+                fail("韌體匯入", false, error);
             }
         });
     }
@@ -1339,7 +1011,7 @@ public abstract class IosGuestHost extends Activity {
         pruneStaging(getFilesDir(), staleSince, "\\.firmware-[A-Za-z0-9]+|\\.portquarry-ipsw-[A-Za-z0-9]+");
         pruneStaging(getCacheDir(), staleSince,
             "portquarry-app-[A-Za-z0-9]+|portquarry-buzzbee-[0-9]+\\.ipa|BuzzBee\\.ipa"
-                + "|portquarry-backup-[A-Za-z0-9]+\\.pqbackup|portquarry-import-[A-Za-z0-9]+\\.pqbackup");
+                + "");
     }
 
     private static void pruneStaging(File root, long staleSince, String names) {
@@ -1377,7 +1049,7 @@ public abstract class IosGuestHost extends Activity {
                 if (guestOpen && !NativeRuntime.nativeReturnHome()) onUi(this::openHome);
             } catch (IOException error) {
                 closeGuest();
-                fail("Home", true, error);
+                fail("主畫面", true, error);
             }
         });
     }
@@ -1391,18 +1063,12 @@ public abstract class IosGuestHost extends Activity {
 
 
     private void openHomeGuest(File root, boolean network) throws IOException {
-        File archive = copyBuzzBee();
-        try {
-            java.util.List<String> archives = new java.util.ArrayList<>();
-            for (File application : importedApplications()) archives.add(application.getAbsolutePath());
-            if (archive != null) archives.add(archive.getAbsolutePath());
-            NativeRuntime.nativeOpenHome(root.getAbsolutePath(), archives.toArray(new String[0]),
-                getCacheDir().getAbsolutePath(), deviceDataPath(), documentsDirectory().getAbsolutePath(),
-                network);
-            homeRunning = true;
-        } finally {
-            if (archive != null && !archive.delete()) Log.w(TAG, "Unable to remove the temporary BuzzBee archive");
-        }
+        java.util.List<String> archives = new java.util.ArrayList<>();
+        for (File application : importedApplications()) archives.add(application.getAbsolutePath());
+        NativeRuntime.nativeOpenHome(root.getAbsolutePath(), archives.toArray(new String[0]),
+            getCacheDir().getAbsolutePath(), deviceDataPath(), documentsDirectory().getAbsolutePath(),
+            network);
+        homeRunning = true;
     }
 
     /** Imported apps live here and appear on the Home screen, as in the iOS app's Documents/Apps. */
@@ -1422,7 +1088,7 @@ public abstract class IosGuestHost extends Activity {
             if (apps.length() > 0) apps.append(", ");
             apps.append(application.getName());
         }
-        return "Firmware: " + (root == null ? "not installed" : "iOS 6.0 (10A403) " + root.getName())
+        return "韌體：" + (root == null ? "未安裝" : "iOS 6.0 (10A403) " + root.getName())
             + "\nOptions: guest radios follow the guest Settings switches"
             + "\nApps: " + (apps.length() == 0 ? "none" : apps);
     }
@@ -1431,97 +1097,40 @@ public abstract class IosGuestHost extends Activity {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("text/plain");
-        intent.putExtra(Intent.EXTRA_TITLE, "PortQuarry-log.txt");
+        intent.putExtra(Intent.EXTRA_TITLE, "retrobox-ios6-log.txt");
         startActivityForResult(intent, EXPORT_LOG);
     }
 
     /** Shown at launch when the previous launch crashed. */
     private void offerCrashReport() {
         dialogBuilder()
-            .setTitle("PortQuarry closed unexpectedly last time")
+            .setTitle("iOS 6 客體上次異常結束")
             .setMessage("A crash report was saved on this device. To help us find the cause, save the file and "
                 + "send it to us on Discord or Telegram, or attach it to a GitHub issue, with a few words about "
                 + "what you were doing. The gear menu has the links. Nothing is sent unless you send it. You can "
                 + "also save it later with Export Log in the gear menu.")
-            .setPositiveButton("Save Report…", (dialog, which) -> chooseLogDestination())
-            .setNegativeButton("Not Now", null)
+            .setPositiveButton("儲存報告…", (dialog, which) -> chooseLogDestination())
+            .setNegativeButton("先不用", null)
             .show();
     }
 
     private void exportLog(Uri destination) {
         worker.post(() -> {
             try (OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
-                if (output == null) throw new IOException("Cannot write the selected file");
+                if (output == null) throw new IOException("無法寫入所選檔案");
                 DiagnosticLog.export(this, output);
-                onUi(() -> Toast.makeText(this, "Log exported", Toast.LENGTH_SHORT).show());
+                onUi(() -> Toast.makeText(this, "紀錄已匯出", Toast.LENGTH_SHORT).show());
             } catch (IOException | SecurityException error) {
-                onUi(() -> Toast.makeText(this, "Export failed: " + error.getMessage(), Toast.LENGTH_LONG).show());
+                onUi(() -> Toast.makeText(this, "匯出失敗：" + error.getMessage(), Toast.LENGTH_LONG).show());
             }
         });
     }
 
-    private String appVersionName() {
-        try {
-            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (android.content.pm.PackageManager.NameNotFoundException error) {
-            return "";
-        }
-    }
 
-    /** Asks the system file picker where to put the single backup file. */
-    private void chooseBackupDestination() {
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("application/zip");
-        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new java.util.Date());
-        intent.putExtra(Intent.EXTRA_TITLE, "PortQuarry-backup-" + stamp + ".pqbackup");
-        startActivityForResult(intent, EXPORT_ALL);
-    }
 
-    private void confirmImportAll() {
-        dialogBuilder()
-            .setTitle("Import All Records?")
-            .setMessage("This replaces every iOS 6 record and all imported apps on this device with the "
-                + "backup you choose. The firmware is not changed. Export your current records first if "
-                + "you may need them.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Choose Backup…", (dialog, which) -> chooseBackupSource())
-            .show();
-    }
 
-    private void chooseBackupSource() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        startActivityForResult(intent, IMPORT_ALL);
-    }
 
-    /** Marks the UI busy while a whole-guest transfer runs on the worker thread. */
-    private void beginTransfer(String message) {
-        showInstall(message, null, false);
-        busy = true;
-        running = false;
-        booting = false;
-        bootRevealing = false;
-        if (bootView != null) bootView.hideBoot();
-        screenOnForTransfer = true;
-        updateKeepScreenOn();
-        screen.clear();
-        updateControls(message);
-        DiagnosticLog.setState(message.toLowerCase(Locale.ROOT));
-    }
 
-    private void showTransferResult(String title, String message) {
-        DiagnosticLog.setState("stopped");
-        AlertDialog dialog = dialogBuilder()
-            .setTitle(title)
-            .setMessage(message == null || message.isEmpty() ? "Unknown error" : message)
-            .setPositiveButton("OK", null)
-            .setCancelable(false)
-            .create();
-        dialog.setOnDismissListener(ignored -> openHome());
-        dialog.show();
-    }
 
     private static void copyStream(InputStream input, OutputStream output) throws IOException {
         copyStream(input, output, -1, null, null);
@@ -1529,7 +1138,7 @@ public abstract class IosGuestHost extends Activity {
 
     private static void copyStream(InputStream input, OutputStream output, long total,
                                    TransferProgress progress, String label) throws IOException {
-        if (input == null) throw new IOException("Cannot read the selected file");
+        if (input == null) throw new IOException("無法讀取所選檔案");
         byte[] buffer = new byte[65536];
         long done = 0;
         int lastPct = -1;
@@ -1546,101 +1155,7 @@ public abstract class IosGuestHost extends Activity {
         }
     }
 
-    /**
-     * Stops the guest, snapshots every record and imported app to a staged file, then copies it
-     * to the destination chosen with the system file picker. The guest starts again afterwards.
-     */
-    private void exportAllRecords(Uri destination) {
-        if (busy || firmwareRoot() == null) return;
-        beginTransfer("Exporting all records…");
-        worker.post(() -> {
-            closeGuest();
-            homeRunning = false;
-            File staged = null;
-            String message = null;
-            Exception failure = null;
-            try {
-                staged = File.createTempFile("portquarry-backup-", ".pqbackup", getCacheDir());
-                String summary = NativeRuntime.nativeExportAll(deviceDataPath(),
-                    documentsDirectory().getAbsolutePath(), staged.getAbsolutePath(), appVersionName());
-                try (InputStream input = new FileInputStream(staged);
-                     OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
-                    if (output == null) throw new IOException("Cannot write the selected file");
-                    copyStream(input, output, staged.length(),
-                        (label, pct) -> showInstall(label, pct, false), "寫入備份檔…");
-                }
-                message = "Backup exported: " + summary;
-            } catch (Exception error) {
-                Log.e(TAG, "Export all records", error);
-                DiagnosticLog.write("Export all records failed: " + error);
-                failure = error;
-                // Do not leave a partial backup under a name the user may trust later.
-                try { DocumentsContract.deleteDocument(getContentResolver(), destination); } catch (Exception ignored) { }
-            } finally {
-                if (staged != null && staged.exists() && !staged.delete()) {
-                    Log.w(TAG, "Unable to remove the temporary backup");
-                }
-            }
-            String result = message;
-            Exception problem = failure;
-            onUi(() -> {
-                finishInstall(problem == null, problem == null ? "" : problem.getMessage());
-                screenOnForTransfer = false;
-                updateKeepScreenOn();
-                busy = false;
-                updateControls("");
-                showTransferResult(problem == null ? "Backup exported" : "Export failed",
-                    problem == null ? result : problem.getMessage());
-            });
-        });
-    }
 
-    /**
-     * Opens the selected backup, checks it completely and only then replaces the guest records
-     * and imported apps. The worker thread stops the guest first; the UI starts it again after.
-     */
-    private void importAllRecords(Uri source) {
-        if (busy || firmwareRoot() == null) return;
-        beginTransfer("Importing all records…");
-        worker.post(() -> {
-            closeGuest();
-            homeRunning = false;
-            File staged = null;
-            String message = null;
-            Exception failure = null;
-            try {
-                staged = File.createTempFile("portquarry-import-", ".pqbackup", getCacheDir());
-                try (InputStream input = getContentResolver().openInputStream(source);
-                     FileOutputStream output = new FileOutputStream(staged)) {
-                    copyStream(input, output, uriSize(source),
-                        (label, pct) -> showInstall(label, pct, false), "讀取備份檔…");
-                }
-                showInstall("Importing all records…", null, false);
-                String summary = NativeRuntime.nativeImportAll(deviceDataPath(),
-                    documentsDirectory().getAbsolutePath(), staged.getAbsolutePath());
-                message = "Backup imported: " + summary;
-            } catch (Exception error) {
-                Log.e(TAG, "Import all records", error);
-                DiagnosticLog.write("Import all records failed: " + error);
-                failure = error;
-            } finally {
-                if (staged != null && staged.exists() && !staged.delete()) {
-                    Log.w(TAG, "Unable to remove the temporary import");
-                }
-            }
-            String result = message;
-            Exception problem = failure;
-            onUi(() -> {
-                finishInstall(problem == null, problem == null ? "" : problem.getMessage());
-                screenOnForTransfer = false;
-                updateKeepScreenOn();
-                busy = false;
-                updateControls("");
-                showTransferResult(problem == null ? "Backup imported" : "Import failed",
-                    problem == null ? result : problem.getMessage());
-            });
-        });
-    }
 
     private java.util.List<File> importedApplications() {
         java.util.List<File> applications = new java.util.ArrayList<>();
@@ -1686,7 +1201,7 @@ public abstract class IosGuestHost extends Activity {
             try {
                 File directory = applicationsDirectory();
                 if (!directory.isDirectory() && !directory.mkdirs()) {
-                    throw new IOException("Cannot create the folder for imported apps");
+                    throw new IOException("無法建立匯入 App 的資料夾");
                 }
                 File staging = new File(directory, ".adding-" + System.nanoTime());
                 try {
@@ -1694,13 +1209,13 @@ public abstract class IosGuestHost extends Activity {
                         "複製到客體…", size, 0, 70, true);
                     showInstall("驗證 APP…", 75, false);
                     NativeRuntime.nativeValidateIpa(staging.getAbsolutePath());
-                    if (!staging.renameTo(target)) throw new IOException("Cannot save the imported app");
+                    if (!staging.renameTo(target)) throw new IOException("無法儲存匯入的 App");
                 } finally {
                     if (staging.exists() && !staging.delete()) Log.w(TAG, "Unable to remove a partial import");
                 }
             } catch (IOException | SecurityException error) {
                 installingApp = false;
-                fail("Add App", false, error instanceof IOException ? (IOException) error : new IOException(error));
+                fail("安裝 APP", false, error instanceof IOException ? (IOException) error : new IOException(error));
                 return;
             }
             if (guestOpen && homeRunning) {
@@ -1720,7 +1235,7 @@ public abstract class IosGuestHost extends Activity {
             finishInstall(true, "");
             onUi(() -> {
                 if (guestOpen && !homeRunning) {
-                    Toast.makeText(this, "Added to the Home screen", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "已加入主畫面", Toast.LENGTH_SHORT).show();
                 } else {
                     openHome();
                 }
@@ -1728,8 +1243,6 @@ public abstract class IosGuestHost extends Activity {
         });
     }
 
-    private static final int EXPORT_DATA = 0;
-    private static final int IMPORT_DATA = 1;
     private static final int CLEAR_DATA = 2;
 
     private String appDataStorage() {
@@ -1761,8 +1274,8 @@ public abstract class IosGuestHost extends Activity {
             ScrollView scroll = new ScrollView(IosGuestHost.this);
             scroll.addView(panel);
             dialog = dialogBuilder()
-                .setTitle(id.equals("/firmware") ? "Firmware" : id.equals("/data") ? "Guest Data" : version != null ? "Compatibility" : backups ? "Backups" : "App Files").setView(scroll)
-                .setPositiveButton("Done", null).show();
+                .setTitle(id.equals("/firmware") ? "韌體" : id.equals("/data") ? "客體資料" : version != null ? "相容性" : backups ? "備份" : "App 檔案").setView(scroll)
+                .setPositiveButton("完成", null).show();
             read();
         }
 
@@ -1776,10 +1289,10 @@ public abstract class IosGuestHost extends Activity {
             input.setText(initial);
             input.selectAll();
             dialogBuilder().setTitle(title).setView(input)
-                .setNegativeButton("Cancel", null).setPositiveButton("Save", (d, w) -> {
+                .setNegativeButton(android.R.string.cancel, null).setPositiveButton("儲存", (d, w) -> {
                     String name = input.getText().toString().trim();
                     if (name.isEmpty() || name.contains("/") || name.equals(".") || name.equals("..")) {
-                        Toast.makeText(IosGuestHost.this, "Invalid name", Toast.LENGTH_LONG).show();
+                        Toast.makeText(IosGuestHost.this, "名稱無效", Toast.LENGTH_LONG).show();
                         return;
                     }
                     run(action, child(name), source == null ? "" : source, null);
@@ -1788,30 +1301,30 @@ public abstract class IosGuestHost extends Activity {
 
         private void confirm(String title, Runnable task) {
             dialogBuilder().setTitle(title)
-                .setMessage("Changes restart iOS 6.").setNegativeButton("Cancel", null)
-                .setPositiveButton("Continue", (d, w) -> task.run()).show();
+                .setMessage("變更會重新啟動 iOS 6。").setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("繼續", (d, w) -> task.run()).show();
         }
 
         // A document provider can return arbitrary names or deep hierarchies.
         // Stage the entire selection privately before handing it to the guest.
         private void stageTree(Uri tree, String parentId, File destination, int depth, int[] remaining)
                 throws IOException {
-            if (depth > 64 || !destination.mkdir()) throw new IOException("Cannot stage folder");
+            if (depth > 64 || !destination.mkdir()) throw new IOException("無法準備資料夾");
             Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
             String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
             try (Cursor entries = getContentResolver().query(children, columns, null, null, null)) {
-                if (entries == null) throw new IOException("Cannot read folder");
+                if (entries == null) throw new IOException("無法讀取資料夾");
                 while (entries.moveToNext()) {
                     String childId = entries.getString(0);
                     String name = entries.getString(1);
                     if (--remaining[0] < 0 || !validName(name) || childId == null)
-                        throw new IOException("Invalid or oversized folder");
+                        throw new IOException("資料夾無效或過大");
                     File child = new File(destination, name);
                     if (DocumentsContract.Document.MIME_TYPE_DIR.equals(entries.getString(2))) {
                         stageTree(tree, childId, child, depth+1, remaining);
                     } else {
-                        if (!child.createNewFile()) throw new IOException("Duplicate filename");
+                        if (!child.createNewFile()) throw new IOException("檔名重複");
                         Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, childId);
                         copyArchive(getContentResolver().openInputStream(doc), child);
                     }
@@ -1819,7 +1332,7 @@ public abstract class IosGuestHost extends Activity {
                 Bundle extras = entries.getExtras();
                 if (extras != null && (extras.getBoolean(DocumentsContract.EXTRA_LOADING)
                         || extras.containsKey(DocumentsContract.EXTRA_ERROR)))
-                    throw new IOException("The provider has not finished loading the folder");
+                    throw new IOException("檔案提供者還沒載入完資料夾");
             }
         }
 
@@ -1847,7 +1360,7 @@ public abstract class IosGuestHost extends Activity {
             try { startActivityForResult(intent, code); }
             catch (ActivityNotFoundException error) {
                 picker = null;
-                Toast.makeText(IosGuestHost.this, "No document picker available", Toast.LENGTH_LONG).show();
+                Toast.makeText(IosGuestHost.this, "沒有可用的檔案選擇器", Toast.LENGTH_LONG).show();
             }
         }
 
@@ -1862,15 +1375,15 @@ public abstract class IosGuestHost extends Activity {
                     if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
                 }
             } catch (RuntimeException error) {
-                Toast.makeText(IosGuestHost.this, "Cannot read selected document", Toast.LENGTH_LONG).show();
+                Toast.makeText(IosGuestHost.this, "無法讀取所選檔案", Toast.LENGTH_LONG).show();
                 return;
             }
             if (!validName(name)) {
-                Toast.makeText(IosGuestHost.this, "Invalid document name", Toast.LENGTH_LONG).show();
+                Toast.makeText(IosGuestHost.this, "檔案名稱無效", Toast.LENGTH_LONG).show();
                 return;
             }
             String target = request == IMPORT_ZIP ? path : child(name);
-            confirm("Import " + name + " into " + path + "?",
+            confirm("把 " + name + " 匯入 " + path + "？",
                 () -> run(request == IMPORT_ZIP ? "unzip" : "import", target, request == IMPORT_TREE ? "folder" : "", uri));
         }
 
@@ -1882,7 +1395,7 @@ public abstract class IosGuestHost extends Activity {
                     d.dismiss();
                     settings[index] = values[selected];
                     showOptions(settings, null);
-                }).setNegativeButton("Cancel", null).show());
+                }).setNegativeButton(android.R.string.cancel, null).show());
         }
 
         private void showOptions(String[] settings, String error) {
@@ -1892,23 +1405,23 @@ public abstract class IosGuestHost extends Activity {
             String[] languages = {"","en","zh-Hans","zh-Hant","ja","ko","fr","de","es","it","pt","ru","nl","pl","tr","sv","ar"};
             String[] names = {"System","English","简体中文","繁體中文","日本語","한국어","Français","Deutsch","Español",
                 "Italiano","Português","Русский","Nederlands","Polski","Türkçe","Svenska","العربية"};
-            choices("Language", names, languages, 0, settings);
+            choices("語言", names, languages, 0, settings);
             String[] codes = Locale.getISOCountries();
             String[] regions = new String[codes.length+1];
             String[] labels = new String[regions.length];
             regions[0] = "";
-            labels[0] = "System";
+            labels[0] = "跟隨系統";
             for (int i = 0; i < codes.length; i++) {
                 regions[i+1] = codes[i];
                 labels[i+1] = new Locale("", codes[i]).getDisplayCountry();
             }
-            choices("Region", labels, regions, 1, settings);
-            choices("Frame-paced Touch", new String[]{"Automatic","On","Off"}, new String[]{"","on","off"}, 2, settings);
+            choices("地區", labels, regions, 1, settings);
+            choices("幀同步觸控", new String[]{"自動","開","關"}, new String[]{"","on","off"}, 2, settings);
             if (id.equals("com.rovio.angrybirdsrio") && version.equals("2.4.0"))
-                choices("Rio 2.4.0 HD Textures", new String[]{"On","Off"}, new String[]{"","off"}, 3, settings);
-            addAppDetail(panel, "System follows iOS 6 settings. Automatic touch pacing is on for Minecraft PE. Saving restarts iOS 6.");
-            addAction(panel, "Save", null, v -> run("configure", "", android.text.TextUtils.join("|", settings), null));
-            addAction(panel, "Reset to Defaults", null, v -> run("configure", "", "|||", null));
+                choices("Rio 2.4.0 高清材質", new String[]{"開","關"}, new String[]{"","off"}, 3, settings);
+            addAppDetail(panel, "跟隨系統指跟隨 iOS 6 設定。Minecraft PE 預設開幀同步觸控。儲存會重新啟動 iOS 6。");
+            addAction(panel, "儲存", null, v -> run("configure", "", android.text.TextUtils.join("|", settings), null));
+            addAction(panel, "還原預設", null, v -> run("configure", "", "|||", null));
         }
 
         private void showRows(String[] rows, String message) {
@@ -1918,47 +1431,47 @@ public abstract class IosGuestHost extends Activity {
             if (message != null) addAppDetail(panel, message);
             boolean writable = !id.equals("/firmware") && (!id.equals("/data") ||
                 path.equals("mobile/Media") || path.startsWith("mobile/Media/") || path.equals("tmp") || path.startsWith("tmp/"));
-            if (id.equals("/data") && !writable) addAppDetail(panel, "Edit files in mobile/Media or tmp.");
+            if (id.equals("/data") && !writable) addAppDetail(panel, "在 mobile/Media 或 tmp 裡編輯檔案。");
             if (snapshots) {
-                addAction(panel, "Create Backup", null, v -> prompt("Backup name", "", "backup"));
+                addAction(panel, "建立備份", null, v -> prompt("備份名稱", "", "backup"));
             } else if (!path.isEmpty()) {
                 addAppDetail(panel, path);
-                addAction(panel, "Up One Folder", null, v -> {
+                addAction(panel, "上一層資料夾", null, v -> {
                     path = path.substring(0, Math.max(0, path.lastIndexOf('/')));
                     read();
                 });
                 if (writable) {
-                    addAction(panel, "New Folder", null, v -> prompt("Folder name", "", "mkdir"));
-                    addAction(panel, "Import File", null, v -> pick(IMPORT_FILE, null));
-                    addAction(panel, "Import Folder", null, v -> pick(IMPORT_TREE, null));
-                    addAction(panel, "Extract ZIP Here", null, v -> pick(IMPORT_ZIP, null));
+                    addAction(panel, "新增資料夾", null, v -> prompt("資料夾名稱", "", "mkdir"));
+                    addAction(panel, "匯入檔案", null, v -> pick(IMPORT_FILE, null));
+                    addAction(panel, "匯入資料夾", null, v -> pick(IMPORT_TREE, null));
+                    addAction(panel, "在此解壓 ZIP", null, v -> pick(IMPORT_ZIP, null));
                     if (source != null) {
-                        addAction(panel, "Paste " + new File(source).getName(), null,
-                            v -> prompt("Paste as", new File(source).getName(), operation));
-                        addAction(panel, "Cancel Paste", null, v -> { source = null; read(); });
+                        addAction(panel, "貼上 " + new File(source).getName(), null,
+                            v -> prompt("貼上為", new File(source).getName(), operation));
+                        addAction(panel, "取消貼上", null, v -> { source = null; read(); });
                     }
                 }
             }
-            if (rows.length == 0 && message == null) addAppDetail(panel, snapshots ? "No backups" : "Empty folder");
+            if (rows.length == 0 && message == null) addAppDetail(panel, snapshots ? "沒有備份" : "空資料夾");
             for (int i = 0; i < rows.length; i += 4) {
                 boolean folder = rows[i].equals("d");
                 String name = rows[i+1];
                 String key = child(name);
                 String size = android.text.format.Formatter.formatFileSize(IosGuestHost.this, Long.parseLong(rows[i+2]));
                 if (snapshots) {
-                    addAction(panel, name + " · " + size, null, v -> confirm("Replace current data with " + name + "?",
+                    addAction(panel, name + " · " + size, null, v -> confirm("以 " + name + " 取代目前資料？",
                         () -> run("restore", name, "", null)));
                     addAppDetail(panel, java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(Long.parseLong(rows[i+3])*1000L)));
                 } else {
                     addAction(panel, folder ? name + "/" : name + " · " + size, null, v -> {
                         if ((path.isEmpty() || !writable) && folder) { path = key; read(); return; }
                         if (!writable) return;
-                        String[] options = {folder ? "Open" : "Export", "Copy", "Move", "Delete"};
+                        String[] options = {folder ? "開啟" : "匯出", "複製", "移動", "刪除"};
                         dialogBuilder().setTitle(name).setItems(options, (d, index) -> {
                             if (index == 0) {
                                 if (folder) { path = key; read(); } else pick(EXPORT_FILE, name);
                             } else if (index == 3) {
-                                confirm("Delete " + name + " and its contents?", () -> run("delete", key, "", null));
+                                confirm("刪除 " + name + " 與其內容？", () -> run("delete", key, "", null));
                             } else {
                                 source = key;
                                 operation = index == 1 ? "copy" : "move";
@@ -1975,7 +1488,7 @@ public abstract class IosGuestHost extends Activity {
             String current = path;
             boolean writing = !op.equals("settings") && !op.equals("list") && !op.equals("backups") && !op.equals("export");
             panel.removeAllViews();
-            addAppDetail(panel, "Working…");
+            addAppDetail(panel, "處理中…");
             panel.addView(fileBar, new LinearLayout.LayoutParams(-1, -2));
             if (uri != null) fileBar.show("匯入檔案…", null, false);
             Runnable task = () -> {
@@ -1991,7 +1504,7 @@ public abstract class IosGuestHost extends Activity {
                             int[] lastPct = {-1};
                             try (InputStream in = getContentResolver().openInputStream(uri);
                                  FileOutputStream out = new FileOutputStream(temp)) {
-                                if (in == null) throw new IOException("Cannot read the selected file");
+                                if (in == null) throw new IOException("無法讀取所選檔案");
                                 byte[] buffer = new byte[65536];
                                 for (int n; (n = in.read(buffer)) != -1; ) {
                                     out.write(buffer, 0, n);
@@ -2014,7 +1527,7 @@ public abstract class IosGuestHost extends Activity {
                     if (op.equals("export")) {
                         try (InputStream in = new java.io.FileInputStream(temp);
                              OutputStream out = getContentResolver().openOutputStream(uri)) {
-                            if (out == null) throw new IOException("Cannot write document");
+                            if (out == null) throw new IOException("無法寫入檔案");
                             copyStream(in, out, temp.length(),
                                 (label, pct) -> fileBar.show(label, pct, false), "匯出檔案…");
                         }
@@ -2039,93 +1552,7 @@ public abstract class IosGuestHost extends Activity {
         }
     }
 
-    private void showAppDetails(AlertDialog settings, File application, String name) {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(22), dp(8), dp(22), dp(6));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(panel);
-        AlertDialog dialog = dialogBuilder().setTitle(name).setView(scroll)
-            .setPositiveButton("Back", null).show();
-        refreshAppDetails(settings, dialog, panel, application, null);
-    }
 
-    private void refreshAppDetails(AlertDialog settings, AlertDialog dialog, LinearLayout panel,
-                                   File application, String message) {
-        panel.removeAllViews();
-        addAppDetail(panel, "Loading app details…");
-        worker.post(() -> {
-            String[] fields = null;
-            String failure = null;
-            File archive = application;
-            try {
-                if (archive == null) {
-                    archive = copyBuzzBee();
-                    if (archive == null) throw new IOException("BuzzBee is not bundled in this build.");
-                }
-                fields = NativeRuntime.nativeAppDetails(archive.getAbsolutePath(), deviceDataPath(), appDataStorage());
-            } catch (IOException error) {
-                failure = error.getMessage();
-            } finally {
-                if (application == null && archive != null && !archive.delete()) {
-                    Log.w(TAG, "Unable to remove the temporary BuzzBee archive");
-                }
-            }
-            String[] details = fields;
-            String errorMessage = failure;
-            onUi(() -> {
-                if (!dialog.isShowing()) return;
-                panel.removeAllViews();
-                if (details != null) {
-                    dialog.setTitle(details[0]);
-                    addAppDetail(panel, "Name: " + details[0]);
-                    addAppDetail(panel, "Bundle Identifier: " + details[1]);
-                    addAppDetail(panel, "Version: " + (details[2].isEmpty() ? "Unknown" : details[2]));
-                    addAppDetail(panel, "Minimum iOS: " + (details[3].isEmpty() ? "Unknown" : details[3]));
-                    String size = details[4].isEmpty() ? "No data yet" :
-                        android.text.format.Formatter.formatFileSize(this, Long.parseLong(details[4]));
-                    addAppDetail(panel, "App Data: " + size);
-                } else if (errorMessage != null) {
-                    addAppDetail(panel, errorMessage);
-                }
-                addAction(panel, "Open", null, view -> {
-                    if (busy) return;
-                    dialog.dismiss();
-                    settings.dismiss();
-                    if (application != null) openApplication(Uri.fromFile(application));
-                    else openBundledApplication();
-                }).setEnabled(firmwareRoot() != null);
-                if (details != null) {
-                    boolean hasData = !details[4].isEmpty();
-                    boolean canImport = hasData && Boolean.parseBoolean(details[5]);
-                    addAction(panel, "Compatibility", null, v -> new GuestFiles(details[1], false, details[2])).setEnabled(hasData);
-                    addAction(panel, "App Files", null, v -> new GuestFiles(details[1], false)).setEnabled(hasData);
-                    addAction(panel, "Backups", null, v -> new GuestFiles(details[1], true)).setEnabled(hasData);
-                    addAction(panel, "Export Data", null, view ->
-                        changeAppData(settings, dialog, panel, application, details[1], EXPORT_DATA))
-                        .setEnabled(hasData);
-                    addAction(panel, "Import Data", null, view ->
-                        confirmAppDataChange(settings, dialog, panel, application, details[1], IMPORT_DATA))
-                        .setEnabled(canImport);
-                    addAction(panel, "Clear Data", null, view ->
-                        confirmAppDataChange(settings, dialog, panel, application, details[1], CLEAR_DATA))
-                        .setEnabled(hasData);
-                    if (hasData && !canImport) {
-                        addAppDetail(panel, "To import, place the backup in App Data/" + details[1]
-                            + " inside PortQuarry’s external files folder.");
-                    }
-                }
-                if (application != null) {
-                    addAction(panel, "Remove", null, view -> confirmRemoval(application, () -> {
-                        dialog.dismiss();
-                        settings.dismiss();
-                        showSettings();
-                    }));
-                }
-                if (message != null) addAppDetail(panel, message);
-            });
-        });
-    }
 
     private void addAppDetail(LinearLayout panel, String value) {
         TextView line = text(14, TEXT, false);
@@ -2135,71 +1562,8 @@ public abstract class IosGuestHost extends Activity {
         panel.addView(line);
     }
 
-    private void confirmAppDataChange(AlertDialog settings, AlertDialog dialog, LinearLayout panel,
-                                      File application, String identifier, int action) {
-        boolean importing = action == IMPORT_DATA;
-        String title = importing ? "Import Data" : "Clear Data";
-        dialogBuilder()
-            .setTitle(title)
-            .setMessage(importing ? "This replaces the app’s current data for each folder included in the backup."
-                : "This deletes the app’s Documents and Library data. The app stays installed.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton(title, (confirmation, which) ->
-                changeAppData(settings, dialog, panel, application, identifier, action))
-            .show();
-    }
 
-    private void changeAppData(AlertDialog settings, AlertDialog dialog, LinearLayout panel,
-                               File application, String identifier, int action) {
-        if (busy) return;
-        panel.removeAllViews();
-        addAppDetail(panel, "Working…");
-        Runnable change = () -> {
-            String message;
-            try {
-                String path = NativeRuntime.nativeAppDataChange(action, deviceDataPath(), appDataStorage(), identifier);
-                if (action == EXPORT_DATA) message = "Exported to " + path;
-                else message = action == IMPORT_DATA ? "App data imported." : "App data cleared.";
-            } catch (IOException error) {
-                message = error.getMessage();
-            }
-            String result = message;
-            onUi(() -> {
-                if (dialog.isShowing()) refreshAppDetails(settings, dialog, panel, application, result);
-            });
-        };
-        File root = firmwareRoot();
-        if (action != EXPORT_DATA && root != null && running) {
-            boolean network = true;
-            // startGuest closes the guest and suspended apps on the worker before changing data.
-            startGuest("iOS 6", () -> {
-                change.run();
-                openHomeGuest(root, network);
-            });
-        } else {
-            worker.post(() -> {
-                if (action != EXPORT_DATA) closeGuest();
-                change.run();
-            });
-        }
-    }
 
-    private void openBundledApplication() {
-        File root = firmwareRoot();
-        if (root == null || busy) return;
-        boolean network = true;
-        startGuest("BuzzBee", () -> {
-            File archive = copyBuzzBee();
-            if (archive == null) throw new IOException("BuzzBee is not bundled in this build.");
-            try {
-                try (ParcelFileDescriptor source = ParcelFileDescriptor.open(archive, ParcelFileDescriptor.MODE_READ_ONLY)) {
-                    if (!openApplication(root, source, network)) throw new IOException("Unable to open BuzzBee");
-                }
-            } finally {
-                if (!archive.delete()) Log.w(TAG, "Unable to remove the temporary BuzzBee archive");
-            }
-        });
-    }
 
     /** SpringBoard's delete button asks first, as iOS does, then removes the imported app. */
     private void confirmRemoval(File application) {
@@ -2219,12 +1583,12 @@ public abstract class IosGuestHost extends Activity {
         }
         String title = application.getName().replaceFirst("(?i)\\.ipa$", "");
         dialogBuilder()
-            .setTitle("Remove “" + title + "”?")
-            .setMessage("The app is deleted from PortQuarry.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Remove", (dialog, which) -> worker.post(() -> {
+            .setTitle("移除「" + title + "」？")
+            .setMessage("這個 App 會從客體刪除。")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("移除", (dialog, which) -> worker.post(() -> {
                 if (!application.delete() && application.exists()) {
-                    fail("Remove App", false, new IOException("Cannot delete " + application.getName()));
+                    fail("移除 App", false, new IOException("無法刪除 " + application.getName()));
                     return;
                 }
                 onUi(removed);
@@ -2259,14 +1623,14 @@ public abstract class IosGuestHost extends Activity {
                     try (ParcelFileDescriptor source = ParcelFileDescriptor.open(
                             archive, ParcelFileDescriptor.MODE_READ_ONLY)) {
                         if (!openApplication(root, source, network)) {
-                            throw new IOException("Unable to seek in the copied IPA");
+                            throw new IOException("無法定位複製的 IPA");
                         }
                     }
                 } finally {
                     if (!archive.delete()) Log.w(TAG, "Unable to remove the temporary IPA");
                 }
             } catch (SecurityException error) {
-                throw new IOException("Cannot read the selected file", error);
+                throw new IOException("無法讀取所選檔案", error);
             }
         });
     }
@@ -2276,45 +1640,7 @@ public abstract class IosGuestHost extends Activity {
             getCacheDir().getAbsolutePath(), deviceDataPath(), network);
     }
 
-    private void openSafari() {
-        EditText address = new EditText(themedContext());
-        address.setSingleLine(true);
-        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        address.setText(preferences.getString(SAFARI_ADDRESS, "http://info.cern.ch/"));
-        AlertDialog dialog = dialogBuilder().setTitle("Open Safari")
-            .setMessage("Open an address in iOS 6 Safari using your device’s internet connection.")
-            .setView(address).setNegativeButton("Cancel", null).setPositiveButton("Open", null).create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String url = address.getText().toString().trim();
-            Uri parsed = Uri.parse(url);
-            if (!("http".equals(parsed.getScheme()) || "https".equals(parsed.getScheme()))
-                    || parsed.getHost() == null || url.length() > 4096 || !url.matches("[!-~]+")) {
-                address.setError("Enter a full http:// or https:// address.");
-                return;
-            }
-            preferences.edit().putString(SAFARI_ADDRESS, url).apply();
-            dialog.dismiss();
-            openSystemApp("Safari", "com.apple.mobilesafari", url);
-        }));
-        dialog.show();
-    }
 
-    private void openSystemApp(String title, String identifier, String url) {
-        File root = firmwareRoot();
-        if (root == null || busy) return;
-        boolean network = url != null || true;
-        worker.post(() -> {
-            try {
-                if (guestOpen && NativeRuntime.nativeOpenShortcut(identifier, network, url)) return;
-                onUi(() -> {
-                    if (!busy) startGuest(title, () -> NativeRuntime.nativeOpenSystemApp(root.getAbsolutePath(),
-                        deviceDataPath(), identifier, network, url));
-                });
-            } catch (IOException error) {
-                fail(title, false, error);
-            }
-        });
-    }
 
     private String deviceDataPath() {
         return new File(getFilesDir(), "ios6-data").getAbsolutePath();
@@ -2332,7 +1658,7 @@ public abstract class IosGuestHost extends Activity {
         bootRevealing = false;
         screen.clear();
         bootView.showBoot(firmwareRoot());
-        updateControls("Starting " + title + "…");
+        updateControls("啟動 " + title + " 中…");
         DiagnosticLog.setState("starting " + title);
         worker.post(() -> {
             closeGuest();
@@ -2346,7 +1672,7 @@ public abstract class IosGuestHost extends Activity {
                 while (true) {
                     long remaining = deadline - SystemClock.uptimeMillis();
                     if (remaining <= 0) {
-                        throw new IOException("Timed out waiting for the first iOS frame");
+                        throw new IOException("等待 iOS 第一幀逾時");
                     }
                     if (NativeRuntime.nativeRender((int) Math.min(remaining, 100), renderPixels)) {
                         break;
@@ -2363,27 +1689,8 @@ public abstract class IosGuestHost extends Activity {
         });
     }
 
-    /** RetroBox build: BuzzBee.ipa needs Apple's linker to build, so it is optional here.
-        Returns a temp copy, or null when this build does not bundle it. */
-    private File copyBuzzBee() throws IOException {
-        InputStream source;
-        try {
-            source = getAssets().open("BuzzBee.ipa");
-        } catch (IOException missing) {
-            return null;
-        }
-        File archive = File.createTempFile("portquarry-buzzbee-", ".ipa", getCacheDir());
-        try {
-            copyArchive(source, archive);
-        } catch (IOException error) {
-            archive.delete();
-            throw error;
-        }
-        return archive;
-    }
-
     private void copyArchive(InputStream source, File archive) throws IOException {
-        if (source == null) throw new IOException("Cannot read the selected file");
+        if (source == null) throw new IOException("無法讀取所選檔案");
         try (InputStream input = source; FileOutputStream output = new FileOutputStream(archive)) {
             byte[] buffer = new byte[8192];
             for (int length; (length = input.read(buffer)) != -1; ) output.write(buffer, 0, length);
@@ -2517,10 +1824,10 @@ public abstract class IosGuestHost extends Activity {
         boolean ready = firmwareRoot() != null;
         onIosControlsChanged(busy, ready);
         placeholder.setVisibility((!running || busy) && !booting && !bootRevealing ? View.VISIBLE : View.GONE);
-        placeholderTitle.setText(ready ? "iOS 6" : "Set up iOS 6");
+        placeholderTitle.setText(ready ? "iOS 6" : "設定 iOS 6");
         placeholderDetails.setTextColor(failed ? ERROR : MUTED);
         placeholderDetails.setText(busy || failed ? message
-            : ready ? "iPhone 4" : "Download iOS 6 from Apple or choose a firmware file already on this device.");
+            : ready ? "iPhone 4" : "從 Apple 下載 iOS 6，或選擇裝置上已有的韌體檔案。");
         placeholderAction.setVisibility(!busy && ready ? View.VISIBLE : View.GONE);
         firmwareChoices.setVisibility(!busy && !ready ? View.VISIBLE : View.GONE);
         progress.setVisibility(busy && !booting && !bootRevealing ? View.VISIBLE : View.GONE);

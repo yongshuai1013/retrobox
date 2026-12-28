@@ -184,7 +184,7 @@ final class CameraFeed {
     }
 
     private void fail(Exception error) {
-        Log.w("PortQuarry", "Camera preview unavailable", error);
+        Log.w("RetroBoxIos", "Camera preview unavailable", error);
         clear();
     }
 

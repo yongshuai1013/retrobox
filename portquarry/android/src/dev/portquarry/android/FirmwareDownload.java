@@ -41,7 +41,7 @@ final class FirmwareDownload {
     void start(Context context) throws IOException {
         if (active()) return;
         DownloadManager.Request request = new DownloadManager.Request(SOURCE)
-            .setTitle("PortQuarry · iOS 6.0")
+            .setTitle("RetroBox · iOS 6.0")
             .setMimeType("application/octet-stream")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
             .setDestinationInExternalFilesDir(context, null, "iPhone3,1_6.0_10A403_Restore.ipsw");

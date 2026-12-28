@@ -175,7 +175,7 @@ final class DiagnosticLog {
         String stamp = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US).format(new Date());
         // Appends, like the runtime's own output to the same file.
         try (OutputStream output = new FileOutputStream(current, true)) {
-            output.write(("[PortQuarry " + stamp + "] " + message + "\n").getBytes(StandardCharsets.UTF_8));
+            output.write(("[RetroBox " + stamp + "] " + message + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException ignored) {
             // A full disk shouldn't stop the guest.
         }
@@ -250,7 +250,7 @@ final class DiagnosticLog {
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         if (manager != null) manager.getMemoryInfo(memory);
-        return "PortQuarry " + version + ", Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT
+        return "RetroBox " + version + ", Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT
             + "), " + Build.MANUFACTURER + " " + Build.MODEL + ", " + Build.SUPPORTED_ABIS[0]
             + "\nMemory " + String.format(Locale.US, "%.1f", memory.totalMem / 1073741824.0) + " GB, thermal "
             + thermalStatus() + "\n";

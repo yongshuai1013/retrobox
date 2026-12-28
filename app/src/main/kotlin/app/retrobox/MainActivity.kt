@@ -434,7 +434,7 @@ class MainActivity : Activity() {
                 if (target == ScreenActivity.IOS_ID) {
                     val prefs = getSharedPreferences("portquarry", MODE_PRIVATE)
                     val header = base +
-                        "guest: iPhone 4, iOS 6.0 (PortQuarry), running: ${IosGuestHost.guestRunning}\n" +
+                        "guest: iPhone 4, iOS 6.0 (10A403), running: ${IosGuestHost.guestRunning}\n" +
                         "firmware: ${prefs.getString("firmware", "")}\n" +
                         "diagnostic log: ${if (prefs.getBoolean("diagnosticLog", false)) "on" else "off"}"
                     thread {

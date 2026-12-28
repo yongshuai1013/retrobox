@@ -53,13 +53,8 @@
     <string name="restore_done">還原完成，下次開機生效。</string>
     <string name="restore_failed">還原失敗：%1$s</string>
     <string name="restore_no_images">所選資料夾裡沒有 .img 映像檔</string>
-    <string name="ios_backup_note">一個 .pqbackup 檔，含全部紀錄（備忘、聯絡人、照片、簡訊、Safari、App 資料）與匯入的 App，不含韌體；還原會全覆寫目前的紀錄與 App。客體必須關機。備份可能含個人資料，妥善保存。</string>
-    <string name="ios_backup_guest">備份到檔案…</string>
-    <string name="ios_restore_guest">從檔案還原…</string>
-    <string name="ios_restore_warning">還原會取代目前全部紀錄與匯入的 App，韌體不變，目前的內容無法復原。需要時先備份一份。繼續？</string>
-    <string name="ios_backup_done">備份完成：%1$s</string>
-    <string name="ios_restore_done">還原完成：%1$s</string>
-    <string name="ios_ipsw_note">把已安裝的 iOS 系統壓回 IPSW 形狀（zip＋加密 rootfs.dmg），可再匯入回來重建客體；不是蘋果簽名，刷不回真機。不含紀錄與匯入的 App，那些用上面的備份。客體必須關機，壓縮需要幾分鐘與數 GB 暫存空間。</string>
+    <string name="ios_ipsw_section">原生映像</string>
+    <string name="ios_ipsw_note">把已安裝的 iOS 系統壓回 IPSW 形狀（zip＋加密 rootfs.dmg），可再匯入回來重建客體；不是蘋果簽名，刷不回真機。不含紀錄與匯入的 App。客體必須關機，壓縮需要幾分鐘與數 GB 暫存空間。</string>
     <string name="ios_ipsw_guest">壓回 IPSW 檔案…</string>
     <string name="ios_ipsw_done">壓回 IPSW 完成：%1$s</string>
     <string name="network_note">客體的 WiFi 與行動數據走手機的網路；立即生效。</string>
@@ -70,7 +65,7 @@
 
     <string name="new_system">新系統</string>
     <string name="ios6_title">iPhone 4</string>
-    <string name="ios6_detail">iOS 6.0（PortQuarry）</string>
+    <string name="ios6_detail">iOS 6.0（10A403）</string>
     <string name="add_system">新增一套系統（匯入韌體）</string>
     <string name="more">更多</string>
     <string name="rename">重新命名</string>
