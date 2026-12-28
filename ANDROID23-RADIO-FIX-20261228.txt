@@ -173,3 +173,17 @@ ROUND: diag2220——Wi-Fi stop 修好、watchdog v1 失效
   修好後格仍灰（數據 CONNECTED 時截圖），下一步才查
   Samsung StatusBarPolicy 的格色來源（可能跟行動 inet 或
   data state 欄位綁）。
+
+ROUND: diag2239——watchdog v2 仍未 toggle（判定邏輯 bug）
+- Wi-Fi inet 滿格（published=100、Wi-Fi 圖標正常），但行動數據
+  終局仍是 MDST disable（SUCCESS×4、disable×2、enable×1，
+  最後 trySetupData isDataAllowed=false）；shim ICM code 14 ×0。
+- v2 死因：判定寫成「任一通道活就 continue」，netcfg 介面在
+  MDST teardown 後可能還留著 UP+舊 IP（f=2）→ 永遠否決
+  registry 的斷線（s=0）。v3 改 registry 權威：s=0 就 toggle，
+  s=9 才看 netcfg fallback；logmsg 加 /system/bin/log 寫 logcat
+  （stdout/kmsg 在 diag 裡收不到，v2 的 log 全消失，這次直接
+  對得到）；前三次輪詢印 raw dumpsys/netcfg 行驗格式。
+- 格子：此輪截圖時行動數據正被 disable，灰格仍可由狀態解釋；
+  v3 若修好後數據 CONNECTED 時截圖仍灰，才查 Samsung 格色
+  是否綁行動 inet（Wi-Fi default 時行動 inet 不 publish）。
