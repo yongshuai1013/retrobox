@@ -6998,6 +6998,9 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_getrlimit
     case __NR_getrlimit:
 #endif
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+        break;
+#endif
 #ifdef __NR_madvise
     case __NR_madvise: {
         /* diag8new16: zygote-spawned threads die at pc=0 immediately
