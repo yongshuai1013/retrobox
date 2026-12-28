@@ -214,6 +214,29 @@ void guest_fs_fake(const char *path, struct statfs *st)
 static const char CGROUP_TEXT[] = "2:cpu:/\n";
 
 /*
+ * RetroBox Google 1.1（trout）：BluetoothDeviceService 解析
+ * /proc/cpuinfo 的 Hardware 欄，組出藍牙電源路徑
+ * /sys/module/board_<hardware>/parameters/bluetooth_power_on。
+ * 宿主 cpuinfo 是新 ARM 形狀、沒有 Hardware 行，解析失敗後路徑
+ * 留空，開藍牙永遠 Can't open（diag 20261228-0950）。只在廠商檔
+ * 開 GUEST_CPUINFO_TROUT 時，代答 trout 世代的舊 ARM cpuinfo；
+ * 其他客體不動，照讀宿主那份。
+ */
+static const char CPUINFO_TROUT_TEXT[] =
+    "Processor\t: ARMv6-compatible processor rev 2 (v6l)\n"
+    "BogoMIPS\t: 519.37\n"
+    "Features\t: swp half thumb fastmult vfp edsp java\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 6TEJ\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xb36\n"
+    "CPU revision\t: 2\n"
+    "\n"
+    "Hardware\t: trout\n"
+    "Revision\t: 0000\n"
+    "Serial\t\t: 0000000000000000\n";
+
+/*
  * ★★★★★ СПИСОК СЕТЕВЫХ УСТРОЙСТВ — НАШ, А НЕ ХОЗЯЙСКИЙ.
  *
  * `/sys/class/net` гостю подменяет дерево (там лежит одна петля), а этот файл
@@ -682,6 +705,9 @@ int guest_fs_try_open(const char *path, int flags, int *fd)
      * датой, а по постоянной хозяина не узнать. Без `-r` не вмешиваемся (то же
      * правило, что у 0061).
      */
+    if (!strcmp(path, "/proc/cpuinfo") && getenv("GUEST_CPUINFO_TROUT")) {
+        return give_text(CPUINFO_TROUT_TEXT, sizeof CPUINFO_TROUT_TEXT - 1, fd);
+    }
     if (!strcmp(path, "/proc/version") && qemu_uname_release && *qemu_uname_release) {
         char t[192];
         int k = snprintf(t, sizeof t, "Linux version %s (android-build@localhost) "
