@@ -50,7 +50,9 @@ while true; do
     # 非互動 sh 遇 simple command exec 失敗會直接退出（diag1005：
     # stub 一被判死 init.svc 就 stopped，radiod 跟著收攤）。父殼留在
     # 迴圈裡重試，服務形狀恆 running。
-    ( sleep 3600 )
+    # 一律完整路徑：服務 PATH 可能沒有 /system/bin，裸 sleep 會
+    # not found 讓迴圈空轉燒 CPU，stub 隨後被判死（diag1205）。
+    ( /system/bin/toolbox sleep 3600 ) || ( /system/bin/sleep 3600 ) || ( sleep 3600 )
 done
 END
 system/etc/rb-dhcp.sh <<END
@@ -61,6 +63,16 @@ system/etc/rb-dhcp.sh <<END
 # iprenew 只有「介面」。跳過 -f／-h 與其值，最後一個裸參數就是介面；
 # 沒有任何參數時退回 eth0（舊版形狀）。介面名錯了，框架等的
 # dhcp.<介面>.result 永遠不會出現，DHCP 就逾時。
+# setprop 二進位不一定在（Samsung 2.3 只有 toolbox applet，服務的
+# PATH 也可能找不到）——裸呼叫會 not found 被跳過、script 卻繼續
+# 跑完，框架等不到 dhcp.<iface>.result 逾時（diag1205：八行
+# setprop 全滅、toolbox sleep 照樣跑，Obtaining IP 卡死）。
+# 統一走完整路徑備援。
+if [ -x /system/bin/setprop ]; then
+    setprop() { /system/bin/setprop "$@"; }
+else
+    setprop() { /system/bin/toolbox setprop "$@"; }
+fi
 IF=eth0
 skip=0
 for a in "$@"; do

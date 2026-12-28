@@ -37,6 +37,8 @@ while true; do
     # 子殼隔離：sleep exec 失敗（Samsung 腳本形狀）時只有子殼死、
     # 父殼繼續迴圈；服務恆 running，radiod 的 org.bluez 不會被放掉
     # （diag1005 btld stub 秒死→bluedroid 逾時＋D-Bus fallback 撲空）。
-    ( sleep 3600 )
+    # 一律完整路徑：服務 PATH 可能沒有 /system/bin，裸 sleep 會
+    # not found 讓迴圈空轉（diag1205 同型）。
+    ( /system/bin/toolbox sleep 3600 ) || ( /system/bin/sleep 3600 ) || ( sleep 3600 )
 done
 END

@@ -42,6 +42,12 @@ system/etc/rb-wlan-loader.sh <<END
 #!/system/bin/sh
 # RetroBox HTC 1.6：假 wlan_loader。驅動不存在，介面 eth0 由
 # radiod 扮演；回 status=ok 讓 framework 繼續啟 supplicant。
+# setprop 二進位缺失時裸呼叫會被跳過（diag1205 同型），走備援。
+if [ -x /system/bin/setprop ]; then
+    setprop() { /system/bin/setprop "$@"; }
+else
+    setprop() { /system/bin/toolbox setprop "$@"; }
+fi
 setprop wlan.driver.status ok
 exec /system/bin/sleep 2
 END
@@ -57,6 +63,11 @@ key 116 POWER WAKE
 END
 system/etc/rb-wlan-unloader.sh <<END
 #!/system/bin/sh
+if [ -x /system/bin/setprop ]; then
+    setprop() { /system/bin/setprop "$@"; }
+else
+    setprop() { /system/bin/toolbox setprop "$@"; }
+fi
 setprop wlan.driver.status unloaded
 exec /system/bin/sleep 2
 END

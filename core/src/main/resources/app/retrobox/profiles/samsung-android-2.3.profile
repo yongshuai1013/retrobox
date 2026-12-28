@@ -129,6 +129,12 @@ mobiledata.interfaces = pdp0,rmnet0,eth0,gprs,ppp0
 system/etc/rb-macloader.sh <<END
 #!/system/bin/sh
 mkdir -p /data/wifi /efs/wifi
+# 同 rb-dhcp.sh：setprop 二進位缺失時裸呼叫會被跳過（diag1205）。
+if [ -x /system/bin/setprop ]; then
+    setprop() { /system/bin/setprop "$@"; }
+else
+    setprop() { /system/bin/toolbox setprop "$@"; }
+fi
 setprop wlan.driver.status ok
 exec /system/bin/sleep 2
 END

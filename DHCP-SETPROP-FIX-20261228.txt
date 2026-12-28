@@ -1,0 +1,56 @@
+2.3.3 Wi-Fi stuck at "Obtaining IP address" (diag1205)
+Status: implemented (profiles only). Needs on-device retest.
+
+======================================================================
+SYMPTOM (after 60ee11b event fix)
+======================================================================
+2.3.3 GT-I9000: Bluetooth toggles, status-bar icons normal.
+Wi-Fi associates (radiod CONNECTED, framework advances to
+OBTAINING_IPADDR "Obtaining IP address from RetroBox...") but
+DHCP never completes. prop.log: dhcp.eth0.result cleared,
+ctl.start=dhcpcd:-ABK eth0, then NOTHING — no dhcp.eth0.* props.
+
+======================================================================
+ROOT CAUSE: bare `setprop` calls in rb-dhcp.sh never exec on Samsung
+======================================================================
+Evidence chain (diag1205):
+- service dhcpcd DID start: start.log shows sh (pid 14897) 9 ms
+  after ctl.start, and its /system/bin/toolbox child at +259 ms
+  (the script's sleep fallback — script ran to completion).
+- But ZERO setprop execs in start.log and zero dhcp.eth0.* props
+  in prop.log. The script's eight bare `setprop ...` lines all
+  failed silently: on this guest `setprop` is not resolvable
+  (no /system/bin/setprop file — toolbox applet only — and/or
+  the init-service PATH lacks /system/bin). mksh reports
+  "not found" and CONTINUES (exec-not-found does not exit a
+  non-interactive shell), so the script completes "successfully"
+  without setting anything. Framework waits forever for
+  dhcp.eth0.result=ok.
+- Same latent shape in the supplicant/bt stubs: bare
+  `( sleep 3600 )` not-found makes the keepalive loop spin hot;
+  radiod.log line 28 again shows the stub judged stopped seconds
+  after start (masked by f62be77 revive(), but fragile + CPU burn).
+
+FIX (all in profiles):
+- wifi-wpa-eth0 rb-dhcp.sh: define setprop() shell function ->
+  /system/bin/setprop if -x, else /system/bin/toolbox setprop.
+  All existing call sites unchanged.
+- Same guard added to samsung rb-macloader.sh and HTC 1.6
+  rb-wlan-loader.sh / rb-wlan-unloader.sh (same bug class;
+  behavior identical where setprop exists).
+- rb-supplicant.sh + rb-bt-stub.sh: subshell sleep now full-path
+  chain: toolbox sleep || /system/bin/sleep || bare sleep.
+
+init.rc builtin `setprop` commands (triggers) are unaffected —
+those are handled by init itself, not the binary.
+
+======================================================================
+RETEST
+======================================================================
+GT-I9000: Wi-Fi reaches Connected (not Obtaining), prop.log shows
+dhcp.eth0.ipaddress/result=ok seconds after ctl.start=dhcpcd,
+browser works over Wi-Fi; toggling Wi-Fi off/on re-runs DHCP fine.
+1.1 ADP1 should be retested too (its rb-dhcp.sh is the same file;
+its earlier screenshot predates the event fix).
+Regression: 4.x guests unaffected (framework-side DHCP, script
+shape unchanged where setprop exists).
