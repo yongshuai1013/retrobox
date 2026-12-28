@@ -149,3 +149,27 @@ ROUND: rild 服務名（common.profile）
   客體 init 的服務名是 rild，原意註解寫停用 rild 卻漏了這個
   名字——客體 rild 可能起來搶 $tree/dev/socket/rild。
   補上 rild。
+
+ROUND: diag2220——Wi-Fi stop 修好、watchdog v1 失效
+- Wi-Fi：wifi_stop_supplicant exit normally（abnormal ×0），
+  restart 後 supp_status=running，設定頁不再 Error。
+- 行動數據：SUCCESS×2、MDST disable×2（radio361/628）。radio485
+  的 EVENT_APN_ENABLE_REQUEST 0,1 不是 watchdog 幹的——是
+  Wi-Fi 關閉期間 CS 把 mobile 拉成 default 自己 reconnect；
+  Wi-Fi 再開→MDST 又 disable。shim.log 證據：ICM code 14
+  出現 0 次，watchdog v1 從來沒 toggle。主因猜測：v1 用
+  grep -o 解析 dumpsys，Samsung toolbox grep 不支援 -o →
+  state 永遠 9 → 永遠不動作（v1 的 callstate 跨檢也移除，
+  code 30 的 Samsung 對應未驗證，不賭）。
+- 順手驗證 AOSP：Settings.Secure.NETWORK_PREFERENCE=0 會讓
+  enforcePreference teardown 連上的 Wi-Fi，不能拿來防 MDST。
+- watchdog v2：雙通道偵測（dumpsys mDataConnectionState +
+  netcfg rmnet0/pdp0 UP 且有位址），解析改基本 regex+sed，
+  5 秒輪詢、第一次判死立即 toggle（0→2s→1），退避上限 30s，
+  動作寫 log（stdout + /data/local/rbmdwatch.log）。
+- 灰條理論收斂：diag2220 結束時 inet published=100（Wi-Fi
+  default）但格仍灰、且行動數據正被 disable → Samsung 格色
+  跟行動數據狀態有關，不是 default 的 inet。若 watchdog v2
+  修好後格仍灰（數據 CONNECTED 時截圖），下一步才查
+  Samsung StatusBarPolicy 的格色來源（可能跟行動 inet 或
+  data state 欄位綁）。

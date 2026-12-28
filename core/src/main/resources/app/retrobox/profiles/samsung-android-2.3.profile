@@ -171,8 +171,8 @@ exec /system/bin/toolbox sleep 3600
 END
 system/etc/rb-mdwatch.sh <<END
 #!/system/bin/sh
-# Samsung 2.3 行動數據 watchdog（diag2145）：Wi-Fi 成為預設網路
-# 後，Samsung 的 MDST 廣播路徑把 default APN disable 掉
+# Samsung 2.3 行動數據 watchdog（diag2145/2220）：Wi-Fi 成為預設
+# 網路後，Samsung 的 MDST 廣播路徑把 default APN disable 掉
 # （[GsmMultiDCT] EVENT_APN_ENABLE_REQUEST 0, 0 → dataDisabled
 # teardown），之後 trySetupData 永遠 isDataAllowed=false。
 # 但 Settings.Secure.MOBILE_DATA 仍是 1，ConnectivityService
@@ -180,55 +180,61 @@ system/etc/rb-mdwatch.sh <<END
 # setMobileDataEnabled(1) 無效，必須先 0 再 1 強制 MDST
 # .reconnect() → enableApnType("default")。
 # 交易碼（AOSP 順序，diag2145 shim.log 以 code 13/24 雙錨點
-# 驗證過 Samsung 同序）：connectivity 14=setMobileDataEnabled，
-# phone 30=getDataState。
-# 偵測：telephony.registry 的 mDataConnectionState 連續兩次為
-# DISCONNECTED(0)（ITelephony getDataState 讀得到且非 0 時不動）
-# 才 toggle；連上即重置退避，連不上指數退避（上限 120s）。
+# 驗證過 Samsung 同序）：connectivity 14=setMobileDataEnabled。
+# 偵測雙通道（任一判死且無通道判活就 toggle；工具缺失回 9 不動）：
+#   dumpsys telephony.registry 的 mDataConnectionState（0 斷/1 連中/2 通）
+#   netcfg 的 rmnet0|pdp0 是否 UP 且有非 0.0.0.0 位址
+# 解析一律走基本 regex + sed（toolbox grep 不一定支援 -o，
+# diag2220 就是吃這虧：watchdog 全程沒 toggle 過）。
+# 所有偵測值與 toggle 動作寫進 log（stdout 進 kmsg、/data/local
+# 備份）方便對 diag。
 SVC=/system/bin/service
 DUMPSYS=/system/bin/dumpsys
+NETCFG=/system/bin/toolbox
+LOGF=/data/local/rbmdwatch.log
 sl() { ( /system/bin/toolbox sleep "$1" ) || ( /system/bin/sleep "$1" ); }
+logmsg() {
+    echo "rbmdwatch: $*"
+    echo "rbmdwatch: $*" >> "$LOGF" 2>/dev/null
+}
 state() {
-    v=$($DUMPSYS telephony.registry 2>/dev/null | grep -o 'mDataConnectionState=[0-9]*' | head -n 1 | cut -d= -f2)
+    v=$($DUMPSYS telephony.registry 2>/dev/null | grep 'mDataConnectionState=' | head -n 1 | sed 's/.*mDataConnectionState=//' | sed 's/[^0-9].*//')
     case "$v" in 0|1|2|3) echo "$v" ;; *) echo 9 ;; esac
 }
-callstate() {
-    v=$($SVC call phone 30 2>/dev/null | sed 's/[^0-9a-fA-F]/ /g' | awk '{ for (i = 1; i <= NF; i++) if (length($i) == 8) { c++; if (c == 2) { print $i; exit } } }')
-    case "$v" in
-        00000000) echo 0 ;;
-        00000001) echo 1 ;;
-        00000002) echo 2 ;;
-        00000003) echo 3 ;;
-        *) echo 9 ;;
+ifstate() {
+    all=$($NETCFG netcfg 2>/dev/null)
+    if [ -z "$all" ]; then echo 9; return; fi
+    line=$(echo "$all" | grep '^rmnet0 ')
+    if [ -z "$line" ]; then line=$(echo "$all" | grep '^pdp0 '); fi
+    if [ -z "$line" ]; then echo 0; return; fi
+    case "$line" in
+        *" UP "*"0.0.0.0"*) echo 0 ;;
+        *" UP "*) echo 2 ;;
+        *) echo 0 ;;
     esac
 }
 setmobile() {
     $SVC call connectivity 14 i32 "$1" >/dev/null 2>&1
 }
-sl 30
-zero=0
+mkdir -p /data/local 2>/dev/null
+logmsg "start"
+sl 25
 backoff=10
 while true; do
-    sl 10
+    sl 5
     s=$(state)
-    if [ "$s" != 0 ]; then
-        zero=0
+    f=$(ifstate)
+    if [ "$s" = 2 ] || [ "$s" = 1 ] || [ "$f" = 2 ]; then
         backoff=10
         continue
     fi
-    c=$(callstate)
-    if [ "$c" != 9 ] && [ "$c" != 0 ]; then
-        zero=0
-        continue
-    fi
-    zero=$((zero + 1))
-    if [ "$zero" -ge 2 ]; then
-        zero=0
+    if [ "$s" = 0 ] || [ "$f" = 0 ]; then
+        logmsg "data down (registry=$s if=$f), toggle mobile data off->on backoff=$backoff"
         setmobile 0
         sl 2
         setmobile 1
         sl $backoff
-        if [ "$backoff" -lt 120 ]; then
+        if [ "$backoff" -lt 30 ]; then
             backoff=$((backoff * 2))
         fi
     fi
