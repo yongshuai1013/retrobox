@@ -106,7 +106,7 @@
     <string name="host_sms_default_text">這是一封模擬簡訊</string>
     <string name="host_sms_send">送到客體</string>
     <string name="host_sms_sent">已送出，看客體簡訊通知</string>
-    <string name="host_menu_install_apk">安裝 APK</string>
+    <string name="host_menu_install_apk">安裝 APP</string>
     <string name="host_menu_import_file">匯入檔案</string>
     <string name="host_import_copying">匯入到客體 /sdcard/Download… %1$d%%</string>
     <string name="host_import_copying_mb">匯入到客體 /sdcard/Download… %1$.1f MB</string>
