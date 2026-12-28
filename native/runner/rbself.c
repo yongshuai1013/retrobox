@@ -3921,7 +3921,7 @@ static int rb_buf_addhex(char *buf, int n, int cap, unsigned long v)
 #define RB_NSP
 #endif
 static uintptr_t rb_chain_target[65];
-static uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv);
+__attribute__((used)) uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv);
 __attribute__((naked)) static void rb_chain_wrap(void)
 {
     __asm__ volatile(
@@ -7856,7 +7856,7 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
  * during preload (null/suspend checks) and this must not flood
  * init.out — the fatal one is still within the first 300 deliveries
  * of a boot attempt in every capture so far. */
-static RB_NSP uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv)
+__attribute__((used)) RB_NSP uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv)
 {
     static int seen[65];
     int slot = (sig >= 0 && sig < 65) ? sig : 0;
