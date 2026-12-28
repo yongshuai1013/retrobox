@@ -69,6 +69,34 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
                         SparseImage.writeRaw(data, vendorRaw)
                         gotVendor = true
                     }
+                    // A/B OTA 包（OTA zip 裡的 payload.bin，或裸 payload.bin）：
+                    // operation 全是檔案內 offset，先整支落盤再隨機存取套用；
+                    // 解出的分區映像走既有路（system/vendor raw、boot/recovery 位元組）。
+                    // delta／super 形狀在 PayloadBin 明確報錯。
+                    "payload.bin" -> {
+                        val spool = File(tmp, "payload.bin")
+                        spool.outputStream().buffered(1 shl 16).use { out ->
+                            data.copyTo(out, 1 shl 16)
+                        }
+                        var last = 0L
+                        val result = PayloadBin.unpack(spool, tmp) {
+                            if (it - last >= 8L shl 20) {
+                                last = it
+                                progress(Stage.UNPACK, it)
+                            }
+                        }
+                        spool.delete()
+                        result.boot?.let { boot = it }
+                        result.recovery?.let { recovery = it }
+                        result.system?.let {
+                            it.renameTo(raw)
+                            gotSystem = true
+                        }
+                        result.vendor?.let {
+                            it.renameTo(vendorRaw)
+                            gotVendor = true
+                        }
+                    }
                     // 不認得的檔名不直接丟：內容長得像檔案系統（ext4／RFS／
                     // YAFFS2／Android sparse／GPT）就當 system 候選，解出來
                     // 根目錄有 build.prop 才認。factoryfs.img、system.img.ext4

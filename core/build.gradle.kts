@@ -19,3 +19,9 @@ kotlin {
         freeCompilerArgs.add("-Xjdk-release=1.8")
     }
 }
+
+dependencies {
+    // payload.bin 的 REPLACE_BZ／REPLACE_XZ 解壓（Java 標準庫只有 deflate/gzip）。
+    implementation("org.apache.commons:commons-compress:1.26.2")
+    implementation("org.tukaani:xz:1.10")
+}

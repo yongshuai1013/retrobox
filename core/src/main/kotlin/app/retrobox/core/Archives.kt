@@ -59,7 +59,9 @@ object Archives {
                 walk(GZIPInputStream(src, 65536), name, depth, handler)
             n >= 265 && String(head, 257, 5, Charsets.ISO_8859_1) == "ustar" -> walkTar(src, depth, handler)
             n >= 512 && isTarHeader(head) -> walkTar(src, depth, handler)
-            else -> throw IOException("不認得的檔案格式${if (name.isEmpty()) "" else "：$name"}（需要 zip、tgz 或 Odin tar）")
+            // 裸 payload.bin（A/B OTA 容器）：整支交給 handler 落盤隨機存取。
+            PayloadBin.isPayload(head, n) -> handler("payload.bin", src)
+            else -> throw IOException("不認得的檔案格式${if (name.isEmpty()) "" else "：$name"}（需要 zip、tgz、Odin tar 或 payload.bin）")
         }
     }
 
