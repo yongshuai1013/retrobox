@@ -1,0 +1,82 @@
+RetroBox Android 8.0 native mode: servicemanager EBUSY loop -> init panic fix
+2026-12-28 (diag retrobox-diag-20261228-0753; follows cd2f61c minijail fix)
+
+Symptom (from the diag zip)
+---------------------------
+* mediaextractor fix confirmed working: the 10 tombstones in the diag are
+  the OLD crashes from the guest tree (same pids as diag 20261228-0115);
+  this run's mediaextractor stayed up and was only SIGKILLed by the
+  shutdown sequence.  Our new log lines show SET_SECCOMP installs firing.
+* New failure shape: init still exits 0, but now via a full shutdown:
+  "critical process 'servicemanager' exited 4 times in 4 minutes" ->
+  "panic: rebooting to bootloader" -> reboot syscall -> rbself exit(0).
+* First servicemanager exited 0; every restart exited 255 after logging
+  (via logd, visible in init.out) "ServiceManager. cannot become context
+  manager (Device or resource busy)".
+
+Root cause: stale cached pid collapses all guest processes into one Proc
+------------------------------------------------------------------------
+bionic's getpid() returns a TLS-cached pid.  rbself creates guest
+processes with raw clone syscalls, which bypass libc fork's atfork
+handling, so the cached pid in every forked/exec'd guest process stays
+the main rbself process's pid (28251 in the diag).  Evidence in the diag:
+binderd registered all three context managers (ch0/ch1/ch2) as pid 28251,
+shim.log shows pid=28251 for every guest thread, and rbself's own
+"guest exit_group pid=%d" (libc getpid) printed 28251 for every process.
+
+Consequences:
+* binderd keys its Proc table by the pid in SB_HELLO, so ALL guest
+  processes merge into Proc 28251.  When guest servicemanager dies,
+  destroy_proc(28251) is never called (the real init process is alive),
+  the context-manager slot is never released, and every restarted
+  servicemanager gets EBUSY from BINDER_SET_CONTEXT_MGR -> exit 255 ->
+  init counts 4 critical exits -> panic -> reboot -> exit(0).
+* binderd's periodic process_gone(28251) liveness check also never fires.
+* Fork children inherit the parent's binder thread sockets (guest fork is
+  an untrapped raw clone, so pthread_atfork handlers never run), leaking
+  fds that delay EOF-based cleanup, and binder_atfork_child's thread
+  reset was dead code (`struct thr *t = NULL; if (t) ...`).
+
+Fix (three layers)
+------------------
+native/runner/rb_binder.c (client, also used by the QEMU engine):
+* New rb_real_pid() = syscall(SYS_getpid); used for SB_HELLO pid (pump
+  and worker threads), wake-accounting pid matching, dead-thread sweep,
+  and log lines.  No bare getpid() identity uses remain.
+* binder_atfork_child: replaced the dead t=NULL block with a real
+  thr_reset_all() (new function): closes inherited thread sockets and
+  drops all thr entries; the child reconnects lazily with its true pid.
+  (Guest fork itself is still an untrapped clone, so this covers the
+  libc-fork path; the binderd-side layers below cover the rest.)
+
+native/binderd/binderd.cpp (daemon):
+* accept_conn captures SO_PEERCRED; hello() overrides the client-claimed
+  pid with the kernel credential pid (and logs the correction).  This
+  makes Proc identity correct even if a client ever sends a stale pid.
+* Context-manager registrant tracking: g_ctx_mgr_thr[ch] records the
+  registering Thread; release_thread clears the slot when that thread
+  dies (even if its Proc lives on, e.g. QEMU merged-Proc mode), and
+  delete_node clears the pointer too.  A restarted servicemanager can
+  always re-register.
+
+native/runner/rbself.c:
+* exit_group/exit trap log now prints the real pid via HOST_CALL getpid,
+  so future diags show true per-process pids.
+
+Verification
+------------
+* Host syntax checks clean: g++ on binderd.cpp, gcc on rb_binder.c,
+  rbself.c shows only the pre-existing arm64 mcontext host-gcc errors.
+* On-device test required: rebuild runner + binderd, boot 8.0 native.
+  Expected: binderd.log shows three DIFFERENT pids for ch0/ch1/ch2 (or
+  "pid 修正" lines if the old client library is still around), no EBUSY
+  servicemanager restarts, init stays up.  Tombstones from earlier runs
+  persist in the guest tree; delete /data/tombstones or watch timestamps
+  to confirm no NEW mediaextractor/servicemanager crashes appear.
+
+Residual known gap (not addressed here): guest fork via untrapped clone
+still inherits binder fds into children (e.g. zygote's app children hold
+copies of zygote's binder sockets).  With correct per-process Proc
+identity this only delays binderd's EOF cleanup for the parent, and
+zygote outlives its children; trapping clone to run a post-fork reset
+is the complete fix if symptoms appear.

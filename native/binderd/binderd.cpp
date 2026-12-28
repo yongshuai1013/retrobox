@@ -246,6 +246,7 @@ struct Out {
 
 struct Conn {
     int fd = -1;
+    int peer_pid = 0;   // ★ RetroBox: SO_PEERCRED 的真 pid
     std::vector<uint8_t> in;
     std::deque<int> in_fds;
     std::deque<std::unique_ptr<Out>> out;
@@ -268,6 +269,7 @@ std::set<Node*> g_nodes;
 std::set<Node*> g_dirty;                  // 迴圈尾端重新評估參照
 std::vector<Conn*> g_graveyard;
 Node* g_ctx_mgr[3] = {nullptr, nullptr, nullptr};  // ★ RetroBox: binder/hwbinder/vndbinder 各一
+Thread* g_ctx_mgr_thr[3] = {nullptr, nullptr, nullptr};  // ★ RetroBox: 註冊者執行緒,死亡時清名額
 uint64_t g_next_node_id = 1;
 volatile sig_atomic_t g_dump = 0;
 
@@ -467,7 +469,7 @@ void delete_node(Node* n) {
     g_nodes.erase(n);
     g_dirty.erase(n);
     for (int c = 0; c < 3; c++)
-        if (g_ctx_mgr[c] == n) g_ctx_mgr[c] = nullptr;
+        if (g_ctx_mgr[c] == n) { g_ctx_mgr[c] = nullptr; g_ctx_mgr_thr[c] = nullptr; }
     delete n;
 }
 
@@ -1211,6 +1213,19 @@ void release_thread(Thread* th) {
         th->async_node = nullptr;
         release_async(n);
     }
+    // ★ RetroBox: 註冊 context manager 的執行緒死了就把名額放掉,即使該
+    // Proc 還活著(QEMU 模式全 guest 共用一個 Proc、原生模式 pid 分裂時
+    // 同理)。否則下一個 servicemanager 永遠 EBUSY,四次後 init panic
+    // (diag 20261228-0753)。
+    for (int c = 0; c < 3; c++) {
+        if (g_ctx_mgr_thr[c] == th) {
+            g_ctx_mgr_thr[c] = nullptr;
+            if (g_ctx_mgr[c] && g_ctx_mgr[c]->owner == th->proc) {
+                g_ctx_mgr[c] = nullptr;
+                logf("context manager ch%d 已釋放 (註冊執行緒結束)", c);
+            }
+        }
+    }
     delete th;
 }
 
@@ -1282,6 +1297,11 @@ void close_conn(Conn* c) {
 
 void hello(Conn* c, const sb_hdr& h, const sb_hello& b) {
     int pid = int(b.pid);
+    if (c->peer_pid > 0 && c->peer_pid != pid) {
+        // ★ RetroBox: client pid 快取過期時以核心 cred 為準
+        logf("hello: pid 修正 %d -> %d (SO_PEERCRED)", pid, c->peer_pid);
+        pid = c->peer_pid;
+    }
     // execve 之後同一個 pid 會重新連線：先把舊連線讀完（含 EOF），
     // 避免新舊映像的節點混在同一個 Proc。
     auto it = g_procs.find(pid);
@@ -1357,6 +1377,7 @@ void handle_message(Conn* c, const sb_hdr& h, const uint8_t* body, size_t blen,
         n->has_strong = n->has_weak = true;
         n->home_strong = 1;
         g_ctx_mgr[ch] = n;
+        g_ctx_mgr_thr[ch] = th;
         logf("context manager ch%u = pid %d", ch, p->pid);
         send_thread(th, SB_R_OK, nullptr, 0);
         break;
@@ -1505,6 +1526,14 @@ void accept_conn() {
         if (fd < 0) return;
         Conn* c = new Conn;
         c->fd = fd;
+        {   // ★ RetroBox: 身分以核心 cred 為準,不信 HELLO 的 pid
+            // (bionic getpid() 是 TLS 快取,raw-clone fork 後全是主行程
+            // 的 pid,diag 20261228-0753 三個 manager 全登記 28251)。
+            struct ucred cr{};
+            socklen_t cl = sizeof cr;
+            if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 && cr.pid > 0)
+                c->peer_pid = (int)cr.pid;
+        }
         g_conns[fd] = c;
         epoll_event ev{};
         ev.events = EPOLLIN;

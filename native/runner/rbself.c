@@ -6542,7 +6542,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * identifies the failing early-init check. */
         rb_log("guest %s code=%ld pid=%d tid=%d pc=%lx lr=%lx",
                nr == __NR_exit_group ? "exit_group" : "exit",
-               (long)r[0], (int)getpid(), (int)syscall(__NR_gettid),
+               (long)r[0], (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0), (int)syscall(__NR_gettid),
                (unsigned long)uc->uc_mcontext.pc,
                (unsigned long)r[30]);
         HOST_CALL(nr, r[0], 0, 0, 0, 0, 0);

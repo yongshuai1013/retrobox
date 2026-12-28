@@ -83,6 +83,12 @@ static int guest_trace_on(void) { return 0; }
 // Свой номер потока: musl не всегда отдаёт gettid(), а нам он нужен только как
 // метка в протоколе и в логе.
 static pid_t guest_gettid(void) { return (pid_t)syscall(SYS_gettid); }
+/* ★ RetroBox: getpid() 讀 bionic TLS 快取的 pid;rbself 用 raw clone 建
+ * guest 行程,繞過 libc fork 的 atfork 更新,快取永遠停在主行程,
+ * binderd 因此把所有 guest 行程併成同一個 Proc(diag 20261228-0753:
+ * 三個 servicemanager 全登記 pid 28251,死亡後 ctx mgr 名額永不釋放
+ * → EBUSY 迴圈 → init panic → exit 0)。身分一律走真 syscall。 */
+static pid_t rb_real_pid(void) { return (pid_t)syscall(SYS_getpid); }
 #define gettid guest_gettid
 
 // Лог шима. Включается GUEST_BINDER_LOG=<файл> (или «-» — на stderr): без него
@@ -129,7 +135,7 @@ static void bwarn(const char *fmt, ...)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     fprintf(g_blog, "[%3ld.%03ld pid=%d tid=%d] ", (long)ts.tv_sec % 1000,
-            ts.tv_nsec / 1000000, getpid(), (int)guest_gettid());
+            ts.tv_nsec / 1000000, rb_real_pid(), (int)guest_gettid());
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_blog, fmt, ap);
@@ -146,7 +152,7 @@ static void blog(const char *fmt, ...)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     fprintf(g_blog, "[%3ld.%03ld pid=%d tid=%d] ", (long)ts.tv_sec % 1000,
-            ts.tv_nsec / 1000000, getpid(), (int)guest_gettid());
+            ts.tv_nsec / 1000000, rb_real_pid(), (int)guest_gettid());
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_blog, fmt, ap);
@@ -793,7 +799,7 @@ static void thr_free(void *p) {
         if (ss) {
             // Снять с учёта побудки (Р-4): описатель сейчас закроется, и номер
             // достанется другому — будить его на закрытии сессии было бы чужое.
-            pid_t me = getpid();
+            pid_t me = rb_real_pid();
             pthread_mutex_lock(&ss->lock);
             for (int i = 0; i < ss->ntfd; i++) {
                 if (ss->tfd[i].fd == t->fd && ss->tfd[i].pid == me) {
@@ -975,7 +981,7 @@ static void *pump_main(void *arg) {
     msg.h.type = SB_HELLO;
     msg.h.tid = (uint32_t)gettid();
     msg.h.flags = SB_F_MAGIC;             // без метки демон сочтёт это мусором
-    msg.b.pid = (uint32_t)getpid();
+    msg.b.pid = (uint32_t)rb_real_pid();
     // ⚠️ Личность гостя, а не хозяина: по ней servicemanager решает, кому можно
     // объявлять службы (см. guest_ids.c).
     msg.b.uid = (uint32_t)guest_guest_uid();
@@ -1031,6 +1037,7 @@ static void pump_start(struct sess *s) {
 // демоном принадлежат родителю: писать в них нельзя, у ребёнка другой pid.
 // Поэтому соединения закрываем, а будильник поднимаем заново. Без этого zygote,
 // который только форками и живёт, работать не может.
+static void thr_reset_all(void);   /* defined below with g_thr_tab */
 static void binder_atfork_child(void) {
     for (int i = 0; i < SB_MAXSESS; i++) {
         struct sess *s = &g_sess[i];
@@ -1051,15 +1058,13 @@ static void binder_atfork_child(void) {
         memset(s->aw, 0, sizeof s->aw);
         s->aw_n = 0;
     }
-    struct thr *t = NULL;   /* rbself: raw fork never runs atfork handlers */
-    // ⚠️ Учёт родителя ребёнку не наследуется. Соединение мы только что
-    // закрыли, значит ни подтверждений от демона, ни долгов перед гостем у
-    // ребёнка нет: оставленные счётчики заставили бы его ждать ответа,
-    // который придёт РОДИТЕЛЮ. Зигота живёт форками — тут это цена всего.
-    if (t) { t->acks = 0; t->completes = 0; t->failed = 0; t->iseq = 0; t->sent = 0;
-             t->in_txn = 0; t->in_death = 0; t->tx_at_death = 0;
-             t->pending_sync = 0; t->tx_total = 0; t->cpl_given = 0;
-             t->async_buf = 0; t->async_flush = 0; }
+    /* ★ RetroBox: 原死碼(struct thr *t = NULL 永遠不執行)改為真重置:
+     * fork 子行程繼承父行程全部 thr 與其 socket fd。不關掉會 (a) 跟父
+     * 行程在同一條串流 socket 上交錯寫入 (b) fd 洩漏進子行程使 binderd
+     * 永遠等不到 EOF,servicemanager 死亡後 ctx mgr 名額釋不掉
+     * (diag 20261228-0753)。關閉自己的複本不影響父行程;子行程之後在
+     * thr_get 以真 pid 重新連線 HELLO。 */
+    thr_reset_all();
     g_first_thread_done = 0;
     for (int i = 0; i < SB_MAXSESS; i++)
         if (g_sess[i].used) pump_start(&g_sess[i]);
@@ -1119,7 +1124,7 @@ static void binder_close_fake(struct sess *s) {
      */
     s->closing = 1;
     {
-        pid_t me = getpid();
+        pid_t me = rb_real_pid();
         int woke = 0;
         pthread_mutex_lock(&s->lock);
         for (int i = 0; i < s->ntfd; i++) {
@@ -1146,12 +1151,33 @@ static void binder_close_fake(struct sess *s) {
 #define RB_MAXTHR_TAB 512
 static struct { pid_t tid; struct thr *t; } g_thr_tab[RB_MAXTHR_TAB];
 static pthread_mutex_t g_thr_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Drop every thr entry and close its daemon connection (fork child
+ * inherits the parent's table verbatim; guest exec likewise).
+ * Close is per-process: the parent's copies of the sockets stay open. */
+static void thr_reset_all(void)
+{
+    pthread_mutex_lock(&g_thr_mu);
+    for (int i = 0; i < RB_MAXTHR_TAB; i++) {
+        struct thr *t = g_thr_tab[i].t;
+        if (!t) continue;
+        g_thr_tab[i].t = NULL;
+        g_thr_tab[i].tid = 0;
+        pthread_mutex_unlock(&g_thr_mu);
+        if (t->fd >= 0) close(t->fd);
+        dq_drop(t);
+        free(t->rx);
+        free(t);
+        pthread_mutex_lock(&g_thr_mu);
+    }
+    pthread_mutex_unlock(&g_thr_mu);
+}
 static unsigned g_thr_sweep_ctr;
 
 static void thr_sweep_dead(void)
 {
     /* caller holds g_thr_mu */
-    pid_t me = getpid();
+    pid_t me = rb_real_pid();
     for (int i = 0; i < RB_MAXTHR_TAB; i++) {
         pid_t tid = g_thr_tab[i].tid;
         struct thr *t = g_thr_tab[i].t;
@@ -1196,7 +1222,7 @@ static struct thr *thr_get(struct sess *s) {
     msg.h.type = SB_HELLO;
     msg.h.tid = (uint32_t)gettid();
     msg.h.flags = SB_F_MAGIC;             // без метки демон сочтёт это мусором
-    msg.b.pid = (uint32_t)getpid();
+    msg.b.pid = (uint32_t)rb_real_pid();
     // ⚠️ Личность гостя, а не хозяина: по ней servicemanager решает, кому можно
     // объявлять службы (см. guest_ids.c).
     msg.b.uid = (uint32_t)guest_guest_uid();
@@ -1222,7 +1248,7 @@ static struct thr *thr_get(struct sess *s) {
     pthread_mutex_lock(&s->lock);
     if (s->ntfd < SB_MAXTHR) {
         s->tfd[s->ntfd].fd = t->fd;
-        s->tfd[s->ntfd].pid = getpid();
+        s->tfd[s->ntfd].pid = rb_real_pid();
         s->ntfd++;
     }
     pthread_mutex_unlock(&s->lock);
