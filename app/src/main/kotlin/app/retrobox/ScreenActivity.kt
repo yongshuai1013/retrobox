@@ -253,9 +253,10 @@ class ScreenActivity : IosGuestHost() {
     }
 
     /** iOS 客體的下巴列：與 Android 客體同一列、同字形同順序，
+     *  但不放 Android 的 ☰ 選單鍵（iOS 用不到）。
      *  ⋮ 在 ✕ 左邊開宿主選單、✕ 離開畫面客體留著。iOS 沒有返回／
-     *  選單／搜尋鍵，對應到最近的真動作（回主畫面／宿主選單／
-     *  Spotlight／睡眠喚醒），由 IosGuestHost 提供。 */
+     *  搜尋鍵，對應到最近的真動作（回主畫面／Spotlight／
+     *  睡眠喚醒），由 IosGuestHost 提供。 */
     override fun createGuestKeyBar(actions: IosGuestHost.IosKeyActions): View {
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER
@@ -267,7 +268,6 @@ class ScreenActivity : IosGuestHost() {
             }
         key("◁", R.string.key_back) { actions.back() }
         iosHomeKey = key("○", R.string.key_home) { actions.home() }
-        key("☰", R.string.key_menu) { actions.menu() }
         key("⌕", R.string.key_search) { actions.search() }
         key("⏻", R.string.key_power) { actions.power() }
         iosHostKey = key("⋮", R.string.key_host_menu) { actions.hostMenu() }
