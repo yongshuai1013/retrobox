@@ -91,6 +91,31 @@ impl WifiState {
         radios
     }
 
+    /// Persists the guest Bluetooth switch into its own preferences,
+    /// where radios() reads it back for the status bar shape.
+    pub(crate) fn set_bluetooth(&self, powered: bool) -> io::Result<()> {
+        let Some(preferences) = &self.preferences else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(preferences)?;
+        let path = preferences.join("com.apple.Bluetooth.plist");
+        let mut dictionary = plist::Value::from_file(&path)
+            .ok()
+            .and_then(|value| value.into_dictionary())
+            .unwrap_or_default();
+        dictionary.insert(
+            "ControllerPowerState".to_owned(),
+            plist::Value::Integer(i64::from(powered).into()),
+        );
+        let mut staged = tempfile::NamedTempFile::new_in(preferences)?;
+        plist::Value::Dictionary(dictionary)
+            .to_writer_binary(&mut staged)
+            .map_err(io::Error::other)?;
+        staged.persist(path)?;
+        *self.radios.borrow_mut() = None;
+        Ok(())
+    }
+
     pub(crate) fn set_power(&self, powered: bool) -> io::Result<()> {
         if self.powered.get() == Some(powered) {
             return Ok(());

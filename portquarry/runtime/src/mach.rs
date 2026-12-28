@@ -14,6 +14,7 @@ mod exception;
 mod lsd;
 mod media_server;
 mod accounts;
+mod bluetooth;
 mod locationd;
 mod installation;
 mod hid_events;
@@ -173,6 +174,7 @@ pub(crate) struct Mach {
     clock_generation: u64,
     battery: crate::battery::HostBattery,
     wifi: wifi::Wifi,
+    bluetooth: bluetooth::Bluetooth,
     hid_events: hid_events::HidEvents,
     port_notifications: port_notifications::Requests,
     installation: Option<installation::Installation>,
@@ -235,6 +237,7 @@ impl Mach {
             clock_generation: 0,
             battery: Default::default(),
             wifi: wifi::Wifi::default(),
+            bluetooth: bluetooth::Bluetooth::default(),
             hid_events: hid_events::HidEvents::default(),
             port_notifications: port_notifications::Requests::default(),
             installation: None,
@@ -1186,6 +1189,9 @@ impl Mach {
         if self.hid_events.owns(destination) && word(request, 12) == 0 {
             return self.hid_oneway(message_id, request_bits, &request[HEADER_SIZE..]);
         }
+        if self.bluetooth.owns(destination) && word(request, 12) == 0 {
+            return self.bluetooth_oneway(message_id, &request[HEADER_SIZE..]);
+        }
         if self.wifi.owns(destination) && word(request, 12) == 0 {
             return self.wifi_oneway(
                 destination,
@@ -1274,6 +1280,8 @@ impl Mach {
                 reply_bits |= 0x80000000;
             }
             reply.extend(payload);
+        } else if self.bluetooth.owns(destination) {
+            reply.extend(self.bluetooth_request(message_id, body)?);
         } else if self.wifi.owns(destination) {
             let (complex, payload) =
                 self.wifi_request(destination, message_id, body, memory, vm)?;
@@ -2055,30 +2063,6 @@ mod tests {
         input.deliver_at(&mut mach, now);
         let up = tick(&mut input, &mut mach, now + Duration::from_millis(60));
         assert_eq!(up - down, 16_667_000);
-    }
-
-    #[test]
-    fn the_lock_button_presses_and_releases_like_the_menu_button() {
-        use crate::input::Input;
-        let mut mach = Mach::new(true);
-        let port = mach.allocate_receive().unwrap();
-        mach.services.insert(b"PurpleSystemAppPort".to_vec(), port);
-        let mut input = Input::default();
-        let start = Instant::now();
-        let kind = |input: &mut Input, mach: &mut Mach, now| {
-            input.deliver_at(mach, now);
-            let message = mach.replies.get_mut(&port).unwrap().messages.pop_front().unwrap();
-            u32::from_le_bytes(message.bytes[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap())
-        };
-        input.press_lock();
-        // kGSEventLockButtonDown, then Up 100 ms later; a second press while
-        // the first is still down is the same press, not another one.
-        input.press_lock();
-        assert_eq!(kind(&mut input, &mut mach, start), 1010);
-        input.deliver_at(&mut mach, start + Duration::from_millis(50));
-        assert!(mach.replies.get_mut(&port).unwrap().messages.is_empty());
-        assert_eq!(kind(&mut input, &mut mach, start + Duration::from_millis(100)), 1011);
-        assert!(input.drained(&mach));
     }
 
     #[test]

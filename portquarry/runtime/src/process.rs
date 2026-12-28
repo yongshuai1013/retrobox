@@ -558,6 +558,8 @@ impl Process {
                 mach.share_brightness(firmware.brightness.clone());
                 mach.install_wifi(firmware.wifi.clone(), firmware.network_enabled())
                     .ok_or_else(|| io::Error::other("cannot register MobileWiFi"))?;
+                mach.install_bluetooth(firmware.wifi.clone())
+                    .ok_or_else(|| io::Error::other("cannot register BTServer"))?;
                 // The host can turn the network on while the guest runs.
                 mach.install_trust()
                     .ok_or_else(|| io::Error::other("cannot register the guest certificate service"))?;
