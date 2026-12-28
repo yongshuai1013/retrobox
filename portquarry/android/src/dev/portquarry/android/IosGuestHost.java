@@ -773,8 +773,8 @@ public abstract class IosGuestHost extends Activity {
     private void confirmReinstall() {
         dialogBuilder()
             .setTitle("重新安裝 iOS 6.0？")
-            .setMessage(重新從 Apple 下載 iOS 6.0（930 MB，建議用 Wi-Fi）並就地安裝，取代"
-                + 目前這份。你的 iOS 6 資料、設定與加入的 App 都保留。安裝期間 iOS 6 會停止，"
+            .setMessage("重新從 Apple 下載 iOS 6.0（930 MB，建議用 Wi-Fi）並就地安裝，取代"
+                + "目前這份。你的 iOS 6 資料、設定與加入的 App 都保留。安裝期間 iOS 6 會停止，"
                 + "完成後重新啟動；下載或安裝失敗時，目前這份照常可用。")
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton("重新安裝", (ignored, which) -> downloadFirmware())
