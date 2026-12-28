@@ -193,7 +193,12 @@ public final class MainActivity extends Activity {
         buildMainLayout();
         updateControls("");
         worker.post(this::pruneUnusedFirmware);
-        if (firmwareDownload.active()) checkFirmwareDownload();
+        // RetroBox import: an .ipsw chosen in the guest list arrives as intent data.
+        android.net.Uri importUri = getIntent() != null ? getIntent().getData() : null;
+        if (importUri != null) {
+            setIntent(new Intent());
+            lookUpRootKey(importUri, false);
+        } else if (firmwareDownload.active()) checkFirmwareDownload();
         else if (firmwareRoot() != null) openHome();
     }
 

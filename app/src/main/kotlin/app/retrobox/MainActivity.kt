@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var list: LinearLayout
     private lateinit var add: Button
+    private lateinit var ios6: View
     private lateinit var phantom: TextView
     private val cards = LinkedHashMap<String, Card>()
     private val onChange = { refresh() }
@@ -63,7 +64,7 @@ class MainActivity : Activity() {
             isIndeterminate = true
         })
         list = column.addRow(vertical(), 0)
-        column.addRow(ios6Card(), 12)
+        ios6 = column.addRow(ios6Card(), 12)
         add = column.addRow(button(R.string.add_system) { chooseFirmware(Guests.newId(this), true) }, 16)
         phantom = column.addRow(TextView(this).apply {
             text = getString(R.string.phantom_note)
@@ -117,6 +118,7 @@ class MainActivity : Activity() {
         add.isEnabled = !importing
         add.text = getString(if (guests.isEmpty()) R.string.import_firmware else R.string.add_system)
         phantom.visibility = if (phantomKillerActive()) View.VISIBLE else View.GONE
+        ios6.visibility = if (ios6Installed()) View.VISIBLE else View.GONE
 
         // 卡片原地更新：匯入中每 250 ms 重建會吃掉點擊。
         val ids = guests.map { it.id }
@@ -185,7 +187,13 @@ class MainActivity : Activity() {
         }
     }
 
-    /** iOS 6 客體卡片：第二種引擎（PortQuarry），一次一台，開機進它自己的宿主畫面。 */
+    /** iOS 6 客體是否已匯入（PortQuarry 宿主把韌體放在 filesDir/firmware-<uuid>）。 */
+    private fun ios6Installed(): Boolean {
+        val name = getSharedPreferences("portquarry", MODE_PRIVATE).getString("firmware", "") ?: ""
+        return name.matches(Regex("firmware-[0-9a-f-]{36}")) && java.io.File(filesDir, name).isDirectory
+    }
+
+    /** iOS 6 客體卡片：匯入 iOS 映像後才出現，與 Android 客體同列；開機進 PortQuarry 宿主。 */
     private fun ios6Card(): View {
         val card = vertical().apply {
             val p = dp(14)
@@ -204,10 +212,37 @@ class MainActivity : Activity() {
             text = getString(R.string.ios6_detail)
             alpha = 0.75f
         }, 4)
-        card.addRow(button(R.string.boot) {
+        val row = card.addRow(LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }, 8)
+        row.addView(button(R.string.boot) {
             startActivity(Intent().setClassName(this, "dev.portquarry.android.MainActivity"))
-        }, 8)
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row.addView(Button(this).apply {
+            setText(R.string.more)
+            setOnClickListener { anchor ->
+                val menu = PopupMenu(this@MainActivity, anchor)
+                menu.menu.add(0, ITEM_DELETE, 0, R.string.delete)
+                menu.setOnMenuItemClickListener {
+                    confirm(getString(R.string.delete_warning, getString(R.string.ios6_title))) { deleteIos6() }
+                    true
+                }
+                menu.show()
+            }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         return card
+    }
+
+    private fun deleteIos6() {
+        val prefs = getSharedPreferences("portquarry", MODE_PRIVATE)
+        val name = prefs.getString("firmware", "") ?: ""
+        thread(name = "delete-ios6") {
+            if (name.matches(Regex("firmware-[0-9a-f-]{36}"))) {
+                runCatching { AndroidSys.deleteTree(java.io.File(filesDir, name)) }
+            }
+            runCatching { AndroidSys.deleteTree(java.io.File(filesDir, "Documents")) }
+            runCatching { AndroidSys.deleteTree(java.io.File(filesDir, "ios6-data")) }
+            prefs.edit().remove("firmware").apply()
+            runOnUiThread { refresh() }
+        }
     }
 
     private fun showMore(anchor: View, guest: Guest) {
@@ -294,6 +329,14 @@ class MainActivity : Activity() {
         startActivityForResult(intent, REQUEST_FIRMWARE)
     }
 
+    private fun isIpsw(uri: android.net.Uri): Boolean {
+        val name = runCatching {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull() ?: uri.lastPathSegment
+        return name?.lowercase(Locale.ROOT)?.endsWith(".ipsw") == true
+    }
+
     private fun chooseDiagnostics(guest: Guest) {
         diagnosticsTarget = guest.id
         val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.ROOT).format(Date())
@@ -308,7 +351,16 @@ class MainActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
-            REQUEST_FIRMWARE -> importTarget?.let { ImportJob.start(this, uri, it, importFresh) }
+            REQUEST_FIRMWARE -> {
+                if (isIpsw(uri)) {
+                    // iOS 映像：交 PortQuarry 宿主安裝，裝好回清單就多一張 iOS 卡片。
+                    startActivity(Intent().setClassName(this, "dev.portquarry.android.MainActivity")
+                        .setData(uri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                } else {
+                    importTarget?.let { ImportJob.start(this, uri, it, importFresh) }
+                }
+            }
             REQUEST_DIAGNOSTICS -> {
                 val guest = Guests.get(this, diagnosticsTarget ?: return)
                 val app = applicationContext

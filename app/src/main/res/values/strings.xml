@@ -59,7 +59,7 @@
 
     <string name="new_system">新系統</string>
     <string name="ios6_title">iPhone 4</string>
-    <string name="ios6_detail">iOS 6.0（PortQuarry）\n第一次開機會下載約 930 MB 韌體，需約 3.2 GB 空間；也可以在裡面匯入自備 IPSW。</string>
+    <string name="ios6_detail">iOS 6.0（PortQuarry）</string>
     <string name="add_system">新增一套系統（匯入韌體）</string>
     <string name="more">更多</string>
     <string name="rename">重新命名</string>
