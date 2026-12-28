@@ -3927,6 +3927,10 @@ static int rb_buf_addhex(char *buf, int n, int cap, unsigned long v)
 #endif
 static uintptr_t rb_chain_target[65];
 __attribute__((used)) uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv);
+/* Forward decl: the trap handler (below) peeks guest strings for
+ * thread-name / ashmem-name logging (diag8new13 follow-up); the
+ * definition sits with rb_fault further down. */
+static RB_NSP long rb_peek(uintptr_t addr, void *buf, size_t len);
 __attribute__((naked)) static void rb_chain_wrap(void)
 {
     __asm__ volatile(
@@ -5233,6 +5237,19 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 res = 0;   /* SET_NAME / GET_NAME / PIN / UNPIN / SET_PROT_MASK: no-ops for a memfd */
                 if (req == 0x41007701UL)   /* ASHMEM_SET_NAME */
                     rb_log("ioctl ashmem SET_NAME fd=%d kind=%d -> 0 (diag0843 ENOTTY watch)", fd, kind);
+                if (req == 0x41007701UL) {   /* diag: the name identifies the MemMap owner */
+                    static int ashmem_name_left = 400;
+                    if (ashmem_name_left > 0 && r[2]) {
+                        char nm[64];
+                        long pn = rb_peek((uintptr_t)r[2], nm, sizeof(nm) - 1);
+                        if (pn > 0) {
+                            nm[pn] = 0;
+                            ashmem_name_left--;
+                            rb_log("ashmem-name pid=%d fd=%d name=%s",
+                                   (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0), fd, nm);
+                        }
+                    }
+                }
             }
         } else if (kind == FD_BINDER) {
             int br = rb_binder_ioctl(fd, req, (void *)(uintptr_t)r[2]);
@@ -5898,7 +5915,27 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
 #ifdef __NR_prctl
     case __NR_prctl: {
         long opt = r[0];
-        if (opt == 1) { rb_fake_pdeathsig = (int)r[1]; res = 0; }           /* SET_PDEATHSIG: host one is supervisor's */
+        if (opt == 15) {                                                    /* PR_SET_NAME: diag */
+            /* ART names every managed thread it attaches (daemon
+             * threads included) through here; the name at the last
+             * trap before a pc=0 thread-entry fault (diag8new13
+             * zygote) identifies the faulting thread outright. */
+            static int name_log_left = 512;
+            if (name_log_left > 0) {
+                char nm[16];
+                long pn = r[1] ? rb_peek((uintptr_t)r[1], nm, 15) : -1;
+                if (pn > 0) {
+                    nm[pn] = 0;
+                    name_log_left--;
+                    rb_log("thread-name pid=%d tid=%d name=%s pc=%lx",
+                           (int)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+                           (int)HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0),
+                           nm, (unsigned long)uc->uc_mcontext.pc);
+                }
+            }
+            res = HOST_CALL(__NR_prctl, r[0], r[1], r[2], r[3], r[4], 0);
+        }
+        else if (opt == 1) { rb_fake_pdeathsig = (int)r[1]; res = 0; }           /* SET_PDEATHSIG: host one is supervisor's */
         else if (opt == 2) { if (r[1]) *(int *)(uintptr_t)r[1] = rb_fake_pdeathsig; res = 0; }
         else if (opt == 8) { /* SET_KEEPCAPS: same bit as securebits */
             rb_keepcaps = r[1] != 0;
@@ -7725,12 +7762,12 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
         rb_puts2("\n");
     }
     {
-        uintptr_t words[16];
+        uintptr_t words[64];
         long n = rb_peek((uintptr_t)uc->uc_mcontext.sp, words, sizeof(words));
         int i;
-        rb_puts2("rbself: stack[sp..sp+128) read="); rb_puthex((uintptr_t)n);
+        rb_puts2("rbself: stack[sp..sp+512) read="); rb_puthex((uintptr_t)n);
         if (n == (long)sizeof(words))
-            for (i = 0; i < 16; i++) {
+            for (i = 0; i < 64; i++) {
                 rb_puts2(" ["); rb_puthex((uintptr_t)i);
                 rb_puts2("]=0x"); rb_puthex(words[i]);
             }
@@ -7776,6 +7813,47 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
             }
         }
         rb_puts2("\n");
+    }
+    {
+        /* pthread_internal_t window (bionic 8.0 layout: tls[] sits at
+         * struct+0x98, start_routine at +0x60, start_routine_arg at
+         * +0x68 — i.e. tpidr-0x38 / tpidr-0x30).  diag8new13's zygote
+         * fault is a newborn thread branching to pc=0 after bionic
+         * __pthread_start; this window shows whether start_routine
+         * itself is 0 (bad create) and what it was supposed to run. */
+        uintptr_t tpidr;
+        __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+        if (tpidr > 0x1000) {
+            uintptr_t base = tpidr - 0x180;
+            uintptr_t words[48];
+            long n = rb_peek(base, words, sizeof(words));
+            int i;
+            rb_puts2("rbself: pthread-win read="); rb_puthex((uintptr_t)n);
+            rb_puts2(" [off-from-tpidr:");
+            if (n == (long)sizeof(words))
+                for (i = 0; i < 48; i++) {
+                    long off = (long)i * 8 - 0x180;
+                    rb_puts2(" "); rb_puthex((uintptr_t)(unsigned long)off);
+                    rb_puts2("=0x"); rb_puthex(words[i]);
+                }
+            rb_puts2("]\n");
+            if (n == (long)sizeof(words)) {
+                uintptr_t arg = words[38];   /* tpidr-0x30 guess */
+                rb_puts2("rbself: pthread start_routine@-0x38=0x");
+                rb_puthex(words[37]);
+                rb_puts2(" arg@-0x30=0x"); rb_puthex(arg); rb_puts2("\n");
+                if (arg > 0x10000 && arg < (uintptr_t)1 << 48) {
+                    uintptr_t aw[8];
+                    if (rb_peek(arg, aw, sizeof(aw)) == (long)sizeof(aw)) {
+                        rb_puts2("rbself: start-arg-obj[0..8):");
+                        for (i = 0; i < 8; i++) {
+                            rb_puts2(" 0x"); rb_puthex(aw[i]);
+                        }
+                        rb_puts2("\n");
+                    }
+                }
+            }
+        }
     }
     {
         /* Frame-pointer chain (x29 -> {prev x29, lr}), peeked safely:

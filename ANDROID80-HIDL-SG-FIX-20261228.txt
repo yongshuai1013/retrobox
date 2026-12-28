@@ -358,3 +358,45 @@ rb_fault's dump — regs, insn words, last-64-traps ring with
 args — should localize the host null-deref next diag; the fault
 itself (ioctl/faccessat path) still needs a source fix once
 identified.
+
+ROUND 11 (diag8new13, 20261228-1635 — with 71ca8cc)
+--------------------------------------------------
+Flood/host-corruption fixed: no nested entries, boot reaches
+zygote (5 attempts, MAP_FIXED-in-reservation x365, no HIDL
+register errors), but zygote still dies before SystemServer —
+now with the fault fully logged. Every attempt dies identically
+in a newborn NON-main thread (tid != pid): pc=0 lr=0 x29=0
+si_code=1 addr=0, sp on a zeroed stack, tpidr = the new thread's
+guest TCB. The child demonstrably ran bionic __pthread_start
+(invalidates the "clone shape broken" theory): it completed
+__init_alternate_signal_stack (the 0x5000 signal-stack mmap +
+virtualised sigaltstack trap on its own stack), then branched
+to 0 — i.e. it called through a null function pointer AFTER
+bionic entry, most likely ART Thread::CreateCallback ->
+Attach -> InvokeVirtualOrInterfaceWithJValues(run) ->
+ArtMethod::Invoke -> art_quick_invoke_stub calling a null
+quick-code entrypoint, in the first daemon thread started by
+Runtime::StartDaemonThreads (the two 0x105000-byte mma-ps are
+bionic stacks for Java threads; JIT pool is NOT created in
+zygote — only LoadCompilerLibrary runs, matching the
+libart-compiler maps just before the fault).
+
+This commit (diagnostic): name-logging in the traps plus a
+pthread_internal_t window in rb_fault.
+  * prctl PR_SET_NAME (15) now logs pid/tid/name/pc (peeked):
+    ART names every attached thread, so the last name before
+    the FAULT identifies the thread (e.g. ReferenceQueueDaemon).
+  * ioctl ASHMEM_SET_NAME logs the peeked name (capped): names
+    the unexpected 8KB ashmem MemMaps created just before each
+    thread stack.
+  * rb_fault now dumps stack[sp..sp+512) (was 128B) and a
+    pthread-win window [tpidr-0x180..tpidr+0x180): bionic 8.0
+    layout puts start_routine at tpidr-0x38 and
+    start_routine_arg at tpidr-0x30 (tls[] at struct+0x98,
+    verified against tls[1] in the dumps), plus the first 8
+    words of the start-arg object (vtable/fields).
+Next diag reads: thread-name just before FAULT + pthread-win
+start_routine/arg + ashmem names -> exact thread and the null
+pointer to fix (candidates: ART method entrypoint null from
+image/oat linking under -Xnorelocate, or a null callback in
+the daemon thread's Attach path).
