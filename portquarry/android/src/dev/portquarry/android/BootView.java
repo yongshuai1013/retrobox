@@ -122,20 +122,64 @@ final class BootView extends View {
 
     private void loadLogo(File firmwareRoot) {
         String root = firmwareRoot == null ? null : firmwareRoot.getAbsolutePath();
-        if (root != null && root.equals(logoRoot)) return;
+        // Only a successful load is cached: firmware imported before the
+        // extraction existed has no .retrobox-boot-logo, and a failed
+        // fallback must not stick for the life of the window.
+        if (root != null && root.equals(logoRoot) && logo != null) return;
         logoRoot = root;
         logo = null;
         if (firmwareRoot == null) return;
         try {
             File extracted = new File(firmwareRoot, ".retrobox-boot-logo");
-            if (extracted.isFile() && loadExtracted(extracted)) return;
+            if (extracted.isFile() && loadExtracted(extracted)) {
+                DiagnosticLog.write("Boot logo: firmware applelogo image");
+                return;
+            }
             for (String path : LOGO_PATHS) {
                 File artwork = new File(firmwareRoot, path);
-                if (artwork.isFile() && loadPng(artwork)) return;
+                if (artwork.isFile() && loadPng(artwork)) {
+                    DiagnosticLog.write("Boot logo: " + path);
+                    return;
+                }
             }
-        } catch (IOException | RuntimeException ignored) {
+            // Older imports: the artwork's exact home varies by build, so
+            // look for the firmware's own apple-logo file rather than
+            // trusting the paths above.
+            File found = findLogoArtwork(new File(firmwareRoot, "System/Library"), 4);
+            if (found != null && loadPng(found)) {
+                DiagnosticLog.write("Boot logo: " + found.getAbsolutePath()
+                    .substring(firmwareRoot.getAbsolutePath().length() + 1));
+                return;
+            }
+            DiagnosticLog.write("Boot logo: none found in firmware, black boot screen");
+        } catch (IOException | RuntimeException error) {
             logo = null;
+            DiagnosticLog.write("Boot logo: load failed: " + error);
         }
+    }
+
+    /** Finds an apple-logo PNG under `dir`, preferring the @2x iPhone artwork. */
+    private static File findLogoArtwork(File dir, int depth) {
+        File[] children = dir.listFiles();
+        if (children == null) return null;
+        File fallback = null;
+        for (File child : children) {
+            String name = child.getName().toLowerCase(java.util.Locale.ROOT);
+            if (child.isFile() && name.contains("apple-logo") && name.endsWith(".png")) {
+                if (name.contains("@2x") && name.contains("iphone")) return child;
+                if (fallback == null) fallback = child;
+            }
+        }
+        if (depth <= 0) return fallback;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                File found = findLogoArtwork(child, depth - 1);
+                if (found != null && found.getName().toLowerCase(java.util.Locale.ROOT)
+                        .contains("@2x")) return found;
+                if (fallback == null) fallback = found;
+            }
+        }
+        return fallback;
     }
 
     /** The applelogo image extracted from the IPSW at import time. */
@@ -202,20 +246,28 @@ final class BootView extends View {
         int channels = colorType == 6 ? 4 : 3;
         int stride = width * channels;
         byte[] raw = new byte[(stride + 1) * height];
-        Inflater inflater = new Inflater(true);
-        inflater.setInput(idat.toByteArray());
-        try {
-            int done = 0;
-            while (done < raw.length) {
-                int count = inflater.inflate(raw, done, raw.length - done);
-                if (count == 0) return null;
-                done += count;
+        // CgBI IDAT is raw deflate; try that first, then plain zlib, so a
+        // build that wraps it the other way still shows its own logo.
+        boolean inflated = false;
+        for (boolean nowrap : new boolean[] {true, false}) {
+            Inflater inflater = new Inflater(nowrap);
+            inflater.setInput(idat.toByteArray());
+            try {
+                int done = 0;
+                while (done < raw.length) {
+                    int count = inflater.inflate(raw, done, raw.length - done);
+                    if (count == 0) break;
+                    done += count;
+                }
+                inflated = done == raw.length;
+            } catch (java.util.zip.DataFormatException ignored) {
+                inflated = false;
+            } finally {
+                inflater.end();
             }
-        } catch (java.util.zip.DataFormatException error) {
-            return null;
-        } finally {
-            inflater.end();
+            if (inflated) break;
         }
+        if (!inflated) return null;
         int[] pixels = new int[width * height];
         byte[] previous = new byte[stride];
         for (int y = 0; y < height; y++) {
