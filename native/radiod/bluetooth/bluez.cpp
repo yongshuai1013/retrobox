@@ -607,9 +607,11 @@ void Bluez::finishPairing(const std::string& address, bool ok) {
     auto it = pendingPairs_.find(address);
     Message call;
     bool waiting = it != pendingPairs_.end();
+    bool asUint = false;
     if (waiting) {
-        call.serial = it->second.first;
-        call.sender = it->second.second;
+        call.serial = std::get<0>(it->second);
+        call.sender = std::get<1>(it->second);
+        asUint = std::get<2>(it->second);
         pendingPairs_.erase(it);
     }
     Device& d = devices_[address];
@@ -618,7 +620,12 @@ void Bluez::finishPairing(const std::string& address, bool ok) {
         d.paired = true;
         save();
         createDevice(address);
-        if (waiting) {
+        if (waiting && asUint) {
+            // BlueZ 3 Device.Pair：回 uint32 結果碼（0 = 成功）。
+            Writer w;
+            w.u32(0);
+            reply(call, "u", w.b);
+        } else if (waiting) {
             Writer w;
             w.str(devicePath(address));
             reply(call, "o", w.b);
@@ -657,8 +664,20 @@ void Bluez::handle(const Message& m) {
             w.str("Adapters");
             w.sig("ao");
             w.strArray({kAdapterPath});
+            // BlueZ 3 的 org.bluez.Manager 只有 Mode 屬性
+            // （"on"/"off"/"connect"/"discover"，diag0950 的 1.1
+            // framework 讀它判藍牙是否開啟）。radiod 的 bluez 物件
+            // 存在就代表 org.bluez 已註冊、藍牙已開。
+            w.align(8);
+            w.str("Mode");
+            w.sig("s");
+            w.str("on");
             w.endArray(dict);
             return reply(m, "a{sv}", w.b);
+        }
+        if (fn == "SetProperty") {
+            // Mode 寫入：radiod 在場＝藍牙開著，無條件接受。
+            return reply(m);
         }
     }
 
@@ -710,7 +729,7 @@ void Bluez::handle(const Message& m) {
                 return error(m, "org.bluez.Error.InvalidArguments", "Invalid address");
             if (devices_[address].paired)
                 return error(m, "org.bluez.Error.AlreadyExists", "Already Exists");
-            pendingPairs_[address] = {m.serial, m.sender};
+            pendingPairs_[address] = {m.serial, m.sender, false};
             r_.toHost("bt pair addr=" + address);
             return;
         }
@@ -768,6 +787,23 @@ void Bluez::handle(const Message& m) {
     if (m.iface == "org.bluez.Device") {
         std::string address = addressOf(m.path);
         auto it = devices_.find(address);
+        if (fn == "Pair") {
+            // BlueZ 3 的配對入口：成功回 uint32 0（與 BlueZ 4 的
+            // Adapter.CreatePairedDevice 並行，1.1 framework 兩邊
+            // 都可能走；走哪邊由 pendingPairs 的第三元決定回覆）。
+            // 路徑可能還沒建檔（framework 自己拼路徑直接 Pair），
+            // 所以不要求裝置先存在；配對成功時 finishPairing 建檔。
+            if (address.empty())
+                return error(m, "org.bluez.Error.InvalidArguments", "Invalid device path");
+            if (it != devices_.end() && it->second.paired) {
+                Writer w;
+                w.u32(0);
+                return reply(m, "u", w.b);
+            }
+            pendingPairs_[address] = {m.serial, m.sender, true};
+            r_.toHost("bt pair addr=" + address);
+            return;
+        }
         if (it == devices_.end()) return error(m, "org.bluez.Error.DoesNotExist", "Does Not Exist");
         if (fn == "GetProperties") {
             Writer w;
@@ -780,7 +816,8 @@ void Bluez::handle(const Message& m) {
             w.endArray(dict);
             return reply(m, "a{us}", w.b);
         }
-        if (fn == "SetProperty" || fn == "Disconnect" || fn == "CancelDiscovery") return reply(m);
+        if (fn == "SetProperty" || fn == "Disconnect" || fn == "Connect" ||
+            fn == "ConnectProfiles" || fn == "CancelDiscovery") return reply(m);
     }
 
     if (m.iface == "org.freedesktop.DBus.Introspectable" && fn == "Introspect") {

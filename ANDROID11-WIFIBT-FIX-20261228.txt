@@ -1,0 +1,158 @@
+Android 1.1 (google-android-1.1, ADP1/trout, sdk 2) Wi-Fi + Bluetooth fix
+diag: retrobox-diag-20261228-0950 (input 20261228-0950_13_trqw)
+Status: implemented, host syntax-checked (radiod bluez.cpp g++
+-fsyntax-only -Wall clean). NOT yet device-tested; needs on-device retest.
+
+======================================================================
+SYMPTOMS (diag0950)
+======================================================================
+- Wi-Fi settings stuck at "Turning on...". logcat:
+  SettingsWifiEnabler Disabled->Enabling, then
+  "E/WifiService: Failed to load Wi-Fi driver.", Enabling->Unknown.
+  radiod.log has zero wpa lines: the framework never got far enough
+  to start the supplicant stub.
+- Bluetooth toast "Unable to turn on Bluetooth". logcat at boot:
+  "E/BluetoothDeviceService.cpp: Error parsing /proc/cpuinfo",
+  "Could not open , assuming power is on", "Can't open  for read";
+  on enable: "Can't open  for write" x2 ->
+  "enableNative: Could not power on bluetooth" -> toast.
+  radiod.log has zero bt lines.
+
+======================================================================
+ROOT CAUSE 1: Wi-Fi driver load handshake times out (wlan_loader)
+======================================================================
+Guest prop.log: ctl.start=wlan_loader, then ~20 s later
+wlan.driver.status=timeout.
+
+1.1 libhardware.so wifi_load_driver (RE'd in ARM Thumb; constants
+match AOSP 1.6 wifi.c byte-for-byte):
+  - check_driver_loaded(): prop wlan.driver.status == "ok" AND
+    /proc/modules contains a line starting "wlan ";
+  - else insmod (engine fakes this: appends module line to the
+    seeded /proc/modules — proven OK, ctl.start was reached);
+  - trout build has FIRMWARE_LOADER="wlan_loader", so it does
+    property_set("ctl.start","wlan_loader") and polls
+    wlan.driver.status for ~20 s, then sets it to "timeout"
+    and returns -1 -> "Failed to load Wi-Fi driver."
+  The real /system/bin/wlan_loader (init.trout.rc service,
+  disabled/oneshot) loads TI firmware via kernel ioctls that do
+  not exist here; it never sets the property.
+
+FIX (google-android-1.1.profile, same pattern as HTC 1.6):
+- Stub services wlan_loader / wlan_unloader run
+  /system/etc/rb-wlan-loader.sh / rb-wlan-unloader.sh which set
+  wlan.driver.status ok / unloaded. init auto-removes the stock
+  wlan_loader service because our config defines the same name.
+- Include wifi-wpa-tiwlan0 (after android-1.0-1.5): ADP1 build.prop
+  declares wifi.interface=tiwlan0, so the framework connects
+  /dev/socket/wpa_tiwlan0 (radiod socket = wpa_tiwlan0) and starts
+  DHCP with ctl.start=dhcpcd (generic name; the eth0 fragment only
+  defines dhcpcd_eth0). The tiwlan0 fragment adds service dhcpcd
+  + dhcpcd_tiwlan0 + iprenew_tiwlan0. DHCP IEEE: framework waits
+  for init.svc.dhcpcd=running, then dhcp.tiwlan0.result=ok
+  (libnetutils dhcp_do_request; rb-dhcp.sh tiwlan0 sets it).
+- Override rb-supplicant.sh: no TERM trap (Donut-era framework
+  waits for init.svc.wpa_supplicant=stopped to judge power-off,
+  same reason HTC 1.6 overrides it).
+
+IMAGE QUIRK (affects all three scripts): the ADP1 tree has NO
+/system/bin/setprop and NO /system/bin/sleep binaries — only
+toolbox applets (/system/bin/toolbox setprop|sleep; verified with
+strings). Scripts therefore call the toolbox forms, guarded by
+[ -x /system/bin/setprop ] / sleep fallbacks.
+
+======================================================================
+ROOT CAUSE 2: Bluetooth enable parses /proc/cpuinfo for the board name
+======================================================================
+1.1 libandroid_runtime.so BluetoothDeviceService (RE'd):
+- parser fn 0x47b38: open /proc/cpuinfo, strstr "\nHardware",
+  strstr ":", copy from colon+2 (": " separator), lowercase,
+  <=31 chars -> snprintf "/sys/module/board_%s/parameters/
+  bluetooth_power_on". trout token confirmed from old AOSP
+  init.rc chown lines (/sys/module/board_trout/...).
+- enableNative (0x47920): ctl.stop hcid/hciattach ->
+  power(0) -> usleep 5 ms -> power(1); nonzero -> log
+  "Could not power on bluetooth", return 0 (framework toast).
+  -> ctl.start hciattach -> HCIDEVUP socket/ioctl loop ->
+  ctl.start hcid -> success.
+- Guest /proc/cpuinfo is the host's (engine passes through; no
+  cpuinfo virtualization) — no Hardware line -> %s empty ->
+  open("" ) fails both directions. Exactly the diag log.
+
+FIX:
+- GuestRunner.prepareRuntime(): for sdk<=3 seed tree/proc/cpuinfo
+  with a realistic ARM926 block ending "Hardware\t: trout"
+  (leading newline before Hardware is required by the parser's
+  "\nHardware" search). sdk<=3 only: HTC 1.6 (sdk 4) uses BTIPS
+  and must not see a trout token.
+- Tweaks.writeSysNodes(): seed empty
+  sys/module/board_trout/parameters/bluetooth_power_on
+  (same mechanism as the 1.1 android_power touch fix).
+- google-android-1.1.profile: remove stock `service hcid`
+  (real /system/bin/hcid in init.rc) and define a stub
+  `service hcid /system/bin/sh /system/etc/rb-bt-stub.sh`
+  (subshell-isolated loop from f62be77) with
+  init.svc.hcid running/stopped -> write /dev/rb/bt 1/0.
+  hciattach stub already exists in bluetooth-bluez.profile.
+  HCIDEVUP/HCIDEVDOWN are already faked by engine rb_net.c
+  (GUEST_HCI=1 is set whenever radiod is on), so enableNative
+  completes and ctl.start=hcid registers org.bluez in radiod.
+
+======================================================================
+RADIOD BlueZ 3 COMPAT (native/radiod/bluetooth/bluez.cpp + radiod.h)
+======================================================================
+1.1 speaks BlueZ 3 era D-Bus next to BlueZ 4. Added, all additive:
+- org.bluez.Manager.GetProperties now also returns Mode="on"
+  (BlueZ 3's only Manager property; Bluez object exists only
+  while BT is on). Manager.SetProperty replies OK.
+- org.bluez.Device.Pair: BlueZ 3 pairing entry. Successful reply
+  is uint32 0 (not an object path). pendingPairs_ gained a third
+  element (reply-as-uint); CreatePairedDevice keeps the object
+  path reply. Pair tolerates a not-yet-created device path
+  (framework may fabricate /org/bluez/hci0/dev_XX... itself);
+  finishPairing() creates the device on success.
+- org.bluez.Device.Connect / ConnectProfiles reply OK.
+Adapter path (/org/bluez/1/hci0) is handed out via
+Manager.DefaultAdapter, so the 1.1 framework uses our paths.
+
+======================================================================
+SHARED SCRIPT FIX (wifi-wpa-eth0.profile rb-dhcp.sh)
+======================================================================
+Ending changed from `exec /system/bin/sleep 5` to subshell-isolated
+sleep with /system/bin/toolbox sleep fallback (+ exit 0). On images
+without a sleep binary (ADP1) the old form died instantly, so the
+framework (polling init.svc.dhcpcd==running at 1 s intervals)
+timed out after 10 s. On normal images: identical behavior
+(subshell sleep 5). On Samsung-shaped sleep: subshell dies,
+toolbox fallback keeps the running window.
+
+======================================================================
+FILES CHANGED
+======================================================================
+- core/.../GuestRunner.kt       cpuinfo seed (sdk<=3)
+- core/.../Tweaks.kt            board_trout bluetooth_power_on seed
+- profiles/google-android-1.1.profile
+                                tiwlan0 include, remove hcid,
+                                wlan_loader/unloader + hcid stubs,
+                                3 script files
+- profiles/wifi-wpa-eth0.profile rb-dhcp.sh ending
+- native/radiod/bluetooth/bluez.cpp  BlueZ 3 compat (above)
+- native/radiod/radiod.h        pendingPairs_ reply-kind tuple
+
+======================================================================
+RETEST CHECKLIST (diag0950 scenario)
+======================================================================
+1. Wi-Fi toggle: prop.log shows wlan.driver.status=ok (quickly),
+   ctl.start=wpa_supplicant; radiod.log shows STATUS/CONNECTED;
+   DHCP result ok; guest gets 10.0.2.15; browser works.
+   Wi-Fi off: init.svc.wpa_supplicant=stopped reached (no trap),
+   radiod wpa stops, netgate closes.
+2. Bluetooth toggle: no cpuinfo errors in logcat at boot;
+   enable completes without toast; radiod.log shows bt start;
+   device scan finds host devices; pair a device (exercises both
+   CreatePairedDevice and Device.Pair paths — watch radiod.log /
+   shim.log for UnknownMethod).
+3. Regression: HTC 1.6 profile untouched (do not retest unless
+   convenient); generic 1.6 (sdk 4) cpuinfo NOT seeded by design —
+   its BT enable would still fail the board parse; separate diag
+   if reported.

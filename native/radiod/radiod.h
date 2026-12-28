@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace rb {
@@ -261,7 +262,11 @@ private:
     uint32_t pairableTimeout_ = 0;
     int scanTimer_ = 0;
     std::map<std::string, Device> devices_;
-    std::map<std::string, std::pair<uint32_t, std::string>> pendingPairs_;  // 位址 → (serial, sender)
+    // 位址 → (serial, sender, 配對完成回 uint32 結果碼而非裝置路徑；
+    // BlueZ 3 的 org.bluez.Device.Pair 用前者，BlueZ 4 的
+    // Adapter.CreatePairedDevice 用後者，diag0950 的 1.1 framework
+    // 兩邊都可能走)
+    std::map<std::string, std::tuple<uint32_t, std::string, bool>> pendingPairs_;
     uint32_t nextRecord_ = 0x10001;
 };
 

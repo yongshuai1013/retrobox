@@ -85,5 +85,14 @@ setprop dhcp.$IF.leasetime 86400
 setprop dhcp.$IF.result ok
 # 框架要先看到服務在執行中；幾秒後結束，下次 ctl.start 才會重寫結果
 # （框架啟動前會先清掉 result，服務還在跑的話 init 不會重新啟動它）。
-exec /system/bin/sleep 5
+# ADP1 1.1 沒有獨立的 /system/bin/sleep（只有 toolbox applet），
+# 直接 exec 會失敗讓服務秒死、框架等不到 running 逾時（diag0950）。
+# 子殼隔離：sleep 形狀壞掉（Samsung 腳本形狀）時只有子殼死，
+# 再退 toolbox sleep 保住 running 視窗。
+if [ -x /system/bin/sleep ]; then
+    ( /system/bin/sleep 5 ) || /system/bin/toolbox sleep 5
+else
+    /system/bin/toolbox sleep 5
+fi
+exit 0
 END

@@ -703,6 +703,23 @@ class GuestRunner(
         }
         File(tree, "proc").mkdirs()
         File(tree, "proc/modules").writeText("")
+        // Android 1.x 藍牙開機要解析 /proc/cpuinfo 的 Hardware 行
+        // 拼 board_<hw> 電源節點（libandroid_runtime 的
+        // BluetoothDeviceService：找 "\nHardware" 再取冒號後的
+        // token 小寫化，diag0950 宿主 cpuinfo 沒有這行 →
+        // 路徑變空字串、"Can't open  for write"、藍牙開不起來）。
+        // trout = ADP1/G1；電源節點本體在 Tweaks.writeSysNodes 種。
+        // 只種 1.x（sdk<=3）：1.6 起 HTC 走 BTIPS 不讀這條。
+        if (info.sdk <= 3) {
+            File(tree, "proc/cpuinfo").writeText(
+                "Processor\t: ARM926EJ-S rev 5 (v5l)\n" +
+                "BogoMIPS\t: 128.00\n" +
+                "Features\t: swp half thumb fastmult vfp edsp java\n" +
+                "CPU implementer\t: 0x41\n" +
+                "CPU architecture: 5TEJ\n" +
+                "Hardware\t: trout\n"
+            )
+        }
         // gapps 的 gservices.db 檔頭壞掉（或零長度殘檔）時，
         // ServicesWatcher 查 GoogleSettingsProvider 直接
         // SQLiteDiskIOException 崩掉 com.google.process.gapps

@@ -270,7 +270,11 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
     }
     if (verb == "PING") return "PONG\n";
     if (verb == "STATUS") {
-        std::string s;
+        // wpa_state 放第一行：Samsung 2.3 WifiStateTracker 靠它判連線
+        // （diag 20261228-1037：radiod 已 CONNECTED、STATUS 有 bssid/ssid
+        // 但框架仍 DISCONNECTED 不啟 DHCP，wpa_state 排在 cipher 群後
+        // 被舊解析器漏掉）。連上時欄位補齊真 supplicant 形狀。
+        std::string s = std::string("wpa_state=") + kStateNames[state_] + "\n";
         Network* n = find(current_);
         if (state_ == COMPLETED && n) {
             s += "bssid=" + r_.host.bssid + "\n";
@@ -278,9 +282,8 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
             s += "id=" + std::to_string(current_) + "\n";
             s += "pairwise_cipher=NONE\ngroup_cipher=NONE\nkey_mgmt=NONE\n";
             s += "freq=" + std::to_string(r_.host.freq) + "\nmode=station\n";
+            s += "ip_address=10.0.2.15\n";
         }
-        s += std::string("wpa_state=") + kStateNames[state_] + "\n";
-        if (state_ == COMPLETED) s += "ip_address=10.0.2.15\n";
         s += std::string("address=") + kMac + "\n";
         return s;
     }
@@ -390,6 +393,19 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
                                            [&](const Network& x) { return x.id == removed; }),
                             networks_.end());
         }
+        if (verb == "SELECT_NETWORK" && state_ == COMPLETED && n->id == current_) {
+            // 已連線時框架再點 connect：重發 STATE-CHANGE+CONNECTED
+            // 喚醒 WifiStateTracker，否則它停在 DISCONNECTED 不啟 DHCP。
+            r_.loop.after(100, [this]() {
+                if (state_ != COMPLETED) return;
+                stateEvent(COMPLETED, r_.host.bssid);
+                char line[160];
+                snprintf(line, sizeof line,
+                         "CTRL-EVENT-CONNECTED - Connection to %s completed (auth) [id=%d id_str=]",
+                         r_.host.bssid.c_str(), current_);
+                event(line);
+            });
+        }
         evaluate(200);
         return "OK\n";
     }
@@ -403,6 +419,17 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
             load();
         }
         userDisconnected_ = false;
+        if (verb != "RECONFIGURE" && state_ == COMPLETED) {
+            r_.loop.after(100, [this]() {
+                if (state_ != COMPLETED) return;
+                stateEvent(COMPLETED, r_.host.bssid);
+                char line[160];
+                snprintf(line, sizeof line,
+                         "CTRL-EVENT-CONNECTED - Connection to %s completed (auth) [id=%d id_str=]",
+                         r_.host.bssid.c_str(), current_);
+                event(line);
+            });
+        }
         evaluate(200);
         return "OK\n";
     }

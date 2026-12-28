@@ -324,6 +324,13 @@ object Tweaks {
             "class/rfkill/rfkill0/type" to "bluetooth\n",
             "class/rfkill/rfkill0/name" to "bcm4329\n",
             "class/rfkill/rfkill0/state" to "0\n",
+            // Android 1.1 藍牙 enableNative 解析 /proc/cpuinfo 的
+            // Hardware 行拼出 /sys/module/board_<hw>/parameters/
+            // bluetooth_power_on，寫 1 上電、寫 0 下電；節點不存在
+            // 就 "Can't open  for write" 整段失敗（diag0950：
+            // Unable to turn on Bluetooth）。trout = ADP1/G1；
+            // cpuinfo 的 Hardware 行在 GuestRunner 種（sdk<=3）。
+            "module/board_trout/parameters/bluetooth_power_on" to "",
             "class/leds/lcd-backlight/brightness" to "255\n",
             "class/leds/button-backlight/brightness" to "0\n",
             "class/leds/keyboard-backlight/brightness" to "0\n",

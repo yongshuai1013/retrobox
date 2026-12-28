@@ -68,18 +68,6 @@ GUEST_CPUINFO_TROUT = 1
 # 狀態同步——宿主 ScreenPower legacy 初始未寫 wait_for_fb_wake，
 # 客體認螢幕關著整批丟事件（見 ScreenPower.delivered）。
 [files]
-system/etc/rb-wlan-loader.sh <<END
-#!/system/bin/sh
-# RetroBox Google 1.1：假 wlan_loader。驅動不存在，介面 tiwlan0
-# 由 radiod 扮演；回 status=ok 讓 framework 繼續啟 supplicant。
-setprop wlan.driver.status ok
-exec /system/bin/sleep 2
-END
-system/etc/rb-wlan-unloader.sh <<END
-#!/system/bin/sh
-setprop wlan.driver.status unloaded
-exec /system/bin/sleep 2
-END
 # 藍牙電源節點：framework 由 cpuinfo Hardware=trout 組出此路徑，
 # 寫 1 開、寫 0 關（原廠 init.rc 也 chown/chmod 這顆）。每場開機
 # 前重種回 0，假形狀跟著 framework 開關走，radiod 才是真藍牙。
@@ -120,4 +108,51 @@ key 217 SEARCH WAKE_DROPPED
 key 114 VOLUME_DOWN WAKE
 key 115 VOLUME_UP WAKE
 key 116 POWER WAKE
+END
+
+[init]
+# 1.1 藍牙 enableNative 以 ctl.start=hcid 起 BlueZ（init.rc 原廠
+# service hcid 是真的 /system/bin/hcid，HCI 上電寫完就被它接手
+# 真去開 HCI；拿掉換下面佔位，radiod 扮演 org.bluez）。
+# HCIDEVUP 由引擎假成功，hciattach 佔位 bluetooth-bluez 片段已有。
+remove += hcid
+
+[files]
+system/etc/rb-wlan-loader.sh <<END
+#!/system/bin/sh
+# RetroBox ADP1 1.1：假 wlan_loader。鏡像沒有獨立的 setprop
+# 二進位（只有 toolbox applet），走 toolbox 才設得到屬性。
+if [ -x /system/bin/setprop ]; then
+    /system/bin/setprop wlan.driver.status ok
+else
+    /system/bin/toolbox setprop wlan.driver.status ok
+fi
+if [ -x /system/bin/sleep ]; then
+    exec /system/bin/sleep 2
+fi
+exec /system/bin/toolbox sleep 2
+END
+system/etc/rb-wlan-unloader.sh <<END
+#!/system/bin/sh
+# RetroBox ADP1 1.1：假 wlan_unloader，卸載回 status=unloaded。
+if [ -x /system/bin/setprop ]; then
+    /system/bin/setprop wlan.driver.status unloaded
+else
+    /system/bin/toolbox setprop wlan.driver.status unloaded
+fi
+if [ -x /system/bin/sleep ]; then
+    exec /system/bin/sleep 2
+fi
+exec /system/bin/toolbox sleep 2
+END
+system/etc/rb-supplicant.sh <<END
+#!/system/bin/sh
+# RetroBox ADP1 1.1：假 supplicant 佔位，不 trap TERM（1.x 起
+# framework 等 init.svc.wpa_supplicant=stopped 才判關閉成功，
+# 同 HTC 1.6）。鏡像沒有獨立的 /system/bin/sleep，exec 會失敗
+# 讓服務秒死；改 toolbox sleep。
+if [ -x /system/bin/sleep ]; then
+    exec /system/bin/sleep 3600
+fi
+exec /system/bin/toolbox sleep 3600
 END
