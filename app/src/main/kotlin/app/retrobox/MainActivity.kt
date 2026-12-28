@@ -63,6 +63,7 @@ class MainActivity : Activity() {
             isIndeterminate = true
         })
         list = column.addRow(vertical(), 0)
+        column.addRow(ios6Card(), 12)
         add = column.addRow(button(R.string.add_system) { chooseFirmware(Guests.newId(this), true) }, 16)
         phantom = column.addRow(TextView(this).apply {
             text = getString(R.string.phantom_note)
@@ -182,6 +183,31 @@ class MainActivity : Activity() {
             shutdown.visibility = if (state == Guest.State.STOPPED) View.GONE else View.VISIBLE
             more.isEnabled = !busy
         }
+    }
+
+    /** iOS 6 客體卡片：第二種引擎（PortQuarry），一次一台，開機進它自己的宿主畫面。 */
+    private fun ios6Card(): View {
+        val card = vertical().apply {
+            val p = dp(14)
+            setPadding(p, p, p, p)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(0x1affffff)
+            }
+        }
+        card.addRow(TextView(this).apply {
+            text = getString(R.string.ios6_title)
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+        }, 0)
+        card.addRow(TextView(this).apply {
+            text = getString(R.string.ios6_detail)
+            alpha = 0.75f
+        }, 4)
+        card.addRow(button(R.string.boot) {
+            startActivity(Intent().setClassName(this, "dev.portquarry.android.MainActivity"))
+        }, 8)
+        return card
     }
 
     private fun showMore(anchor: View, guest: Guest) {

@@ -29,6 +29,11 @@ jobs:
           unshare -r true && echo userns-ok
           ls -l /usr/sbin/chroot /usr/bin/chroot 2>/dev/null || true
           test -x /usr/sbin/chroot || sudo ln -s "$(command -v chroot)" /usr/sbin/chroot
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build PortQuarry iOS 6 engine
+        run: portquarry/build-android.sh
       - name: Build engine
         env:
           LTO: '0'

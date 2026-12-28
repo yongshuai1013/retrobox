@@ -55,6 +55,13 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("main") {
+            // PortQuarry iOS 6 宿主（vendored，見 portquarry/README-RETROBOX.md）
+            java.srcDir("../portquarry/android/src")
+        }
+    }
+
     lint {
         checkDependencies = true
         abortOnError = false
