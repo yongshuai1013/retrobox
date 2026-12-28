@@ -56,14 +56,6 @@
             android:screenOrientation="portrait"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
 
-        <!-- PortQuarry iOS 6 客體宿主（vendored 上游 Activity，非啟動入口）。 -->
-        <activity
-            android:name="dev.portquarry.android.MainActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:screenOrientation="portrait"
-            android:theme="@android:style/Theme.Material.NoActionBar" />
-
         <service
             android:name=".GuestService"
             android:exported="false"

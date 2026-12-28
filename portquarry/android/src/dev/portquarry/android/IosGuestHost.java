@@ -59,7 +59,44 @@ import java.io.OutputStream;
 import java.util.Locale;
 import java.util.UUID;
 
-public final class MainActivity extends Activity {
+/**
+ * The iOS 6 guest engine host (vendored PortQuarry Android host), hosted
+ * inside RetroBox's own guest window: ScreenActivity extends this class,
+ * so the iOS guest runs in the same window, with the same chin key bar,
+ * as an Android guest. There is no separate iOS activity or interface.
+ * Android-guest mode delegates lifecycle to the subclass hooks below and
+ * never starts the iOS engine.
+ */
+public abstract class IosGuestHost extends Activity {
+    /** Intent extra naming the guest, as ScreenActivity.EXTRA_ID; "ios6" selects this host. */
+    public static final String EXTRA_GUEST = "guest";
+    public static final String IOS_GUEST_ID = "ios6";
+
+    /** Chin key actions the guest window wires to its own key bar. */
+    public interface IosKeyActions {
+        void back();
+        void home();
+        void menu();
+        void search();
+        void power();
+        void hostMenu();
+        void leave();
+    }
+
+    /** The guest window builds its chin key bar (same bar as Android guests). */
+    protected abstract View createGuestKeyBar(IosKeyActions actions);
+
+    /** Busy/ready state for the window to enable or dim its home and host-menu keys. */
+    protected abstract void onIosControlsChanged(boolean busy, boolean ready);
+
+    /** Android-guest mode lifecycle, delegated when this window shows an Android guest. */
+    protected abstract void onCreateAndroidGuest(Bundle state);
+    protected abstract void onActivityResultAndroidGuest(int request, int result, Intent data);
+
+    protected final boolean iosMode() {
+        return IOS_GUEST_ID.equals(getIntent().getStringExtra(EXTRA_GUEST));
+    }
+
     private static final String TAG = "PortQuarry";
     private static final int OPEN_ARCHIVE = 1;
     private static final int OPEN_IPA = 2;
@@ -141,8 +178,6 @@ public final class MainActivity extends Activity {
     private LinearLayout firmwareChoices;
     private Button cancelDownload;
     private ProgressBar progress;
-    private TextView homeButton;
-    private TextView settingsButton;
     private View sleepCover;
     private boolean sleeping;
     private boolean foreground;
@@ -165,6 +200,11 @@ public final class MainActivity extends Activity {
 
     @Override
     public void onCreate(Bundle state) {
+        if (!iosMode()) {
+            super.onCreate(state);
+            onCreateAndroidGuest(state);
+            return;
+        }
         preferences = getSharedPreferences("portquarry", MODE_PRIVATE);
         boolean dark = resolveDarkAppearance(appearancePreference());
         applyPalette(dark);
@@ -234,52 +274,19 @@ public final class MainActivity extends Activity {
         sleepCover.setVisibility(View.GONE);
         stage.addView(sleepCover, new FrameLayout.LayoutParams(-1, -1));
         layout.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
-        layout.addView(keyBar(), new LinearLayout.LayoutParams(-1, dp(52)));
+        layout.addView(createGuestKeyBar(new IosKeyActions() {
+            @Override public void back() { returnHome(); }
+            @Override public void home() { returnHome(); }
+            @Override public void menu() { showSettings(); }
+            @Override public void search() { openSpotlight(); }
+            @Override public void power() { toggleSleep(); }
+            @Override public void hostMenu() { showSettings(); }
+            @Override public void leave() { moveTaskToBack(true); }
+        }), new LinearLayout.LayoutParams(-1, dp(52)));
         setContentView(layout);
         if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
             getWindow().getInsetsController().hide(WindowInsets.Type.statusBars());
         }
-    }
-
-    /**
-     * The chin key bar, same glyphs, order and shape as an Android guest:
-     * back, home, menu, search, power, then the host menu (\u22ee) left of
-     * leave (\u2715). iOS has no back/menu/search keys, so those keys do the
-     * nearest real thing: back and home return to the Home screen, menu
-     * opens the host menu, search swipes to Spotlight, power sleeps and
-     * wakes the guest screen. Leave backgrounds the task; the guest stays.
-     */
-    private LinearLayout keyBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER);
-        bar.setBackgroundColor(Color.BLACK);
-        chinKey(bar, "\u25c1", "Back", view -> returnHome());
-        homeButton = chinKey(bar, "\u25cb", "Home", view -> returnHome());
-        chinKey(bar, "\u2630", "Menu", view -> showSettings());
-        chinKey(bar, "\u2315", "Search", view -> openSpotlight());
-        chinKey(bar, "\u23fb", "Power", view -> toggleSleep());
-        settingsButton = chinKey(bar, "\u22ee", "Host menu", view -> showSettings());
-        chinKey(bar, "\u2715", "Leave", view -> moveTaskToBack(true));
-        return bar;
-    }
-
-    private TextView chinKey(LinearLayout bar, String label, String description,
-            View.OnClickListener click) {
-        TextView key = new TextView(this);
-        key.setText(label);
-        key.setTextSize(20);
-        key.setTextColor(Color.LTGRAY);
-        key.setGravity(Gravity.CENTER);
-        key.setContentDescription(description);
-        key.setOnTouchListener((view, event) -> {
-            view.setAlpha(event.getActionMasked() == MotionEvent.ACTION_DOWN
-                || event.getActionMasked() == MotionEvent.ACTION_MOVE ? 0.5f : 1f);
-            return false;
-        });
-        key.setOnClickListener(click);
-        bar.addView(key, new LinearLayout.LayoutParams(0, -1, 1));
-        return key;
     }
 
     /** Search key: swipe right on the guest, which opens Spotlight on the Home screen. */
@@ -768,6 +775,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!iosMode()) return;
         DiagnosticLog.write("Foreground");
         screen.logsTouches = Log.isLoggable(TOUCH_TAG, Log.VERBOSE);
         if (firmwareDownload.active() && (!busy || waitingForDownload)) checkFirmwareDownload();
@@ -783,6 +791,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (!iosMode()) {
+            super.onPause();
+            return;
+        }
         main.removeCallbacks(checkDownload);
         keepScreenOnForDownload(false);
         keepScreenOnForGuest(false);
@@ -806,6 +818,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        if (!iosMode()) return;
         DiagnosticLog.write("Memory warning, trim level " + level);
         if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE) {
             worker.post(() -> {
@@ -816,6 +829,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (!iosMode()) {
+            super.onDestroy();
+            return;
+        }
         destroyed = true;
         main.removeCallbacks(checkDownload);
         unregisterReceiver(battery);
@@ -908,6 +925,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
+        if (!iosMode()) {
+            onActivityResultAndroidGuest(request, result, data);
+            return;
+        }
         super.onActivityResult(request, result, data);
         if (request == EXPORT_ALL && result == RESULT_OK && data != null && data.getData() != null) {
             exportAllRecords(data.getData());
@@ -1408,7 +1429,7 @@ public final class MainActivity extends Activity {
     private final class GuestFiles {
         private final String id;
         private final boolean snapshots;
-        private final LinearLayout panel = new LinearLayout(MainActivity.this);
+        private final LinearLayout panel = new LinearLayout(IosGuestHost.this);
         private final AlertDialog dialog;
         private String path = "", source, operation, exportPath;
 
@@ -1422,7 +1443,7 @@ public final class MainActivity extends Activity {
             snapshots = backups;
             panel.setOrientation(LinearLayout.VERTICAL);
             panel.setPadding(dp(20), dp(8), dp(20), dp(6));
-            ScrollView scroll = new ScrollView(MainActivity.this);
+            ScrollView scroll = new ScrollView(IosGuestHost.this);
             scroll.addView(panel);
             dialog = dialogBuilder()
                 .setTitle(id.equals("/firmware") ? "Firmware" : id.equals("/data") ? "Guest Data" : version != null ? "Compatibility" : backups ? "Backups" : "App Files").setView(scroll)
@@ -1443,7 +1464,7 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("Cancel", null).setPositiveButton("Save", (d, w) -> {
                     String name = input.getText().toString().trim();
                     if (name.isEmpty() || name.contains("/") || name.equals(".") || name.equals("..")) {
-                        Toast.makeText(MainActivity.this, "Invalid name", Toast.LENGTH_LONG).show();
+                        Toast.makeText(IosGuestHost.this, "Invalid name", Toast.LENGTH_LONG).show();
                         return;
                     }
                     run(action, child(name), source == null ? "" : source, null);
@@ -1511,7 +1532,7 @@ public final class MainActivity extends Activity {
             try { startActivityForResult(intent, code); }
             catch (ActivityNotFoundException error) {
                 picker = null;
-                Toast.makeText(MainActivity.this, "No document picker available", Toast.LENGTH_LONG).show();
+                Toast.makeText(IosGuestHost.this, "No document picker available", Toast.LENGTH_LONG).show();
             }
         }
 
@@ -1526,11 +1547,11 @@ public final class MainActivity extends Activity {
                     if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
                 }
             } catch (RuntimeException error) {
-                Toast.makeText(MainActivity.this, "Cannot read selected document", Toast.LENGTH_LONG).show();
+                Toast.makeText(IosGuestHost.this, "Cannot read selected document", Toast.LENGTH_LONG).show();
                 return;
             }
             if (!validName(name)) {
-                Toast.makeText(MainActivity.this, "Invalid document name", Toast.LENGTH_LONG).show();
+                Toast.makeText(IosGuestHost.this, "Invalid document name", Toast.LENGTH_LONG).show();
                 return;
             }
             String target = request == IMPORT_ZIP ? path : child(name);
@@ -1608,7 +1629,7 @@ public final class MainActivity extends Activity {
                 boolean folder = rows[i].equals("d");
                 String name = rows[i+1];
                 String key = child(name);
-                String size = android.text.format.Formatter.formatFileSize(MainActivity.this, Long.parseLong(rows[i+2]));
+                String size = android.text.format.Formatter.formatFileSize(IosGuestHost.this, Long.parseLong(rows[i+2]));
                 if (snapshots) {
                     addAction(panel, name + " · " + size, null, v -> confirm("Replace current data with " + name + "?",
                         () -> run("restore", name, "", null)));
@@ -2149,10 +2170,7 @@ public final class MainActivity extends Activity {
 
     private void updateControls(String message, boolean failed) {
         boolean ready = firmwareRoot() != null;
-        settingsButton.setEnabled(!busy);
-        settingsButton.setAlpha(busy ? 0.45f : 1f);
-        homeButton.setEnabled(!busy && ready);
-        homeButton.setAlpha(!busy && ready ? 1f : 0.55f);
+        onIosControlsChanged(busy, ready);
         placeholder.setVisibility((!running || busy) && !booting && !bootRevealing ? View.VISIBLE : View.GONE);
         placeholderTitle.setText(ready ? "iOS 6" : "Set up iOS 6");
         placeholderDetails.setTextColor(failed ? ERROR : MUTED);
@@ -2181,7 +2199,7 @@ public final class MainActivity extends Activity {
         private long lastFingerprint;
 
         ScreenView() {
-            super(MainActivity.this);
+            super(IosGuestHost.this);
             setContentDescription("iOS guest display");
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }

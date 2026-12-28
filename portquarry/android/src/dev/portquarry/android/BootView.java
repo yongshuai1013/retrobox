@@ -103,10 +103,10 @@ final class BootView extends View {
     @Override
     protected void onSizeChanged(int width, int height, int previousWidth, int previousHeight) {
         super.onSizeChanged(width, height, previousWidth, previousHeight);
-        float scale = Math.min((float) width / MainActivity.GUEST_WIDTH,
-            (float) height / MainActivity.GUEST_HEIGHT);
-        float left = (width - MainActivity.GUEST_WIDTH * scale) / 2f;
-        float top = (height - MainActivity.GUEST_HEIGHT * scale) / 2f;
+        float scale = Math.min((float) width / IosGuestHost.GUEST_WIDTH,
+            (float) height / IosGuestHost.GUEST_HEIGHT);
+        float left = (width - IosGuestHost.GUEST_WIDTH * scale) / 2f;
+        float top = (height - IosGuestHost.GUEST_HEIGHT * scale) / 2f;
         bounds.set(left, top, width - left, height - top);
     }
 

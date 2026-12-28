@@ -194,7 +194,7 @@ class MainActivity : Activity() {
         return name.matches(Regex("firmware-[0-9a-f-]{36}")) && java.io.File(filesDir, name).isDirectory
     }
 
-    /** iOS 6 客體卡片：匯入 iOS 映像後才出現，與 Android 客體同列；開機進 PortQuarry 宿主。 */
+    /** iOS 6 客體卡片：匯入 iOS 映像後才出現，與 Android 客體同列；開機進我們客體窗口。 */
     private fun ios6Card(): View {
         val card = vertical().apply {
             val p = dp(14)
@@ -215,7 +215,8 @@ class MainActivity : Activity() {
         }, 4)
         val row = card.addRow(LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }, 8)
         row.addView(button(R.string.boot) {
-            startActivity(Intent().setClassName(this, "dev.portquarry.android.MainActivity"))
+            startActivity(Intent(this, ScreenActivity::class.java)
+                .putExtra(ScreenActivity.EXTRA_ID, ScreenActivity.IOS_ID))
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         row.addView(Button(this).apply {
             setText(R.string.more)
@@ -354,8 +355,9 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQUEST_FIRMWARE -> {
                 if (isIpsw(uri)) {
-                    // iOS 映像：交 PortQuarry 宿主安裝，裝好回清單就多一張 iOS 卡片。
-                    startActivity(Intent().setClassName(this, "dev.portquarry.android.MainActivity")
+                    // iOS 映像：在我們客體窗口安裝，裝好直接開機進 iOS 桌面。
+                    startActivity(Intent(this, ScreenActivity::class.java)
+                        .putExtra(ScreenActivity.EXTRA_ID, ScreenActivity.IOS_ID)
                         .setData(uri)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                 } else {

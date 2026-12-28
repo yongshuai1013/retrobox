@@ -1,6 +1,5 @@
 package app.retrobox
 
-import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
@@ -20,12 +19,17 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import app.retrobox.core.InputEvents
+import dev.portquarry.android.IosGuestHost
 import java.io.File
 import java.util.zip.ZipFile
 import kotlin.concurrent.thread
 
-/** 一套系統的螢幕與實體按鍵列。離開這個畫面客體仍在背景執行。 */
-class ScreenActivity : Activity() {
+/** 一套系統的螢幕與實體按鍵列。離開這個畫面客體仍在背景執行。
+ *  Android 客體與 iOS 6 客體共用這個窗口：iOS 引擎宿主是基類
+ *  IosGuestHost，畫面與下巴列都是這裡的，沒有另一套 iOS 介面。 */
+class ScreenActivity : IosGuestHost() {
+    private var iosHomeKey: View? = null
+    private var iosHostKey: View? = null
     private var asking: HostLink? = null
     private lateinit var guest: Guest
     private var switchKey: View? = null
@@ -59,8 +63,7 @@ class ScreenActivity : Activity() {
         asking = null
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    override fun onCreateAndroidGuest(savedInstanceState: Bundle?) {
         val id = intent.getStringExtra(EXTRA_ID) ?: Guests.active().firstOrNull()?.id
         guest = Guests.get(this, id ?: "g")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -74,11 +77,17 @@ class ScreenActivity : Activity() {
         setContentView(root)
     }
 
-    /** singleTop：從通知或清單要看另一套系統時換過去。 */
+    /** singleTop：從通知或清單要看另一套系統時換過去（含 Android／iOS 互換，重建窗口）。 */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val id = intent.getStringExtra(EXTRA_ID) ?: return
-        if (id != guest.id) show(id)
+        val current = if (iosMode()) IOS_GUEST_ID else guest.id
+        if (id != current) {
+            setIntent(Intent(this, ScreenActivity::class.java).putExtra(EXTRA_ID, id)
+                .setData(intent.data)
+                .addFlags(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            recreate()
+        }
     }
 
     private fun show(id: String) {
@@ -97,12 +106,13 @@ class ScreenActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (iosMode()) return
         Guests.addListener(onGuestChange)
         onGuestChange()
     }
 
     override fun onStop() {
-        Guests.removeListener(onGuestChange)
+        if (!iosMode()) Guests.removeListener(onGuestChange)
         super.onStop()
     }
 
@@ -200,27 +210,30 @@ class ScreenActivity : Activity() {
         }
     }
 
+    /** 下巴列按鍵（Android／iOS 共用同一形狀）：淺灰字、按壓變淡。 */
+    private fun chinButton(bar: LinearLayout, label: String, description: Int,
+                           touch: (MotionEvent) -> Unit): View {
+        val v = TextView(this).apply {
+            text = label
+            textSize = 20f
+            setTextColor(Color.LTGRAY)
+            gravity = Gravity.CENTER
+            contentDescription = getString(description)
+            setOnTouchListener { view, e ->
+                touch(e)
+                view.alpha = if (e.actionMasked == MotionEvent.ACTION_DOWN ||
+                    e.actionMasked == MotionEvent.ACTION_MOVE
+                ) 0.5f else 1f
+                true
+            }
+        }
+        bar.addView(v, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        return v
+    }
+
     private fun keyBar(): LinearLayout {
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        fun button(label: String, description: Int, touch: (MotionEvent) -> Unit): View {
-            val v = TextView(this).apply {
-                text = label
-                textSize = 20f
-                setTextColor(Color.LTGRAY)
-                gravity = Gravity.CENTER
-                contentDescription = getString(description)
-                setOnTouchListener { view, e ->
-                    touch(e)
-                    view.alpha = if (e.actionMasked == MotionEvent.ACTION_DOWN ||
-                        e.actionMasked == MotionEvent.ACTION_MOVE
-                    ) 0.5f else 1f
-                    true
-                }
-            }
-            bar.addView(v, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-            return v
-        }
-        fun key(label: String, description: Int, code: Int) = button(label, description) { e ->
+        fun key(label: String, description: Int, code: Int) = chinButton(bar, label, description) { e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> guest.sendInput(InputEvents.key(code, true, System.nanoTime(), guest.inputEventBytes))
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
@@ -232,13 +245,42 @@ class ScreenActivity : Activity() {
         key("☰", R.string.key_menu, InputEvents.KEY_MENU)
         key("⌕", R.string.key_search, InputEvents.KEY_SEARCH)
         key("⏻", R.string.key_power, InputEvents.KEY_POWER)
-        switchKey = button("⇄", R.string.key_switch) { if (it.actionMasked == MotionEvent.ACTION_UP) showNext() }
-        button("⋮", R.string.key_host_menu) { if (it.actionMasked == MotionEvent.ACTION_UP) showHostMenu() }
-        button("✕", R.string.key_leave) { if (it.actionMasked == MotionEvent.ACTION_UP) finish() }
+        switchKey = chinButton(bar, "⇄", R.string.key_switch) { if (it.actionMasked == MotionEvent.ACTION_UP) showNext() }
+        chinButton(bar, "⋮", R.string.key_host_menu) { if (it.actionMasked == MotionEvent.ACTION_UP) showHostMenu() }
+        chinButton(bar, "✕", R.string.key_leave) { if (it.actionMasked == MotionEvent.ACTION_UP) finish() }
         bar.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         return bar
     }
 
+    /** iOS 客體的下巴列：與 Android 客體同一列、同字形同順序，
+     *  ⋮ 在 ✕ 左邊開宿主選單、✕ 離開畫面客體留著。iOS 沒有返回／
+     *  選單／搜尋鍵，對應到最近的真動作（回主畫面／宿主選單／
+     *  Spotlight／睡眠喚醒），由 IosGuestHost 提供。 */
+    override fun createGuestKeyBar(actions: IosGuestHost.IosKeyActions): View {
+        val bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+        }
+        fun key(label: String, description: Int, action: () -> Unit): View =
+            chinButton(bar, label, description) {
+                if (it.actionMasked == MotionEvent.ACTION_UP) action()
+            }
+        key("◁", R.string.key_back) { actions.back() }
+        iosHomeKey = key("○", R.string.key_home) { actions.home() }
+        key("☰", R.string.key_menu) { actions.menu() }
+        key("⌕", R.string.key_search) { actions.search() }
+        key("⏻", R.string.key_power) { actions.power() }
+        iosHostKey = key("⋮", R.string.key_host_menu) { actions.hostMenu() }
+        key("✕", R.string.key_leave) { actions.leave() }
+        return bar
+    }
+
+    override fun onIosControlsChanged(busy: Boolean, ready: Boolean) {
+        iosHostKey?.isEnabled = !busy
+        iosHostKey?.alpha = if (busy) 0.45f else 1f
+        iosHomeKey?.isEnabled = !busy && ready
+        iosHomeKey?.alpha = if (!busy && ready) 1f else 0.55f
+    }
 
     /** 下巴列 ✕ 旁邊 ⋮ 的宿主選單（照 App 現有深色對話框形狀）：
      *  簡訊模擬、安裝 APP、匯入檔案。✕ 本身維持離開畫面。 */
@@ -304,7 +346,7 @@ class ScreenActivity : Activity() {
             }, REQUEST_APK)
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    override fun onActivityResultAndroidGuest(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
@@ -528,6 +570,7 @@ class ScreenActivity : Activity() {
         || super.onKeyUp(keyCode, event)
 
     private fun forwardKey(keyCode: Int, event: KeyEvent, down: Boolean): Boolean {
+        if (iosMode()) return false
         val code = when (keyCode) {
             KeyEvent.KEYCODE_BACK -> InputEvents.KEY_BACK
             KeyEvent.KEYCODE_MENU -> InputEvents.KEY_MENU
@@ -540,7 +583,8 @@ class ScreenActivity : Activity() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     companion object {
-        const val EXTRA_ID = "guest"
+        const val EXTRA_ID = IosGuestHost.EXTRA_GUEST
+        const val IOS_ID = IosGuestHost.IOS_GUEST_ID
         private const val REQUEST_BLUETOOTH = 1
         private const val REQUEST_APK = 2
         private const val REQUEST_IMPORT = 3
