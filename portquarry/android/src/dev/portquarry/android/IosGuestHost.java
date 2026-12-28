@@ -496,13 +496,19 @@ public abstract class IosGuestHost extends Activity {
         if (!running || busy) return;
         sleeping = !sleeping;
         sleepCover.setVisibility(sleeping ? View.VISIBLE : View.GONE);
+        DiagnosticLog.write(sleeping ? "Lock button: locking guest" : "Lock button: waking guest");
         if (sleeping) {
             screen.cancelTouch();
             worker.post(() -> {
                 if (guestOpen) {
                     NativeRuntime.nativePressLockButton();
                     NativeRuntime.nativeSetSound(false);
-                    NativeRuntime.nativeSetForeground(false);
+                    // SpringBoard is never an app in the background on a
+                    // phone: the lock press itself drives its lock screen.
+                    // Telling it it backgrounded (nativeSetForeground(false))
+                    // left it suspended with a black frame and the wake
+                    // press went nowhere -- the screen stayed stuck black.
+                    // The cover plus stopping the tick below is the sleep.
                     // Let the guest take the lock press and draw its lock
                     // screen under the cover, then stop advancing it until
                     // the next press wakes it.
@@ -516,7 +522,6 @@ public abstract class IosGuestHost extends Activity {
             worker.post(() -> {
                 if (guestOpen) {
                     NativeRuntime.nativePressLockButton();
-                    NativeRuntime.nativeSetForeground(true);
                     NativeRuntime.nativeSetSound(true);
                     scheduleFrame(0);
                 }
@@ -1008,6 +1013,11 @@ public abstract class IosGuestHost extends Activity {
                 NativeRuntime.nativeSetForeground(true);
                 NativeRuntime.nativeSetSound(true);
                 scheduleFrame(0);
+            } else if (guestOpen) {
+                // Back in front while the guest sleeps: undo onPause's
+                // backgrounding so the wake press reaches SpringBoard,
+                // but stay asleep (no tick, no sound) until it is pressed.
+                NativeRuntime.nativeSetForeground(true);
             }
         });
     }

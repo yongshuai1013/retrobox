@@ -115,6 +115,9 @@ pub(crate) struct Input {
     wake: Option<Instant>,
     home_button: Option<Option<Instant>>,
     lock_button: Option<Option<Instant>>,
+    /// Lock presses that arrived while one was still being delivered.
+    /// A wake press right after locking must not be swallowed.
+    lock_presses_queued: u8,
     pending_url: Option<Vec<u8>>,
     /// The latest accelerometer reading from the host, in g along the guest screen's axes.
     acceleration: Option<[f32; 3]>,
@@ -237,6 +240,8 @@ impl Input {
     pub(crate) fn press_lock(&mut self) {
         if self.lock_button.is_none() {
             self.lock_button = Some(None);
+        } else {
+            self.lock_presses_queued = self.lock_presses_queued.saturating_add(1).min(4);
         }
     }
 
@@ -374,6 +379,12 @@ impl Input {
                 return;
             }
             *button = None;
+            if down == 1010 && self.lock_presses_queued > 0 {
+                self.lock_presses_queued -= 1;
+                *button = Some(None);
+                self.wake = Some(now + Duration::from_millis(2));
+                return;
+            }
         }
         while let Some(&touch) = self.pending.front() {
             if self.down_delivered && touch.phase != TouchPhase::Down {
@@ -497,6 +508,7 @@ impl Input {
         self.pending.is_empty()
             && self.home_button.is_none()
             && self.lock_button.is_none()
+            && self.lock_presses_queued == 0
             && self.pending_url.is_none()
             && mach.input_queue_idle()
     }
@@ -518,6 +530,7 @@ impl Input {
     pub(crate) fn only_moving(&self) -> bool {
         self.home_button.is_none()
             && self.lock_button.is_none()
+            && self.lock_presses_queued == 0
             && self.pending_url.is_none()
             && self.last_posted == Some(TouchPhase::Move)
             && self.pending.iter().all(|touch| touch.phase == TouchPhase::Move)
