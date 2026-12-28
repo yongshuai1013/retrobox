@@ -283,11 +283,26 @@ class GuestRunner(
 
     private val commandLock = Any()
 
-    /** 客體開機是否完成（PackageManager 就緒的判準）。跑客體自己的
-     *  getprop 問 dev.bootcomplete（舊版）／sys.boot_completed（新版），
-     *  任一為 1 才算完成；問不到一律當未完成，不冒充就緒。 */
+    /** 客體開機是否完成（PackageManager 就緒的判準）。先讀本場
+     *  run/prop.log（引擎攔 init property_service 寫入的紀錄，
+     *  每場 prepareRuntime 整目錄重建、不會拿舊場冒充）：見
+     *  sys.boot_completed=1 或 dev.bootcomplete=1 即就緒。
+     *  sdk 10–16（2.3–4.1）屬性區是 init 的匿名共享記憶體、靠
+     *  ANDROID_PROPERTY_WORKSPACE fd 繼承，宿主新起的 getprop
+     *  沒這個 fd 永遠讀 0（diag 1856：客體 87 秒就 boot_completed，
+     *  安裝卻誤報 PackageManager 未就緒）；4.2+ 屬性區是檔案
+     *  /dev/__properties__、原生路 rbself 不寫 prop.log，兩者
+     *  靠下面的 getprop 路。問不到一律當未完成，不冒充就緒。 */
     fun bootCompleted(): Boolean {
         if (stopping || config.recoveryMode || !running) return false
+        val propLog = File(paths.run, "prop.log")
+        val logged = runCatching {
+            propLog.isFile && propLog.readLines().any { line ->
+                line.endsWith(" sys.boot_completed=1") ||
+                    line.endsWith(" dev.bootcomplete=1")
+            }
+        }.getOrDefault(false)
+        if (logged) return true
         for (prop in listOf("sys.boot_completed", "dev.bootcomplete")) {
             val r = runCatching {
                 runGuestCommand(listOf("/system/bin/getprop", prop), 20)
@@ -549,10 +564,13 @@ class GuestRunner(
             env["GUEST_MODULES"] = File(paths.tree, "proc/modules").path
             env["GUEST_WIFI_MODULE"] = wifiModule()
         }
+        // prop.log 常開、不綁 verbose：bootCompleted() 靠它判
+        // sdk 10–16 的開機完成（見該函式說明）。成本低（全程
+        // 數百行），run/ 每場重建也不會冒充舊場。
+        env["GUEST_PROP_LOG"] = File(r, "prop.log").path
         if (config.verbose) {
             env["GUEST_BINDER_LOG"] = File(r, "shim.log").path
             env["GUEST_START_LOG"] = File(r, "start.log").path
-            env["GUEST_PROP_LOG"] = File(r, "prop.log").path
             env["GUEST_KILL_LOG"] = File(r, "kill.log").path
         }
         if (config.recoveryMode) {
