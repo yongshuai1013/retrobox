@@ -4923,7 +4923,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * give up the ASLR randomization, which is meaningless under
          * rbself anyway.  Gate on --start-system-server so Dalvik-era
          * guests (1.1/2.3.3 app_process, which would not know the ART
-         * option) are untouched. */
+         * option) are untouched.
+         *
+         * Placement matters: app_main.cpp sends only the leading
+         * '-'-args (up to the first non-'-' "parent dir" argument)
+         * to the VM; anything appended at the end becomes a
+         * ZygoteInit Java argument and ART never sees it (diag8new8:
+         * injected-but-ignored, still relocated).  Insert at
+         * argv[1], inside the VM-option region. */
         if (ag && strstr(ag, "app_process64")) {
             int has_zygote = 0, has_sss = 0, has_reloc = 0;
             for (int i = 0; i < argc; i++) {
@@ -4936,10 +4943,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 char **na = realloc(hargv, (argc + 2) * sizeof(char *));
                 if (na) {
                     hargv = na;
-                    hargv[argc] = strdup("-Xnorelocate");
-                    hargv[argc + 1] = NULL;
+                    /* insert at argv[1]: inside app_main's
+                     * leading-dash VM-option region (see above) */
+                    memmove(&hargv[2], &hargv[1], argc * sizeof(char *));
+                    hargv[1] = strdup("-Xnorelocate");
                     argc++;
-                    rb_log("execve %s: injected -Xnorelocate (skip patchoat relocate)",
+                    rb_log("execve %s: injected -Xnorelocate at argv[1] (skip patchoat relocate)",
                            ag);
                 }
             }

@@ -234,3 +234,22 @@ Next diag tells: if direct load fails, ART's error_msg now says
 why ("Failed to mmap at expected address ... instead of ...") and
 the exact-low instrumentation will show any refusal. If it loads,
 zygote proceeds with image and the next blockers surface.
+
+ROUND 6 (diag8new8, 20261228-1415 — with 1edab21)
+-------------------------------------------------
+Injection fired ("injected -Xnorelocate" x2) but zygote STILL
+relocated via patchoat x2 and SIGSEGV'd imageless. The zygote
+option[] list is unchanged (50 options, no -Xnorelocate).
+
+app_main.cpp (frameworks/base cmds/app_process, 8.0.0_r46): only
+the leading '-'-args — everything before the first non-'-'
+argument (the "/system/bin" parent dir) — go to the VM via
+runtime.addOption(). Everything after becomes ZygoteInit Java
+args. v1 appended -Xnorelocate at argv END, i.e. into the Java
+args, where ART never parses it.
+
+Fix (this commit): insert at argv[1] instead of appending, inside
+the VM-option region. Same gates. Next diag: option list should
+show -Xnorelocate (likely option[0], shifting -Xzygote to [1]),
+no patchoat exec, and either a loaded image or ART's exact
+mmap-failure error_msg.
