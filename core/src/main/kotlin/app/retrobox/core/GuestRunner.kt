@@ -7,6 +7,7 @@ import java.io.RandomAccessFile
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 import kotlin.concurrent.thread
 
@@ -373,7 +374,7 @@ class GuestRunner(
             p.outputStream.close()
             val out = StringBuilder()
             val t0 = System.currentTimeMillis()
-            @Volatile var doneLine: String? = null
+            val doneLine = AtomicReference<String?>(null)
             val reader = thread(name = "guest-command", isDaemon = true) {
                 runCatching {
                     p.inputStream.bufferedReader().forEachLine { line ->
@@ -382,15 +383,15 @@ class GuestRunner(
                             File(paths.run, "pm-install.log").appendText(
                                 "[+${(System.currentTimeMillis() - t0) / 1000}s] $line\n")
                         }
-                        if (doneLine == null && doneWhen?.invoke(line) == true) doneLine = line
+                        if (doneLine.get() == null && doneWhen?.invoke(line) == true) doneLine.set(line)
                         onLine?.invoke(line)
                     }
                 }
             }
             val deadline = System.currentTimeMillis() + timeoutSec * 1000L
-            while (alive(p) && doneLine == null && System.currentTimeMillis() < deadline)
+            while (alive(p) && doneLine.get() == null && System.currentTimeMillis() < deadline)
                 Thread.sleep(100)
-            if (alive(p) && doneLine == null) {
+            if (alive(p) && doneLine.get() == null) {
                 p.destroy()
                 reader.join(2000)
                 logCommand(argv, "timeout", out.toString())
@@ -404,7 +405,7 @@ class GuestRunner(
             if (killedAfterDone) p.destroy()
             reader.join(2000)
             val exitCode = if (killedAfterDone) {
-                if (doneLine?.trim() == "Success") 0 else 1
+                if (doneLine.get()?.trim() == "Success") 0 else 1
             } else p.exitValue()
             val result = GuestCommandResult(exitCode, out.toString())
             logCommand(argv, result.exitCode.toString(), result.output)
