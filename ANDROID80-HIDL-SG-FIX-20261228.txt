@@ -92,3 +92,37 @@ WHAT TO WATCH IN THE NEXT DIAG
   * Remaining known blocker after this: zygote SIGSEGV addr 0 after
     the imageless fallback (patchoat relocate fails, then crash in
     main) — investigate next round.
+
+ROUND 2 (diag8new4, 20261228-1241 — with f733519)
+-------------------------------------------------
+Progress: "defaultServiceManager() is null" -> 0 (SG transactions now
+reach hwservicemanager), ashmem ioctl watch 462, START ZygoteInit x7.
+But allocator@1.0 registerService still failed (SIGABRT loop x10) and
+the gralloc onrestart cascade still fired (gralloc exits x10, SF
+group-kills x10, zygote group-kills x14).
+
+New blocker, in binderd.log x167:
+    PTR pid 31220 buffer=0x20408007c0 len=16 flags=0
+        parent=15989106922870436010 poff=137730781184
+    pid 31220: PTR 長度異常 len=16 poff=137730781184 (idx 0)
+Decode: parent = 0xdde4b8084d6e70aa (random heap garbage), poff =
+0x201164f000 (a stale guest pointer). libhwbinder simply does not
+initialize parent/parent_offset when there is no parent, and the
+kernel (binder_validate_object) ignores both fields unless
+BINDER_BUFFER_FLAG_HAS_PARENT is set — buffer/length at binderd's
+offsets read perfectly sane VAs/lengths, proving the layout matches
+and only the validation was stricter than the kernel's. Every HIDL
+registerService/getService parcel (string buffers are PTRs) was
+rejected with FAILED_REPLY.
+
+Fix (binderd only): validate parent/parent_offset only under
+HAS_PARENT (parent must be an earlier PTR object, parent_offset
+within the parent's length), length check unchanged. g++ -fsyntax-only
+clean.
+
+Unrelated noise noted in diag8new4 (pre-existing, not this round):
+vold aborts with "stack corruption detected (-fstack-protector)"
+(seen as Fatal6 comm "librbself.so" in diag8new3 too); one zygote
+killed by signal 7 with no logdw (supervisor pid inside the kill
+churn). Zygote imageless-fallback SIGSEGV x4 unchanged — next round
+after HIDL registration goes through.

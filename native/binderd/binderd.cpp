@@ -798,11 +798,35 @@ bool translate(Proc* from, Thread* thread, Proc* to, uint8_t* data, size_t dsize
                      (unsigned long long)ptr_parent(fo),
                      (unsigned long long)ptr_parent_offset(fo));
             }
-            if (ptr_length(fo) > kMaxMsg || ptr_parent_offset(fo) > kMaxMsg) {
-                logf("pid %d: PTR 長度異常 len=%llu poff=%llu (idx %zu)", from->pid,
-                     (unsigned long long)ptr_length(fo),
-                     (unsigned long long)ptr_parent_offset(fo), i);
+            if (ptr_length(fo) > kMaxMsg) {
+                logf("pid %d: PTR 長度異常 len=%llu (idx %zu)", from->pid,
+                     (unsigned long long)ptr_length(fo), i);
                 return false;
+            }
+            /* ★ kernel 語意:parent/parent_offset 只有 HAS_PARENT 時才有意義。
+             * libhwbinder 無 parent 時根本不初始化這兩個欄位 (diag8new4:
+             * parent=0xdde4b8084d6e70aa 隨機垃圾、poff=0x201164f000 殘留
+             * 指標),核心 binder_validate_object 照樣放行。舊驗證無條件
+             * 用 poff>kMaxMsg 擋,167 筆合法交易 (allocator 註冊等) 全滅。 */
+            if (ptr_flags(fo) & BINDER_BUFFER_FLAG_HAS_PARENT) {
+                uint64_t par = ptr_parent(fo), poff = ptr_parent_offset(fo);
+                bool ok = par < i;
+                uint64_t par_len = 0;
+                if (ok) {
+                    uint64_t pofs;
+                    memcpy(&pofs, offs + par, 8);
+                    uint32_t ptype;
+                    memcpy(&ptype, data + pofs, 4);
+                    ok = ptype == BINDER_TYPE_PTR && pofs <= dsize &&
+                         dsize - (size_t)pofs >= ptr_size();
+                    if (ok) par_len = ptr_length(data + pofs);
+                }
+                if (!ok || poff > par_len) {
+                    logf("pid %d: PTR parent 異常 parent=%llu poff=%llu par_len=%llu (idx %zu)",
+                         from->pid, (unsigned long long)par,
+                         (unsigned long long)poff, (unsigned long long)par_len, i);
+                    return false;
+                }
             }
             extra_checked += align8u(ptr_length(fo));
             if (extra_checked > kMaxMsg) {
