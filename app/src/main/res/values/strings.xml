@@ -22,8 +22,6 @@
     <string name="verbose_note">回報問題時開啟；下次開機生效。</string>
 
     <string name="settings">設定</string>
-    <string name="ios_probe">iOS 原生探針</string>
-    <string name="ios_probe_running">探針執行中…</string>
     <string name="guest_settings">客體設定</string>
     <string name="native_mode">原生模式</string>
     <string name="gpu_present">GPU 直接呈現</string>
