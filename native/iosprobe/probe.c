@@ -57,7 +57,7 @@ static void on_sigsys(int sig, siginfo_t *info, void *uctx) {
     (void)sig; (void)info;
     ucontext_t *uc = (ucontext_t *)uctx;
     trap_count++;
-    trap_r12 = (long)uc->uc_mcontext.arm_r12;
+    trap_r12 = (long)uc->uc_mcontext.arm_ip;
     trap_pc = (long)uc->uc_mcontext.arm_pc;
     /* SECCOMP_RET_TRAP presents pc after the svc (probe 1, arm64
      * rbself); if at the svc, step over it.  Next insn at our
