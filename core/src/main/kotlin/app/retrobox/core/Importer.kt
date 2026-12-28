@@ -8,7 +8,7 @@ import java.io.InputStream
 /**
  * 從韌體壓縮檔建立客體根目錄。接受原廠映像（boot.img ＋ system.img，可巢狀）、
  * Google SDK 模擬器映像（ramdisk.img ＋ system.img；ext4 或 YAFFS2），以及
- * Samsung Odin 單 tar 包（factoryfs.rfs ＋ zImage；其餘 modem/param/Sbl/
+ * Samsung Odin 單 tar 包（factoryfs.rfs／factoryfs.img ＋ zImage；其餘 modem/param/Sbl/
  * boot.bin/cache.rfs 第一版忽略，cache 裡的 CSC 更新包不接、data 用空的）。
  * Android 8.0 起的原廠映像另有 vendor.img（Treble），會解到客體樹的 /vendor。
  * 先建在 tree.new，全部成功才取代舊系統；舊系統的 /data 會清除，sdcard 保留。
@@ -42,10 +42,11 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
                     // 恢復模式用：原廠 factory 包的 image zip 裡有 recovery.img，
                     // 保留下來解到獨立的 recovery 樹（SDK 映像多半沒有）。
                     "recovery.img" -> recovery = readBounded(data, 64 shl 20)
-                    // factoryfs.rfs 是 Odin 包的 /system（RFS/FAT32）；
-                    // writeRaw 對非 sparse 映像就是原樣複製（零區塊留空洞）。
-                    "system.img", "factoryfs.rfs" -> {
-                        if (name.substringAfterLast('/').lowercase() == "factoryfs.rfs") {
+                    // factoryfs.rfs（S I，RFS/FAT32）／factoryfs.img（S II 起，ext4）
+                    // 是 Odin 包的 /system；writeRaw 對非 sparse 映像就是原樣複製
+                    // （零區塊留空洞），extractSystem 再依檔頭分流 RFS／ext4。
+                    "system.img", "factoryfs.rfs", "factoryfs.img" -> {
+                        if (name.substringAfterLast('/').lowercase() != "system.img") {
                             gotFactoryFs = true
                         }
                         var last = 0L
@@ -72,7 +73,7 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             val bootRamdisk = boot?.let { Ramdisk.fromBootImage(it) } ?: ramdisk
                 ?: zImage?.let { Ramdisk.fromZImage(it) }
                 ?: throw IOException("壓縮檔裡找不到 boot.img、ramdisk.img 或 zImage")
-            if (!gotSystem) throw IOException("壓縮檔裡找不到 system.img 或 factoryfs.rfs")
+            if (!gotSystem) throw IOException("壓縮檔裡找不到 system.img、factoryfs.rfs 或 factoryfs.img")
             // Odin 的 zImage 就是原廠 kernel，保留給分區備份組 boot.img；
             // 只有真的用它當 ramdisk 來源時才保留，混合包不配錯對。
             if (boot == null && ramdisk == null) {
