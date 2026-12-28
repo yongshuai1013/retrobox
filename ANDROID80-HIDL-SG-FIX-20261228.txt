@@ -336,3 +336,25 @@ Next diag must show: no nested flood, boot reaching zygote again,
 and CHAIN lines with the fault pc. If CHAIN still floods or stays
 empty, chaining gets reverted and we go back to tombstone/runtime
 source analysis.
+
+ROUND 10 (diag8new12, 20261228-1556 — with 5135cff)
+-------------------------------------------------
+Flood fixed (nested x1, init.out 3.5MB), but boot stalls before
+zygote and only one real CHAIN line exists — a HOST-pc fault:
+addr 0xe6, code 1, host pc/lr/sp, during netd (pid 14731) ioctl
+(nr=29) trap handling. I.e. rb_sigsys_work itself null-derefs at
++0xe6 on some ioctl/faccessat path (diag8new11's logd faccessat
+wedging was the same host fault, amplified by the wrapper's
+extra svcs). Pre-chaining, that fault went to the guest crash
+handler and the process just died/restarted invisibly.
+
+Worse, the wrapper then branched to the guest handler with the
+host context, corrupting guest state (netd exit 70 via fatal
+nested; boot never reached app_process64 in the capture window).
+
+Fix (this commit): rb_chain_log returns rb_fault immediately for
+HOST-pc faults (guest handler only ever sees guest-pc faults).
+rb_fault's dump — regs, insn words, last-64-traps ring with
+args — should localize the host null-deref next diag; the fault
+itself (ioctl/faccessat path) still needs a source fix once
+identified.

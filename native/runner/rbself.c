@@ -7876,6 +7876,21 @@ __attribute__((used)) RB_NSP uintptr_t rb_chain_log(int sig, siginfo_t *info, vo
      * trapped svc there risks the nested-entry recursion. */
     if (in_log) return target ? target : (uintptr_t)rb_fault;
     in_log = 1;
+    {
+        /* A fault whose pc is host code is an rbself bug (e.g. a null
+         * deref inside rb_sigsys_work, diag8new12: addr 0xe6 during
+         * netd ioctl handling), not a guest fault.  Branching to the
+         * guest handler with a host context corrupts it; send these
+         * to rb_fault, whose dump (regs/insns/last-traps ring)
+         * localizes the host bug. */
+        ucontext_t *uc0 = (ucontext_t *)ctxv;
+        uintptr_t pc0 = (uintptr_t)uc0->uc_mcontext.pc;
+        if (!((pc0 >= GUEST_BASE && pc0 < GUEST_END) ||
+              (pc0 >= RB_EXEC_LO && pc0 < RB_EXEC_HI))) {
+            in_log = 0;
+            return (uintptr_t)rb_fault;
+        }
+    }
     if (++seen[slot] <= 300) {
         ucontext_t *uc = (ucontext_t *)ctxv;
         greg_t *r = (greg_t *)uc->uc_mcontext.regs;
