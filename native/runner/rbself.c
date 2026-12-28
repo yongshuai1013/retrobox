@@ -177,6 +177,7 @@ static uintptr_t rb_stack_next = STACK_START;
 enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5, FD_LOGDW = 6, FD_TOMBSTONED = 7, FD_TUN = 8, FD_NETLINK = 9 };
 static int rb_fd_peer[4096]; /* sink peer fd+1, 0=none */
 static unsigned char rb_fd_kind[4096];
+static int rb_ashmem_watch_left = 100;  /* diag: cap ashmem watch logs */
 /* /proc/self/attr/<name> write sinks: which attribute a memfd opened for
  * writing must be committed to on close (see rb_attr_apply). */
 static unsigned char rb_fd_attr[4096];
@@ -1117,6 +1118,66 @@ static int rb_status_content(char *buf, size_t cap)
         name, (int)getpid(), v_uid, v_euid, v_uid, v_euid, v_gid, v_egid, v_sgid, v_egid);
 }
 
+/* /proc/self/stat (also task/<tid>/stat and /proc/<pid>/stat fiction):
+ * bionic pthread_getattr_np on the main thread fopen()s this file and
+ * __libc_fatals when it is missing -- Android 8.0 zygote64 aborted
+ * right after heap init with "couldn't open /proc/self/stat" (diag
+ * 20261228-8.0, repeated every respawn).  Field 28 (startstack) must
+ * land inside the [stack] range rb_maps_content reports, i.e.
+ * STACK_START+0x1000.  All other fields are plausible constants; the
+ * sscanf in __get_main_stack_startstack skips most of them. */
+static int rb_stat_content(char *buf, size_t cap, long pid, const char *name_src)
+{
+    char name[16];
+    const char *src = name_src;
+    size_t i;
+    uintptr_t img_lo = rb_img_lo ? rb_img_lo : (uintptr_t)GUEST_BASE;
+    uintptr_t img_hi = rb_img_hi > rb_img_lo ? rb_img_hi
+                                              : img_lo + GUEST_SPAN;
+    uintptr_t stack_lo = STACK_START + 0x1000;
+    if (!src || !src[0]) {
+        const char *b = rb_guest_exe ? strrchr(rb_guest_exe, '/') : NULL;
+        src = b ? b + 1 : (rb_guest_exe ? rb_guest_exe : "guest");
+    }
+    for (i = 0; i < sizeof(name) - 1 && src[i]; i++)
+        name[i] = (src[i] == ')' || src[i] == '(') ? '_' : src[i];
+    name[i] = 0;
+    if (!name[0]) { name[0] = 'g'; name[1] = 0; }
+    return snprintf(buf, cap,
+        "%ld (%s) R %ld %ld %ld %ld %ld "
+        "%lu %lu %lu %lu %lu %lu %lu "
+        "%ld %ld %ld %ld %ld %ld "
+        "%lu %lu %lu %lu %lu %lu %lu %lu %lu "
+        "%lu %lu %lu %lu %lu %lu %lu "
+        "%ld %ld %ld %ld "
+        "%lu %lu %lu %lu %lu %lu %lu %lu %lu %lu "
+        "%ld\n",
+        pid, name,
+        1L, pid, pid, 0L, 0L,
+        0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL,
+        0L, 0L, 20L, 0L, 1L, 0L,
+        0UL,
+        (unsigned long)(GUEST_END - GUEST_BASE) + STACK_SIZE,
+        1024UL,
+        281474976710655UL,
+        (unsigned long)img_lo,
+        (unsigned long)img_hi,
+        (unsigned long)stack_lo,
+        (unsigned long)(stack_lo + STACK_SIZE - 0x1000),
+        0UL,
+        0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL,
+        17L, 0L, 0L, 0L,
+        0UL, 0UL, 0UL,
+        (unsigned long)img_lo,
+        (unsigned long)img_hi,
+        (unsigned long)RB_HEAP_START,
+        (unsigned long)(stack_lo + STACK_SIZE - 0x800),
+        (unsigned long)(stack_lo + STACK_SIZE - 0x600),
+        (unsigned long)(stack_lo + STACK_SIZE - 0x600),
+        (unsigned long)(stack_lo + STACK_SIZE - 0x400),
+        0L);
+}
+
 
 /* ---------- /proc/<pid>/cmdline for other guest processes ----------
  * Guest pid == host pid in native mode (fork-on-exec children are
@@ -1160,7 +1221,7 @@ static bool rb_cmdline_path_for(long pid, char *out, size_t outsz)
     return true;
 }
 
-enum { RB_PID_CMDLINE = 1, RB_PID_STATUS = 2, RB_PID_EXE = 3 };
+enum { RB_PID_CMDLINE = 1, RB_PID_STATUS = 2, RB_PID_EXE = 3, RB_PID_STAT = 4 };
 
 /* "/proc/<pid>/cmdline|status|exe" (numeric pid only; the /proc/self
  * forms keep their existing handling). */
@@ -1178,6 +1239,7 @@ static bool rb_parse_pid_file(const char *ag, long *pid_out, int *what_out)
     if (!strcmp(end, "/cmdline")) what = RB_PID_CMDLINE;
     else if (!strcmp(end, "/status")) what = RB_PID_STATUS;
     else if (!strcmp(end, "/exe")) what = RB_PID_EXE;
+    else if (!strcmp(end, "/stat")) what = RB_PID_STAT;
     else return false;
     *pid_out = pid;
     *what_out = what;
@@ -1512,6 +1574,11 @@ static int rb_fake_content(const char *ag, char *buf, size_t cap)
             "6 0 98:1 / /data rw,relatime - ext4 /dev/block/data rw\n";
     else if (!strcmp(ag, "/sys/fs/selinux/policyvers"))
         c = "30\n";
+    else if (!strcmp(ag, "/proc/self/stat") ||
+             !strcmp(ag, "/proc/thread-self/stat"))
+        /* bionic pthread_getattr_np __libc_fatals without this file
+         * (8.0 zygote64 boot abort); see rb_stat_content. */
+        return rb_stat_content(buf, cap, (long)getpid(), NULL);
     else if (!strncmp(ag, "/sys/fs/selinux/", 16))
         c = "";
     if (!c) return -1;
@@ -1863,6 +1930,23 @@ static long rb_try_open_special(const char *ag, long flags, bool *handled)
         *handled = true;
         if (what == RB_PID_CMDLINE) {
             fd = rb_read_cmdline_memfd(pid);
+            if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
+            return fd;
+        }
+        if (what == RB_PID_STAT) {
+            long cfd = rb_read_cmdline_memfd(pid);
+            char buf[512];
+            char nm[128];
+            const char *b;
+            int len;
+            if (cfd < 0) return -ENOENT;
+            HOST_CALL(__NR_close, cfd, 0, 0, 0, 0, 0);
+            if (rb_pid_argv0_full(pid, nm, sizeof(nm))) {
+                b = strrchr(nm, '/');
+                len = rb_stat_content(buf, sizeof(buf), pid, b ? b + 1 : nm);
+            } else
+                len = rb_stat_content(buf, sizeof(buf), pid, NULL);
+            fd = rb_fake_fd(buf, len > 0 ? (size_t)len : 0);
             if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_NONE;
             return fd;
         }
@@ -4002,8 +4086,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             break;
         }
         if (ag && !strcmp(ag, "/dev/ashmem")) {
-            fd = (int)HOST_CALL(__NR_memfd_create, (long)"ashmem", 0, 0, 0, 0, 0);
+            fd = (int)HOST_CALL(__NR_memfd_create, (long)"ashmem",
+                                2 /* MFD_ALLOW_SEALING */, 0, 0, 0);
             if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_ASHMEM;
+            if (fd >= 0 && rb_ashmem_watch_left > 0) {
+                rb_ashmem_watch_left--;
+                rb_log("openat /dev/ashmem -> memfd fd=%ld (diag watch)", (long)fd);
+            }
             res = fd;
             break;
         }
@@ -4034,6 +4123,24 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 int len = rb_status_content(buf, sizeof(buf));
                 res = rb_fake_fd(buf, len > 0 ? len : 0);
                 break;
+            }
+            if (!strcmp(what, "stat")) {
+                char buf[512];
+                int len = rb_stat_content(buf, sizeof(buf),
+                                          (long)getpid(), NULL);
+                res = rb_fake_fd(buf, len > 0 ? len : 0);
+                break;
+            }
+            if (!strncmp(what, "task/", 5)) {
+                const char *t = what + 5;
+                char *endp;
+                long tid = strtol(t, &endp, 10);
+                if (endp > t && !strcmp(endp, "/stat")) {
+                    char buf[512];
+                    int len = rb_stat_content(buf, sizeof(buf), tid, NULL);
+                    res = rb_fake_fd(buf, len > 0 ? len : 0);
+                    break;
+                }
             }
         }
         /* /proc/self/attr/<name> is answered by rb_try_open_special above. */
@@ -4883,18 +4990,27 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         unsigned long req = (unsigned long)r[1];
         unsigned char kind = (fd >= 0 && fd < 4096) ? rb_fd_kind[fd] : FD_NONE;
         if (kind == FD_ASHMEM || ((req >> 8) & 0xff) == 0x77) {
-            /* ASHMEM_SET_SIZE  _IOW(0x77, 0, size_t) = 0x40087700
-             * ASHMEM_GET_SIZE  _IOR(0x77, 2, size_t) = 0x80087702 */
-            if (req == 0x40087700UL) {
+            /* ASHMEM_SET_NAME  _IOW(0x77, 1, char[256]) = 0x41007701
+             * ASHMEM_SET_SIZE  _IOW(0x77, 3, size_t)      = 0x40087703
+             * ASHMEM_GET_SIZE  _IOR(0x77, 4, size_t)      = 0x80087704
+             * The old 0x40087700/0x80087702 constants (nr 0/2) were
+             * wrong: real SET_SIZE fell into the no-op branch and an
+             * absorbed create_region left a 0-byte memfd. */
+            if (rb_ashmem_watch_left > 0) {
+                rb_ashmem_watch_left--;
+                rb_log("ioctl ashmem fd=%d kind=%d req=%lx arg=%lx (diag watch)",
+                       fd, kind, req, (unsigned long)r[2]);
+            }
+            if (req == 0x40087703UL) {   /* ASHMEM_SET_SIZE */
                 res = HOST_CALL(__NR_ftruncate, fd, r[2], 0, 0, 0, 0);
-            } else if (req == 0x80087702UL) {
+            } else if (req == 0x80087704UL) {   /* ASHMEM_GET_SIZE */
                 struct stat st;
                 if (fstat(fd, &st) == 0) {
                     *(size_t *)r[2] = (size_t)st.st_size;
                     res = 0;
                 } else res = -EFAULT;
             } else {
-                res = 0;   /* SET_NAME / PIN / UNPIN: no-ops for a memfd */
+                res = 0;   /* SET_NAME / GET_NAME / PIN / UNPIN / SET_PROT_MASK: no-ops for a memfd */
                 if (req == 0x41007701UL)   /* ASHMEM_SET_NAME */
                     rb_log("ioctl ashmem SET_NAME fd=%d kind=%d -> 0 (diag0843 ENOTTY watch)", fd, kind);
             }

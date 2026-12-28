@@ -1,0 +1,80 @@
+Android 8.0 zygote64 abort —— /proc/self/stat 虛擬檔修復
+========================================================
+日期：2026-12-28（diag8new: Nexus 6P / sdk 26 / 8.0.0）
+基底：5a939ba（含 FIX3 exact-low mmap，diag 已確認生效）
+
+症狀
+----
+8.0 profile 卡在開機介面。init.out 顯示 zygote64 反覆 respawn：
+每次都在 heap space 建好（exact-low mmap 0x0ec00000 / 0x12c00000 /
+0x52c00000 全部命中）之後，印出
+
+    couldn't open /proc/self/stat: No such file or directory   (tag: libc)
+    Fatal signal 6 (SIGABRT), code -6 in tid <pid> (zygote64)
+
+zygote pid 22083、22211、22342、22480、22906、23298… 全部同一死法。
+SystemServer 從未啟動，shim.log 只剩 binder checkService 空轉。
+
+根因
+----
+Android 8.0 bionic libc/bionic/pthread_attr.cpp：
+
+    static uintptr_t __get_main_stack_startstack() {
+      FILE* fp = fopen("/proc/self/stat", "re");
+      if (fp == nullptr)
+        __libc_fatal("couldn't open /proc/self/stat: %s", strerror(errno));
+      ...
+      sscanf(end_of_comm + 1, " %*c %*d... %lu", &startstack)  // field 28
+    }
+
+pthread_getattr_np(主執行緒) 呼叫它拿 main stack 範圍，ART 在
+Runtime::Init 建主 Thread 時會呼叫 → 開不到就直接 abort。
+
+rbself 的 openat 處理裡 /proc/self/ 只做了 cmdline / maps / status，
+stat 沒做，落到 guest tree 路徑（tree/proc/self/stat 不存在）→ ENOENT。
+
+修復（native/runner/rbself.c）
+----------------------------
+1. 新增 rb_stat_content()：產生完整 52 欄位的虛擬 stat。
+   - pid = getpid()（native 模式 guest pid == host pid）
+   - comm = guest exe 的 basename（去括號、截 15 字）
+   - field 28 startstack = STACK_START + 0x1000，與 rb_maps_content
+     的 [stack] 範圍（STACK_START+0x1000 起 8MiB）完全對齊，
+     bionic 接著在 maps 裡找得到包含該位址的 region。
+   - 其餘欄位為合理常數（vsize=2GiB+stack、startcode/endcode=映像範圍…）。
+2. 掛載點：
+   - rb_fake_content() 加 "/proc/self/stat" 與 "/proc/thread-self/stat"
+     （openat2 與 stat/access 探測路徑共用同一 fake 判斷，一併覆蓋）。
+   - /proc/self/ open 區塊加 "stat" 與 "task/<tid>/stat"。
+   - rb_try_open_special() 加 RB_PID_STAT，覆蓋 /proc/<pid>/stat
+     （以 cmdline 記錄檔存在與否判活，comm 取記錄的 argv0 basename）。
+3. 順帶修正 ashmem ioctl 編號錯誤（diag0843 觀察）：
+   - ASHMEM_SET_SIZE 是 _IOW(0x77,3) = 0x40087703，
+     ASHMEM_GET_SIZE 是 _IOR(0x77,4) = 0x80087704；
+     舊值 0x40087700 / 0x80087702（nr 0/2）是錯的，導致真正的
+     SET_SIZE 落入 no-op 分支、memfd 永遠 0 大小。
+   - /dev/ashmem 的 memfd 改用 MFD_ALLOW_SEALING。
+   - 新增 capped 診斷日誌（前 100 筆）：
+     "openat /dev/ashmem -> memfd fd=…" 與
+     "ioctl ashmem fd=… kind=… req=… … (diag watch)"。
+     diag8new 裡所有 ashmem_create_region 都是 ENOTTY（ioctl 沒被
+     吸收的跡象——連一筆 SET_NAME 日誌都沒有），ART 雖有 anonymous
+     fallback 所以只是 WARNING，但下一輪 diag 可直接判讀。
+
+驗證
+----
+- 把 rb_stat_content 抽出用 stub 裝置編譯（gcc -Wall -Wextra
+  -Wformat=2 無警告），輸出餵給 bionic 8.0 原版 sscanf：
+  n=1，field 28 = 0x2040001000 = STACK_START+0x1000，MATCH；
+  總欄位數 52 正確。
+- rbself 本體無 NDK 可全編譯，需裝置實測。
+
+重測方式
+--------
+1. 套用 patch 後重新編譯安裝，開 8.0 profile。
+2. 預期 zygote64 通過 Runtime::Init，進到 SystemServer；
+   init.out 可搜 `(diag watch)` 看 ashmem open/ioctl 是否真的命中 handler。
+3. 若再卡住，回傳新 diag，重點搜：
+   - "couldn't open /proc" / "couldn't parse" / "Stack not found in /proc/self/maps"
+   - zygote64 的 Fatal signal 前最後一筆 logdw
+   - shim.log 是否開始出現 SystemServer / surfaceflinger 註冊
