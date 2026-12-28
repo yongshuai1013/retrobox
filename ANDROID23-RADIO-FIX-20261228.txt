@@ -83,3 +83,13 @@ org.bluez——名字卻已被 radiod 放掉，ServiceUnknown 刷屏，藍牙
    「WiFi 已連線」）。
 2. 藍牙開啟：Settings 不再卡 Turning on…（D-Bus fallback 找到
    org.bluez 後 BluetoothEventLoop 不再刷 ServiceUnknown）。
+
+ROUND: Samsung 2.3 訊號灰（diag20261228-2020）
+- logcat-radio 證實三段通：ServiceState IN_SERVICE、SIGNAL_STRENGTH
+  {20,99,-1,..}、reportNetworkCondition(0/1,100) 且 published=100。
+- 真兇是資料面 flap：setup SUCCESS 後立刻 "PDP connection has
+  dropped"（EVENT_DATA_STATE_CHANGED 處理過期空清單）→ deactivate
+  → Samsung MultiDCT 立刻重連 → 死循環。空清單來自 radiod
+  DEACTIVATE 後補送的 UNSOL_DATA_CALL_LIST_CHANGED（1836 圖標修）。
+- 修：V2/V3/V5（connectedVersion==0）不再補送；V6 維持。資料穩住後
+  inet condition 不再被 default network 切換重置，訊號圖標應轉白。

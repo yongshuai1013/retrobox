@@ -359,8 +359,17 @@ void Ril::handle(const std::vector<uint8_t>& frame) {
              * 關 Wi-Fi 有恢復，但狀態列 3G 圖標不消失）。斷開後
              * 主動送 DATA_CALL_LIST_CHANGED（空清單），讓
              * DataConnectionTracker/Phone 狀態列吃到這筆斷開，
-             * 不只靠 ConnectivityService 廣播。 */
-            {
+             * 不只靠 ConnectivityService 廣播。
+             * 但 Donut–Honeycomb（V2/V3/V5，connectedVersion==0）不能
+             * 這樣：GB 的 GsmDataConnectionTracker 收到空清單且狀態是
+             * CONNECTED 就判 PDP dropped；Samsung MultiDCT 斷開後立刻
+             * 重連（無退避），客體的假 rild 回覆又快，回覆佇列裡的空
+             * 清單在下一次 setup 完成後才被處理，變成過期事件把新連線
+             * 拆掉（diag2020：setup SUCCESS → pdpDropped → deactivate
+             * 無限循環，資料面不斷開關，inet condition 一直被重置，
+             * 狀態列訊號恆灰）。這世代從 DEACTIVATE 回覆本身就知道
+             * 斷開，不需要這支 unsolicited；ICS+（V6）才補送。 */
+            if (format_->connectedVersion() != 0) {
                 Parcel list;
                 format_->dataCallChanged(list, false);
                 unsolicited(UNSOL_DATA_CALL_LIST_CHANGED, list);
