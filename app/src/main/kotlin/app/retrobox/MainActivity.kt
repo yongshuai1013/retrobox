@@ -85,15 +85,47 @@ class MainActivity : Activity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menu.add(0, MENU_SETTINGS, 0, R.string.settings).setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
+        menu.add(0, MENU_IOS_PROBE, 1, R.string.ios_probe).setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
         return true
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
             MENU_SETTINGS -> startActivity(Intent(this, SettingsActivity::class.java))
+            MENU_IOS_PROBE -> runIosProbe()
             else -> return super.onOptionsItemSelected(item)
         }
         return true
+    }
+
+    /** iOS 原生探針二：exec ELF32 helper，判 arena 執行＋全 nr 攔截＋TLS 換格＋SIGSEGV 分流＋客體 pthread。判完五格再拿掉入口。 */
+    private fun runIosProbe() {
+        Toast.makeText(this, R.string.ios_probe_running, Toast.LENGTH_SHORT).show()
+        thread(name = "ios-probe") {
+            val text = try {
+                val exe = java.io.File(applicationInfo.nativeLibraryDir, "librbiosprobe.so")
+                if (!exe.isFile) throw IllegalStateException("librbiosprobe.so missing")
+                val proc = ProcessBuilder(exe.absolutePath)
+                    .redirectErrorStream(true).start()
+                val out = proc.inputStream.bufferedReader().readText()
+                val code = proc.waitFor()
+                "exit=$code\n$out"
+            } catch (e: Exception) {
+                "exec=FAIL ${e.javaClass.simpleName}: ${e.message}"
+            }
+            try {
+                java.io.File(filesDir, "ios-native-probe.txt").writeText(text)
+            } catch (_: Exception) {
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.ios_probe)
+                    .setMessage(text)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            }
+        }
     }
 
     override fun onStart() {
@@ -455,6 +487,7 @@ class MainActivity : Activity() {
         const val REQUEST_FIRMWARE = 1
         const val REQUEST_DIAGNOSTICS = 2
         const val MENU_SETTINGS = 1
+        const val MENU_IOS_PROBE = 2
         const val ITEM_RENAME = 1
         const val ITEM_REIMPORT = 2
         const val ITEM_DIAGNOSTICS = 3
