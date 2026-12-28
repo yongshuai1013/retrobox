@@ -35,6 +35,12 @@ static-wallpaper = true
 # 不做一次性。networkType 0=行動、1=Wi-Fi 兩種都報，覆蓋
 # Samsung 狀態列可能多看的那格。腳本避開 trap＋子殼形狀
 # （S II sh 跑那形狀 SIGSEGV，diag 1849）。
+# am 必須背景跑＋逾時 kill：diag 1920 證明 am 送完廣播後
+# 掛住不退出（binder 結果回呼已送達、程序無 exit 紀錄），
+# 前景呼叫會把 while loop 卡死在第一次、之後永不重報，
+# condition 被框架 reportNetworkCondition(0,0) 洗掉後圖標
+# 回灰。背景＋kill 後每 20 秒重報一輪，echo tick 進
+# init.out 供 diag 判 loop 是否活著。
 init += <<END
 
 service rb-inet /system/bin/sh /system/etc/rb-inet.sh
@@ -52,8 +58,15 @@ END
 system/etc/rb-inet.sh <<END
 #!/system/bin/sh
 while true; do
-    /system/bin/am broadcast -a android.net.conn.INET_CONDITION_ACTION --ei inetCondition 100 --ei networkType 0 >/dev/null
-    /system/bin/am broadcast -a android.net.conn.INET_CONDITION_ACTION --ei inetCondition 100 --ei networkType 1 >/dev/null
-    /system/bin/toolbox sleep 20 || /system/bin/sleep 20
+    /system/bin/am broadcast -a android.net.conn.INET_CONDITION_ACTION --ei inetCondition 100 --ei networkType 0 >/dev/null 2>/dev/null &
+    p=$!
+    /system/bin/toolbox sleep 5 || /system/bin/sleep 5
+    kill $p
+    /system/bin/am broadcast -a android.net.conn.INET_CONDITION_ACTION --ei inetCondition 100 --ei networkType 1 >/dev/null 2>/dev/null &
+    p=$!
+    /system/bin/toolbox sleep 5 || /system/bin/sleep 5
+    kill $p
+    echo rb-inet tick
+    /system/bin/toolbox sleep 10 || /system/bin/sleep 10
 done
 END
