@@ -187,3 +187,24 @@ ROUND: diag2239——watchdog v2 仍未 toggle（判定邏輯 bug）
 - 格子：此輪截圖時行動數據正被 disable，灰格仍可由狀態解釋；
   v3 若修好後數據 CONNECTED 時截圖仍灰，才查 Samsung 格色
   是否綁行動 inet（Wi-Fi default 時行動 inet 不 publish）。
+
+ROUND: diag2347——v3 已部署但解析全滅（Samsung toolbox 無 grep/sed/head）
+- 證據：watchdog 有跑（start.log 父 pid 28258 的 dumpsys 輪詢
+  17 次、每 ~5 秒），但 ICM code 14 仍 ×0、無任何 rbmdwatch
+  log。exit.log 有 153 個 sh exit 127（全來自 watchdog 的
+  grep|head|sed pipe 子行程 exec 失敗），grep/sed/head 從未
+  成功 exec 過一次。對照 AOSP GB toolbox TOOLS 清單：本來就
+  沒有 grep/sed/head/netcfg；/system/bin/log 在這支 Samsung
+  韌體也不存在（v3 的 logcat 通道靜默失效）。
+- v2/v3 死因不是判定邏輯（v3 的 registry 權威修正仍保留）：
+  在這台裝置上任何 grep/sed/head 都不存在，解析恆空。
+- v4：純 shell 解析，只用 dumpsys/service/toolbox 與內建
+  （${var#pat}、${var%%pat}、case），外加 /dev/rb/mdw-*
+  檔名事件寫進 radiod.log 做 diag 可見記錄（start/前三輪
+  輪詢/狀態變化/toggle，檔名帶 p/s/f/backoff）。host 端以
+  假 dumpsys/netcfg/service 跑單元（10 例）＋整合（registry
+  =0 但介面殘留 UP 時仍正確 toggle 0→1）全過，sh -n OK。
+- diag2347 過程中使用者有切 Wi-Fi（wpa 停→起各一次，
+  radiod.log），第二次 SUCCESS 後 MDST 仍在數秒內 disable；
+  toggle 後能否穩住 CONNECTED、穩定時格子是否轉綠，要看
+  v4 實機 diag 的 mdw-* 事件＋SUCCESS/disable 週期。
