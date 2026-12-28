@@ -339,13 +339,14 @@ public abstract class IosGuestHost extends Activity {
             if (raw == null) throw new IOException("無法讀取備份檔案");
             long[] read = {0};
             int[] lastPct = {-1};
+            final long totalBytes = total;
             InputStream counting = new java.io.FilterInputStream(raw) {
                 @Override public int read(byte[] b, int off, int len) throws IOException {
                     int n = super.read(b, off, len);
                     if (n > 0) {
                         read[0] += n;
-                        if (progress != null && total > 0) {
-                            int pct = (int) Math.min(100, read[0] * 100 / total);
+                        if (progress != null && totalBytes > 0) {
+                            int pct = (int) Math.min(100, read[0] * 100 / totalBytes);
                             if (pct != lastPct[0]) {
                                 lastPct[0] = pct;
                                 progress.update(label + " " + pct + "%", pct);
