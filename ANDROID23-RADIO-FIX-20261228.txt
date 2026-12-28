@@ -208,3 +208,22 @@ ROUND: diag2347——v3 已部署但解析全滅（Samsung toolbox 無 grep/sed/
   radiod.log），第二次 SUCCESS 後 MDST 仍在數秒內 disable；
   toggle 後能否穩住 CONNECTED、穩定時格子是否轉綠，要看
   v4 實機 diag 的 mdw-* 事件＋SUCCESS/disable 週期。
+
+ROUND: diag0134——v4 在裝置上仍不 toggle（loop 跑、決策不觸發）
+- v4 證據：mdw-start 有進 radiod.log（腳本確實是 v4），
+  dumpsys 輪詢 36 次、sh exit 127 從 153 降到 0（純 shell
+  修好了 grep 問題），但 mdw-p* 事件與 ICM code 14 都是 0，
+  watchdog 在 poll 後從未發出 service call。
+- 同一支 v4 腳本在 host dash/busybox ash 上整合測試完全
+  正常（toggle 正確），故裝置上失效的是 Samsung sh 對
+  $()/$(( ))/參數展開/整數測試的行為差異（裝置上其他腳本
+  都不用這些語法，無從佐證；diag1849 亦有 SII sh 子殼形狀
+  異常前科）。
+- v5 改已驗證形狀：dumpsys/netcfg 輸出寫檔 + while read +
+  case 逐行解析（不用 $()、$(( ))、${}、整數比較、函式
+  解析、continue）；service call 背景+kill 逾時（rb-inet
+  形狀）；每輪無條件寫 /dev/rb/mdw-<s>-<f> 事件，diag
+  radiod.log 直接看出每輪 s/f。host dash/busybox 六案例
+  全過（含 registry=0+介面殘留 UP 仍 toggle）。
+- 若 v5 的 mdw-<s>-<f> 顯示 s=2 恆定，代表 Samsung dump
+  格式與 AOSP 不同，要依 radiod.log 事件反推再改解析。

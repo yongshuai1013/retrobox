@@ -171,7 +171,7 @@ exec /system/bin/toolbox sleep 3600
 END
 system/etc/rb-mdwatch.sh <<END
 #!/system/bin/sh
-# Samsung 2.3 行動數據 watchdog（diag2145/2220/2239/2347）：Wi-Fi
+# Samsung 2.3 行動數據 watchdog（diag2145/2220/2239/2347/0134）：Wi-Fi
 # 成為預設網路後，Samsung 的 MDST 路徑把 default APN disable
 # 掉（[GsmMultiDCT] EVENT_APN_ENABLE_REQUEST 0, 0 → dataDisabled
 # teardown），之後 trySetupData 永遠 isDataAllowed=false。
@@ -180,104 +180,98 @@ system/etc/rb-mdwatch.sh <<END
 # 強制 MDST .reconnect() → enableApnType("default")。
 # 交易碼：connectivity 14=setMobileDataEnabled（AOSP 順序，
 # diag2145 shim 以 code 13/24 雙錨點驗證 Samsung 同序）。
-# v4 教訓（diag2347）：Samsung 2.3 的 toolbox 沒有 grep/sed/head
-# （AOSP GB TOOLS 清單亦無），v2/v3 的 pipe 全滅（153 個 sh
-# exit 127、dumpsys 17 次但解析恆空），加上 /system/bin/log
-# 在這支韌體不存在、stdout/kmsg 本來就收不到，三版都只空轉。
-# v4 改純 shell：${var#pat}/${var%%pat} 與 case 做解析，只用
-# dumpsys/service/toolbox sleep/netcfg 與 shell 內建；事件用
-# /dev/rb/mdw-* 檔名寫入觸發 radiod inotify，radiod 把檔名寫進
-# run/radiod.log（diag 欄位），不用等 logcat。registry
-# mDataConnectionState(=0/1/2/3) 為權威，netcfg 只在讀不到
-# registry（9）時當 fallback。
+# v5 教訓（diag0134）：v4 的純 shell 在 host dash/busybox 都
+# 正常，裝置上 loop 有跑（dumpsys 36 次）但 poll<=3 的事件與
+# toggle 從未觸發——Samsung sh 對 $()/$(( ))/${}/整數測試
+# 的行為與標準 ash 不同（且裝置上沒有其他腳本用得到這些）。
+# v5 全面避開：不使用 $()、$(( ))、參數展開 trimming、整數
+# 比較與函式解析；dumpsys/netcfg 輸出寫暫存檔，main shell
+# 以 while-read + case 逐行解析（rb-inet/rb-dhcp 已驗證的
+# 形狀），service call 背景跑加 kill 逾時（同 rb-inet）。
+# 事件：每輪無條件 echo 到 /dev/rb/mdw-<s>-<f>（同檔覆寫仍
+# 觸發 radiod inotify，檔名進 run/radiod.log），toggle 時另
+# 寫 mdw-tgl-<s>-<f>。registry mDataConnectionState 為權威，
+# netcfg 只在 registry 讀不到（9）時當 fallback。
 SVC=/system/bin/service
 DUMPSYS=/system/bin/dumpsys
 TOOLBOX=/system/bin/toolbox
 LOGF=/data/local/rbmdwatch.log
-NL='
-'
+REGF=/data/local/.rbreg
+NETF=/data/local/.rbnet
 sl() { $TOOLBOX sleep "$1" 2>/dev/null || /system/bin/sleep "$1"; }
-rbev() {
-    /system/bin/rm -f /dev/rb/mdw-* 2>/dev/null
-    echo 1 > "/dev/rb/$1" 2>/dev/null
-    echo "rbmdwatch: $1" >> "$LOGF" 2>/dev/null
-}
-logmsg() {
-    echo "rbmdwatch: $*"
-    echo "rbmdwatch: $*" >> "$LOGF" 2>/dev/null
-    if [ -x /system/bin/log ]; then /system/bin/log -t rbmdwatch "$*" >/dev/null 2>&1; fi
-}
-state() {
-    _so=$($DUMPSYS telephony.registry 2>/dev/null)
-    case "$_so" in
-        *DataConnectionState*) ;;
-        *) echo 9; return ;;
-    esac
-    _sr=${_so#*DataConnectionState}
-    _si=0
-    while [ "$_si" -lt 20 ]; do
-        case "$_sr" in
-            [0-9]*|"") break ;;
-            *) _sr=${_sr#?} ;;
-        esac
-        _si=$((_si + 1))
-    done
-    case "$_sr" in
-        0*) echo 0 ;;
-        1*) echo 1 ;;
-        2*) echo 2 ;;
-        3*) echo 3 ;;
-        *) echo 9 ;;
-    esac
-}
-ifstate() {
-    _ia=$($TOOLBOX netcfg 2>/dev/null)
-    if [ -z "$_ia" ]; then echo 9; return; fi
-    case "$_ia" in
-        *rmnet0*) _ir=${_ia#*rmnet0} ;;
-        *pdp0*) _ir=${_ia#*pdp0} ;;
-        *) echo 0; return ;;
-    esac
-    _is=${_ir%%$NL*}
-    case "$_is" in
-        *" UP "*"0.0.0.0"*) echo 0 ;;
-        *" UP "*) echo 2 ;;
-        *) echo 0 ;;
-    esac
-}
 setmobile() {
-    $SVC call connectivity 14 i32 "$1" >/dev/null 2>&1
+    $SVC call connectivity 14 i32 "$1" >/dev/null 2>&1 &
+    p=$!
+    sl 3
+    kill $p 2>/dev/null
 }
 mkdir -p /data/local 2>/dev/null
-logmsg "start v4"
-rbev "mdw-start"
+echo "rbmdwatch: start v5" >> "$LOGF" 2>/dev/null
+echo 1 > /dev/rb/mdw-start 2>/dev/null
 sl 15
-backoff=5
-polls=0
-lastkey=""
 while true; do
     sl 5
-    s=$(state)
-    f=$(ifstate)
-    polls=$((polls + 1))
-    key="s$s-f$f"
-    if [ "$polls" -le 3 ] || [ "$key" != "$lastkey" ]; then
-        rbev "mdw-p$polls-$key"
-    fi
-    lastkey=$key
-    if [ "$s" = 1 ] || [ "$s" = 2 ]; then
-        backoff=5
-        continue
-    fi
-    if [ "$s" = 0 ] || { [ "$s" = 9 ] && [ "$f" = 0 ]; }; then
-        rbev "mdw-tgl-$key-b$backoff"
-        logmsg "data down registry=$s if=$f toggle off->on backoff=$backoff"
+    $DUMPSYS telephony.registry > "$REGF" 2>/dev/null
+    s=9
+    while read line; do
+        case "$line" in
+            *DataConnectionState*)
+                case "$line" in
+                    *0*) s=0 ;;
+                    *1*) s=1 ;;
+                    *2*) s=2 ;;
+                    *3*) s=3 ;;
+                esac
+                ;;
+        esac
+    done < "$REGF"
+    $TOOLBOX netcfg > "$NETF" 2>/dev/null
+    f=9
+    rmseen=0
+    while read line; do
+        case "$line" in
+            rmnet0*)
+                rmseen=1
+                case "$line" in
+                    *" UP "*"0.0.0.0"*) f=0 ;;
+                    *" UP "*) f=2 ;;
+                    *) f=0 ;;
+                esac
+                ;;
+            pdp0*)
+                if [ "$rmseen" = 0 ]; then
+                    case "$line" in
+                        *" UP "*"0.0.0.0"*) f=0 ;;
+                        *" UP "*) f=2 ;;
+                        *) f=0 ;;
+                    esac
+                fi
+                ;;
+            *)
+                if [ "$f" = 9 ]; then
+                    f=0
+                fi
+                ;;
+        esac
+    done < "$NETF"
+    echo 1 > "/dev/rb/mdw-$s-$f" 2>/dev/null
+    echo "rbmdwatch: poll s=$s f=$f" >> "$LOGF" 2>/dev/null
+    if [ "$s" = 0 ]; then
+        echo 1 > "/dev/rb/mdw-tgl-$s-$f" 2>/dev/null
+        echo "rbmdwatch: toggle s=$s f=$f" >> "$LOGF" 2>/dev/null
         setmobile 0
         sl 2
         setmobile 1
-        sl $backoff
-        if [ "$backoff" -lt 20 ]; then
-            backoff=$((backoff * 2))
+        sl 10
+    fi
+    if [ "$s" = 9 ]; then
+        if [ "$f" = 0 ]; then
+            echo 1 > "/dev/rb/mdw-tgl-$s-$f" 2>/dev/null
+            echo "rbmdwatch: toggle s=$s f=$f" >> "$LOGF" 2>/dev/null
+            setmobile 0
+            sl 2
+            setmobile 1
+            sl 10
         fi
     fi
 done
