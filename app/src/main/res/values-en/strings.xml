@@ -20,6 +20,8 @@
     <string name="verbose_note">Turn on when reporting a problem; applies on next boot.</string>
 
     <string name="settings">Settings</string>
+    <string name="ios_probe">iOS native probe</string>
+    <string name="ios_probe_running">Running probe…</string>
     <string name="guest_settings">Guest settings</string>
     <string name="native_mode">Native mode</string>
     <string name="native_mode_note">Run the arm64 guest natively on an arm64 phone without QEMU translation; boot and dexopt run at close to real-device speed. Experimental: binder translation is still in development and the guest may not reach the launcher; turn it off if you hit problems. Applies on next boot.</string>
