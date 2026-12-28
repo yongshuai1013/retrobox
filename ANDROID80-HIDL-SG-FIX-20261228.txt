@@ -311,3 +311,28 @@ helper functions get no_stack_protector (guest TPIDR_EL0 is live
 at delivery). Next diag: "rbself: CHAIN ..." lines show the
 faulting pc — map it against libart/boot.oat ranges to find the
 null deref in Runtime::Start.
+
+ROUND 9 (diag8new11, 20261228-1540 — with 54573ed)
+-------------------------------------------------
+REGRESSION: chaining flooded init.out with 97,627 "SIGSYS nested
+entry" lines (16MiB truncate; logd pid 7372 wedged mid-faccessat
+handling; zygote never started; zero CHAIN lines). Mechanism:
+a SIGSEGV was delivered to the wrapper while the thread was
+inside rb_sigsys_work (depth>0, outer faccessat); rb_chain_log's
+HOST_CALL svcs (getpid/gettid/openat/pread — likely inlined
+host_svc copies whose svc ip is not the site the BPF filter
+passes) trapped SIGSYS with garbage si_syscall; the nested
+passthrough then HOST_CALLs that garbage nr, which traps again —
+unbounded recursion through the passthrough.
+
+Fixes (this commit):
+  * host_svc is now noinline: every HOST_CALL goes through the
+    single svc site the filter passes.
+  * rb_chain_log is svc-light: no getpid/gettid, no /proc/self/mem
+    peeks — only rb_puts2/rb_puthex writes (the nested-write
+    passthrough shape the handler was built for), plus a reentry
+    guard so a fault taken while logging cannot recurse.
+Next diag must show: no nested flood, boot reaching zygote again,
+and CHAIN lines with the fault pc. If CHAIN still floods or stays
+empty, chaining gets reverted and we go back to tombstone/runtime
+source analysis.

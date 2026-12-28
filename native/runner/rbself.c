@@ -315,8 +315,13 @@ static void rb_log(const char *fmt, ...)
 }
 
 /* Raw host syscall (executes for real: PCs making this call are never
- * inside the guest range, so the BPF filter lets it through). */
-static long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
+ * inside the guest range, so the BPF filter lets it through).  noinline
+ * is load-bearing: the filter's host-pc pass must see this one svc
+ * site; an inlined copy at a new call site (rb_chain_log, diag8new11)
+ * traps SIGSYS from inside the handler and the nested passthrough
+ * recurses on its own HOST_CALL — 97k nested-entry lines and a wedged
+ * logd. */
+static __attribute__((noinline)) long host_svc(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
 {
     register long x8 __asm__("x8") = nr;
     register long x0 __asm__("x0") = a1;
@@ -7859,18 +7864,24 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
 __attribute__((used)) RB_NSP uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv)
 {
     static int seen[65];
+    static volatile int in_log;
     int slot = (sig >= 0 && sig < 65) ? sig : 0;
     uintptr_t target = rb_chain_target[slot];
+    /* Reentry guard: a fault taken while logging must not recurse
+     * into the logging path.  Deliberately svc-light below (diag8new11
+     * flood): no getpid/gettid, no /proc/self/mem peeks — only the
+     * write svc in rb_puts2/rb_puthex, whose nested passthrough is
+     * the designed-for shape.  A SIGSEGV can be delivered while this
+     * thread is already inside rb_sigsys_work (depth>0); every extra
+     * trapped svc there risks the nested-entry recursion. */
+    if (in_log) return target ? target : (uintptr_t)rb_fault;
+    in_log = 1;
     if (++seen[slot] <= 300) {
         ucontext_t *uc = (ucontext_t *)ctxv;
         greg_t *r = (greg_t *)uc->uc_mcontext.regs;
         uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
         rb_puts2("\nrbself: CHAIN sig=");
         rb_puthex((uintptr_t)sig);
-        rb_puts2(" pid=");
-        rb_puthex((uintptr_t)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
-        rb_puts2(" tid=");
-        rb_puthex((uintptr_t)HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0));
         rb_puts2(" addr=0x");
         rb_puthex((uintptr_t)(info ? info->si_addr : 0));
         rb_puts2(" code=");
@@ -7884,11 +7895,9 @@ __attribute__((used)) RB_NSP uintptr_t rb_chain_log(int sig, siginfo_t *info, vo
         rb_puthex((uintptr_t)uc->uc_mcontext.sp);
         rb_puts2(" target=0x");
         rb_puthex(target);
-        rb_putinsn(pc >= 4 ? pc - 4 : pc);
-        rb_putinsn(pc);
-        rb_putinsn((uintptr_t)r[30] >= 4 ? (uintptr_t)r[30] - 4 : 0);
         rb_puts2("\n");
     }
+    in_log = 0;
     return target ? target : (uintptr_t)rb_fault;
 }
 
