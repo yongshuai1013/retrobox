@@ -552,3 +552,38 @@ next capture names the CHECK/LOG caller that aborts zygote
 right after the libEGL preload step. Noise unchanged: netd
 (librbself.so) periodic SIGABRT "netlink_manager.Start()"
 and mediaextractor minijail tombstones.
+
+ROUND 16 (diag8new18, 20261228-2010 — tgkill abort diag 1fa68e8)
+-------------------------------------------------------------------
+Abort logging works ("guest abort via tgkill" for wificond
+noise and for zygote 29804: pc=libc tgkill stub, lr=libc
+abort). But three problems surfaced:
+
+1. Attempt 29804 exited 70, not signal 11: the passthrough
+   tgkill delivers SIGABRT synchronously inside our handler,
+   ART's guest abort handler runs nested, and its first
+   trapped call (rt_sigaction) hit fatal=true-nested
+   _exit(70), pre-empting ART's own dump. The stack scan
+   words could not be mapped either (maps logging only
+   covers mprotect-logged pages).
+
+2. Attempts 29521 and 29693 died EARLIER than the abort,
+   exit 139, with HOST-pc faults inside host code during
+   daemon-thread creation (29693: atomic op on a read-only
+   host page, si_code=ACCERR; its ring is flooded with a
+   newborn thread's rt_sigprocmask traps, stack pointers
+   descending 0x90 per round — a signal-delivery loop in
+   that thread). Raw host VAs only: libc vs PIE data vs
+   handler stack was indistinguishable.
+
+This commit (diagnostic): nested traps pass through when
+the outer trap is kill/tgkill (ART abort handler runs to
+completion as untrapped); the abort log also peeks stack
+words as C strings (LogMessage file/line/function leftovers
+name the CHECK site even if the abort-message record is
+lost); rb_fault now prints "faultmap:" lines naming the
+host mapping containing pc and si_addr.
+
+Next capture targets: "guest abort str" CHECK site, ART
+handler completing (signal 11 death again), and HOST-fault
+classification by faultmap for the daemon-phase deaths.

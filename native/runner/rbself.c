@@ -4008,6 +4008,28 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                             enosys_ok ? " enosys-fallback\n" :
                                       " fatal=true-nested\n");
             HOST_CALL(__NR_write, rb_log_fd, (long)buf, (long)n, 0, 0, 0);
+            /* diag8new18: our tgkill trap's passthrough HOST_CALL
+             * delivers SIGABRT synchronously, so ART's guest abort
+             * handler runs INSIDE the outer trap and its first
+             * trapped call (rt_sigaction) hit fatal=true-nested
+             * _exit(70), pre-empting the handler's own dump.  When
+             * the outer trap is kill/tgkill, pass nested calls
+             * through like writes: the guest handler then runs to
+             * completion (and re-raises) exactly as untrapped. */
+            {
+                int outer_raise = 0;
+#ifdef __NR_tgkill
+                if (dent->outer_nr == __NR_tgkill) outer_raise = 1;
+#endif
+#ifdef __NR_kill
+                if (dent->outer_nr == __NR_kill) outer_raise = 1;
+#endif
+                if (outer_raise) {
+                    r[0] = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+                    __sync_sub_and_fetch(&dent->depth, 1);
+                    return;
+                }
+            }
             if (log_write || host_pc) {
                 r[0] = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
                 __sync_sub_and_fetch(&dent->depth, 1);
@@ -7088,6 +7110,33 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                         shown++;
                     }
                 }
+                /* LogMessage frames leave file/line/function strings
+                 * on the stack: peek stack words as C strings so the
+                 * CHECK site is named even when the abort message
+                 * record itself is lost (diag8new17/18). */
+                {
+                    int sshown = 0;
+                    for (off = 0; off < 0x200 && sshown < 16; off += 8) {
+                        uintptr_t w;
+                        char sb[48];
+                        long sn;
+                        int i, ok = 1;
+                        if (rb_peek(sp + off, &w, sizeof(w)) != (long)sizeof(w)) break;
+                        if (!((w >= GUEST_BASE && w < GUEST_END) ||
+                              (w >= RB_EXEC_LO && w < RB_EXEC_HI))) continue;
+                        sn = rb_peek(w, sb, sizeof(sb) - 1);
+                        if (sn < 8) continue;
+                        sb[sizeof(sb) - 1] = 0;
+                        for (i = 0; i < 8; i++)
+                            if (sb[i] < 32 || sb[i] > 126) { ok = 0; break; }
+                        if (!ok) continue;
+                        for (i = 0; sb[i]; i++)
+                            if (sb[i] < 32 || sb[i] > 126) { sb[i] = 0; break; }
+                        rb_log("guest abort str sp+%lx=%s",
+                               (unsigned long)off, sb);
+                        sshown++;
+                    }
+                }
             }
         }
         res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
@@ -7868,6 +7917,44 @@ static RB_NSP void rb_putinsn(uintptr_t addr)
     }
 }
 
+/* Name the host mapping holding the fault pc / si_addr (diag8new18:
+ * HOST-pc faults in zygote attempts carried raw host VAs with no
+ * way to tell libc vs PIE data vs handler stack).  Raw-syscall maps
+ * scan only; output goes through the fault buffer. */
+static RB_NSP int rb_fm_cb(char *line, void *ctx)
+{
+    uintptr_t target = *(uintptr_t *)ctx;
+    uintptr_t a = 0, b = 0;
+    int i = 0, nd = 0;
+    while (line[i] && line[i] != '-') {
+        int c = line[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+        a = (a << 4) | (uintptr_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+        i++; nd++;
+    }
+    if (!nd || !line[i]) return 0;
+    i++;
+    while (line[i] && line[i] != ' ') {
+        int c = line[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+        b = (b << 4) | (uintptr_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+        i++;
+    }
+    if (target >= a && target < b) {
+        rb_puts2("rbself: faultmap: ");
+        rb_puts2(line);
+        rb_puts2("\n");
+        return 1;
+    }
+    return 0;
+}
+
+static RB_NSP void rb_fault_maps(uintptr_t pc, uintptr_t addr)
+{
+    if (pc) rb_maps_each(rb_fm_cb, &pc);
+    if (addr && addr != pc) rb_maps_each(rb_fm_cb, &addr);
+}
+
 static void rb_fault(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -7906,6 +7993,7 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
         rb_putinsn((uintptr_t)r[30] >= 4 ? (uintptr_t)r[30] - 4 : 0);
         rb_puts2("\n");
     }
+    rb_fault_maps(pc, info ? (uintptr_t)info->si_addr : 0);
     {
         uintptr_t words[64];
         long n = rb_peek((uintptr_t)uc->uc_mcontext.sp, words, sizeof(words));
