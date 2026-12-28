@@ -373,6 +373,18 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeBattery(_: JN
 }
 
 #[no_mangle]
+extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeInjectSms(
+    mut env: JNIEnv,
+    _: JClass,
+    from: JString,
+    text: JString,
+) {
+    if let (Ok(from), Ok(text)) = (string(&mut env, &from), string(&mut env, &text)) {
+        crate::host_touch::post_sms(from, text);
+    }
+}
+
+#[no_mangle]
 extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeGuestWantsScreenOn(_: JNIEnv, _: JClass) -> jboolean {
     crate::host_touch::guest_wants_screen_on().into()
 }

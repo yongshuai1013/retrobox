@@ -828,6 +828,9 @@ impl Process {
             if let Some(battery) = motion.battery {
                 self.mach.set_battery(battery, &mut self.cpu.mem, &mut self.vm);
             }
+            for (from, text) in touches.take_sms() {
+                self.announce_sms(&from, &text);
+            }
         }
     }
 
@@ -835,6 +838,32 @@ impl Process {
     /// other one that shares its firmware. Each follows when it next runs: its status bar,
     /// MobileWiFi and the configuration store change, and its sockets disconnect when it
     /// goes offline.
+    /// A simulated SMS the host already wrote into sms.db: tell the guest
+    /// the way imagent would, so Messages and SpringBoard refresh and the
+    /// unread message shows. There is no bulletin daemon in the guest, so
+    /// no banner is promised; the unread row itself is the record.
+    fn announce_sms(&mut self, from: &str, text: &str) {
+        for name in [
+            &b"com.apple.MobileSMS.message-received"[..],
+            b"com.apple.MobileSMS.SMSReceived",
+            b"com.apple.imagent.message-received",
+            b"com.apple.chatkit.message-received",
+        ] {
+            self.mach.publish_notification(name);
+            let mut info = plist::Dictionary::new();
+            info.insert("from".to_owned(), plist::Value::String(from.to_owned()));
+            info.insert("text".to_owned(), plist::Value::String(text.to_owned()));
+            info.insert(
+                "bundleID".to_owned(),
+                plist::Value::String("com.apple.MobileSMS".to_owned()),
+            );
+            let mut bytes = Vec::new();
+            if plist::Value::Dictionary(info).to_writer_binary(&mut bytes).is_ok() {
+                self.mach.post_distributed_notification(name, Some(&bytes));
+            }
+        }
+    }
+
     pub fn set_network(&self, enabled: bool) {
         if let Some(firmware) = &self.firmware {
             firmware.set_network(enabled);

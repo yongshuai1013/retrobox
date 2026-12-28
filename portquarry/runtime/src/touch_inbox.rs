@@ -37,6 +37,7 @@ pub struct TouchInbox {
     touches: Mutex<VecDeque<HostTouch>>,
     arrived: Condvar,
     motion: Mutex<(HostMotion, Wanted)>,
+    sms: Mutex<VecDeque<(String, String)>>,
 }
 
 /// How often the guest in front wants each sensor read, if at all.
@@ -153,6 +154,18 @@ impl TouchInbox {
 
     fn motion_lock(&self) -> MutexGuard<'_, (HostMotion, Wanted)> {
         self.motion.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A simulated incoming SMS, already written to the guest's sms.db by
+    /// the host. Wakes the guest so it posts the message notifications.
+    pub fn post_sms(&self, from: String, text: String) {
+        self.sms.lock().unwrap_or_else(PoisonError::into_inner).push_back((from, text));
+        let _touches = self.lock();
+        self.arrived.notify_one();
+    }
+
+    pub(crate) fn take_sms(&self) -> VecDeque<(String, String)> {
+        std::mem::take(&mut *self.sms.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn take(&self) -> VecDeque<HostTouch> {

@@ -562,18 +562,59 @@ public abstract class IosGuestHost extends Activity {
         return drawable;
     }
 
-    /** Host menu, same shape as an Android guest's: install APP, import file, settings. */
+    /** Host menu, same shape as an Android guest's: simulated SMS, install APP, import file, settings. */
     private void showHostMenu() {
         if (busy || sleeping) return;
         screen.cancelTouch();
-        String[] items = {"\u5b89\u88dd APP", "\u532f\u5165\u6a94\u6848", "\u8a2d\u5b9a"};
+        String[] items = {"\u6a21\u64ec\u6536\u5230\u7c21\u8a0a", "\u5b89\u88dd APP",
+            "\u532f\u5165\u6a94\u6848", "\u8a2d\u5b9a"};
         dialogBuilder()
             .setTitle("\u9078\u55ae")
             .setItems(items, (dialog, which) -> {
-                if (which == 0) pickArchive(ADD_IPA);
-                else if (which == 1) new GuestFiles("/data", false);
+                if (which == 0) showSmsDialog();
+                else if (which == 1) pickArchive(ADD_IPA);
+                else if (which == 2) new GuestFiles("/data", false);
                 else showSettings();
             })
+            .show();
+    }
+
+    /** Simulated incoming SMS, same dialog as an Android guest's. */
+    private void showSmsDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        EditText from = new EditText(themedContext());
+        from.setHint("\u5bc4\u4ef6\u865f\u78bc");
+        from.setText("10086");
+        EditText text = new EditText(themedContext());
+        text.setHint("\u7c21\u8a0a\u5167\u5bb9");
+        text.setText("\u9019\u662f\u4e00\u5c01\u6a21\u64ec\u7c21\u8a0a");
+        box.addView(from);
+        box.addView(text);
+        dialogBuilder()
+            .setTitle("\u6a21\u64ec\u6536\u5230\u7c21\u8a0a")
+            .setView(box)
+            .setPositiveButton("\u9001\u5230\u5ba2\u9ad4", (dialog, which) -> {
+                String sender = from.getText().toString();
+                String body = text.getText().toString();
+                // Write sms.db first, then tell the guest, so anything that
+                // refreshes on the notification already sees the row.
+                worker.post(() -> {
+                    try {
+                        GuestSms.inject(this, sender, body);
+                        NativeRuntime.nativeInjectSms(sender, body);
+                        runOnUiThread(() -> Toast.makeText(this,
+                            "\u5df2\u9001\u51fa\uff0c\u770b\u5ba2\u9ad4\u7c21\u8a0a\u901a\u77e5",
+                            Toast.LENGTH_SHORT).show());
+                    } catch (Exception error) {
+                        runOnUiThread(() -> Toast.makeText(this,
+                            "\u7c21\u8a0a\u6a21\u64ec\u5931\u6557\uff1a" + error.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                    }
+                });
+            })
+            .setNegativeButton(android.R.string.cancel, null)
             .show();
     }
 

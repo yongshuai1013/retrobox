@@ -17,6 +17,11 @@ pub(crate) fn connect(inbox: Option<Arc<TouchInbox>>) {
 }
 
 /// The host's battery level in percent and its power source: 0 unplugged, 1 charging, 2 full.
+/// A simulated incoming SMS, already in the guest's sms.db.
+pub(crate) fn post_sms(from: String, text: String) {
+    with_inbox(|inbox| inbox.post_sms(from, text));
+}
+
 pub(crate) fn post_battery(level: u32, state: u32) {
     let state = match state {
         1 => BatteryState::Charging,
