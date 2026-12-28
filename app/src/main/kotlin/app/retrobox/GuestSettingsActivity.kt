@@ -33,6 +33,7 @@ class GuestSettingsActivity : Activity() {
     private lateinit var status: TextView
     private var iosBackupButton: Button? = null
     private var iosRestoreButton: Button? = null
+    private var iosIpswButton: Button? = null
     private var iosStatus: TextView? = null
     private var busy = false
 
@@ -170,6 +171,21 @@ class GuestSettingsActivity : Activity() {
             }
         }
         column.addView(iosRestoreButton, row(8))
+        column.addView(note(R.string.ios_ipsw_note), row(16))
+        iosIpswButton = Button(this).apply {
+            setText(R.string.ios_ipsw_guest)
+            setOnClickListener {
+                if (IosGuestHost.guestRunning || busy) { refreshIosEnabled(); return@setOnClickListener }
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                    .format(java.util.Date())
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_TITLE, "RetroBox-iPhone3,1-6.0-10A403-$stamp.ipsw")
+                }, REQUEST_IOS_IPSW)
+            }
+        }
+        column.addView(iosIpswButton, row(12))
         iosStatus = TextView(this).apply { textSize = 13f }
         column.addView(iosStatus, row(8))
         refreshIosEnabled()
@@ -180,6 +196,7 @@ class GuestSettingsActivity : Activity() {
         val enabled = !IosGuestHost.guestRunning && !busy
         iosBackupButton?.isEnabled = enabled
         iosRestoreButton?.isEnabled = enabled
+        iosIpswButton?.isEnabled = enabled
         val note = getString(R.string.backup_running_note)
         if (IosGuestHost.guestRunning && !busy) iosStatus?.text = note
         else if (!busy && iosStatus?.text == note) iosStatus?.text = ""
@@ -199,6 +216,26 @@ class GuestSettingsActivity : Activity() {
             } catch (e: Exception) {
                 getString(if (backup) R.string.backup_failed else R.string.restore_failed,
                     e.message ?: e.javaClass.simpleName)
+            }
+            runOnUiThread {
+                busy = false
+                iosStatus?.text = message
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                refreshIosEnabled()
+                iosStatus?.text = message
+            }
+        }
+    }
+
+    private fun runIosIpswExport(uri: Uri) {
+        busy = true
+        refreshIosEnabled()
+        iosStatus?.text = getString(R.string.ios_ipsw_guest)
+        thread(name = "ios-ipsw-export") {
+            val message = try {
+                getString(R.string.ios_ipsw_done, IosGuestHost.exportIpsw(this, uri))
+            } catch (e: Exception) {
+                getString(R.string.backup_failed, e.message ?: e.javaClass.simpleName)
             }
             runOnUiThread {
                 busy = false
@@ -244,6 +281,7 @@ class GuestSettingsActivity : Activity() {
         when (requestCode) {
             REQUEST_IOS_BACKUP -> runIosTransfer(uri, backup = true)
             REQUEST_IOS_RESTORE -> runIosTransfer(uri, backup = false)
+            REQUEST_IOS_IPSW -> runIosIpswExport(uri)
             REQUEST_RECOVERY -> runUploadRecovery(uri)
             REQUEST_BACKUP -> runBackup(uri)
             REQUEST_RESTORE -> AlertDialog.Builder(this)
@@ -422,5 +460,6 @@ class GuestSettingsActivity : Activity() {
         private const val REQUEST_RECOVERY = 3
         private const val REQUEST_IOS_BACKUP = 4
         private const val REQUEST_IOS_RESTORE = 5
+        private const val REQUEST_IOS_IPSW = 6
     }
 }

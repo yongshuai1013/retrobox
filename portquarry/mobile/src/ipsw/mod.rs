@@ -1,5 +1,8 @@
 mod disk;
+pub(crate) mod export;
 mod hfs;
+
+pub use export::export_ipsw;
 
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
@@ -65,7 +68,6 @@ pub(crate) fn install_file(
     full: bool,
     mut progress: impl FnMut(InstallStage, u64, u64),
 ) -> io::Result<()> {
-    let key = parse_key(root_key)?;
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -79,17 +81,31 @@ pub(crate) fn install_file(
     if source.rewind().is_err() {
         // Document providers may supply a pipe instead of a seekable local file.
         let mut copy = tempfile::tempfile_in(scratch)?;
-        let length = io::copy(&mut source.take(IPSW_SIZE + 1), &mut copy)?;
-        if length != IPSW_SIZE {
-            return Err(invalid(WRONG_SIZE));
+        let length = io::copy(&mut source.take(4 * 1024 * 1024 * 1024 + 1), &mut copy)?;
+        if length > 4 * 1024 * 1024 * 1024 {
+            return Err(invalid("the firmware archive is too large"));
         }
         copy.rewind()?;
         source = copy;
     }
+    // A RetroBox-packed IPSW (see export.rs) carries a marker entry and
+    // uses a fixed public key: no stock size/checksum to verify and no
+    // key lookup. Anything else must be the stock restore image.
+    let retrobox = is_retrobox_ipsw(&source);
+    let key = if retrobox {
+        export::RETROBOX_KEY
+    } else {
+        parse_key(root_key)?
+    };
     let mut source = BufReader::new(source);
-    verify(&mut source, |done, total| {
-        progress(InstallStage::Verify, done, total)
-    })?;
+    if retrobox {
+        let length = source.get_ref().metadata()?.len();
+        progress(InstallStage::Verify, length, length);
+    } else {
+        verify(&mut source, |done, total| {
+            progress(InstallStage::Verify, done, total)
+        })?;
+    }
     let staging = tempfile::Builder::new()
         .prefix(".portquarry-ipsw-")
         .tempdir_in(parent)?;
@@ -139,6 +155,15 @@ fn verify(source: &mut BufReader<File>, mut progress: impl FnMut(u64, u64)) -> i
         )));
     }
     Ok(())
+}
+
+fn is_retrobox_ipsw(source: &File) -> bool {
+    let Ok(clone) = source.try_clone() else {
+        return false;
+    };
+    zip::ZipArchive::new(clone)
+        .map(|mut archive| archive.by_name(export::MARKER).is_ok())
+        .unwrap_or(false)
 }
 
 fn parse_key(text: &str) -> io::Result<[u8; 36]> {

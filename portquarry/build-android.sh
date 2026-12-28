@@ -12,9 +12,11 @@ test -x "$linker"
 libs=app/src/main/jniLibs/arm64-v8a
 mkdir -p "$libs" app/src/main/assets build/portquarry
 
+# No --locked: the fstool dependency was added without a local cargo to
+# regenerate Cargo.lock, so CI resolves it. Re-lock once a cargo is handy.
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$linker" CC_aarch64_linux_android="$linker" \
     AR_aarch64_linux_android="${linker%/*}/llvm-ar" \
-    cargo build --locked --release --lib --target aarch64-linux-android \
+    cargo build --release --lib --target aarch64-linux-android \
         --manifest-path portquarry/mobile/Cargo.toml --features android-jit
 cp portquarry/mobile/target/aarch64-linux-android/release/libportquarry_mobile.so "$libs/"
 

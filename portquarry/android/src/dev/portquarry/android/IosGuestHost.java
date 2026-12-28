@@ -58,6 +58,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * The iOS 6 guest engine host (vendored PortQuarry Android host), hosted
@@ -181,6 +183,44 @@ public abstract class IosGuestHost extends Activity {
         } finally {
             if (staged.exists() && !staged.delete()) {
                 Log.w(TAG, "Unable to remove the temporary import");
+            }
+        }
+    }
+
+    /**
+     * Packs the installed iOS root file system back into an IPSW-shaped
+     * archive for the guest settings page. The guest must be stopped.
+     * Not Apple-signed and not restorable onto real hardware; importing
+     * it back here rebuilds the guest.
+     */
+    public static String exportIpsw(android.content.Context context, Uri destination)
+            throws IOException {
+        if (guestRunning) throw new IOException("guest is running");
+        String name = context.getSharedPreferences("portquarry", MODE_PRIVATE)
+            .getString(FIRMWARE_KEY, "");
+        File root = new File(context.getFilesDir(), name);
+        if (!name.matches("firmware-[0-9a-f-]{36}") || !root.isDirectory())
+            throw new IOException("no iOS firmware is installed");
+        File staged = File.createTempFile("portquarry-ipsw-", ".ipsw", context.getCacheDir());
+        try {
+            String summary = NativeRuntime.nativeExportIpsw(
+                root.getAbsolutePath(), staged.getAbsolutePath(),
+                context.getCacheDir().getAbsolutePath());
+            try (InputStream input = new FileInputStream(staged);
+                 OutputStream output = context.getContentResolver()
+                     .openOutputStream(destination, "wt")) {
+                if (output == null) throw new IOException("Cannot write the selected file");
+                copyStream(input, output);
+            }
+            return summary;
+        } catch (IOException | RuntimeException error) {
+            try {
+                DocumentsContract.deleteDocument(context.getContentResolver(), destination);
+            } catch (Exception ignored) { }
+            throw error;
+        } finally {
+            if (staged.exists() && !staged.delete()) {
+                Log.w(TAG, "Unable to remove the temporary IPSW");
             }
         }
     }
@@ -1079,7 +1119,15 @@ public abstract class IosGuestHost extends Activity {
                 null, null, null)) {
             String name = details != null && details.moveToFirst() ? details.getString(0) : uri.getLastPathSegment();
             if (name != null && name.toLowerCase(Locale.ROOT).endsWith(".ipsw")) {
-                lookUpRootKey(uri, false);
+                // A RetroBox-packed IPSW needs no key lookup: its marker
+                // entry is written first, so peek at the first entries.
+                if (isRetroBoxIpsw(uri)) {
+                    importArchive(uri, new String[] {
+                        "000000000000000000000000000000000000"
+                            + "000000000000000000000000000000000000", null, null}, false);
+                } else {
+                    lookUpRootKey(uri, false);
+                }
                 return;
             }
         } catch (SecurityException error) {
@@ -1087,6 +1135,18 @@ public abstract class IosGuestHost extends Activity {
             return;
         }
         importArchive(uri, null, false);
+    }
+
+    private boolean isRetroBoxIpsw(Uri uri) {
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) return false;
+            ZipInputStream zip = new ZipInputStream(input);
+            ZipEntry entry;
+            for (int i = 0; i < 8 && (entry = zip.getNextEntry()) != null; i++) {
+                if ("RetroBoxIPSW.plist".equals(entry.getName())) return true;
+            }
+        } catch (IOException | SecurityException ignored) { }
+        return false;
     }
 
     private void lookUpRootKey(Uri uri, boolean downloaded) {

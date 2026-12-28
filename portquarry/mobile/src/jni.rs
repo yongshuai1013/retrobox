@@ -753,6 +753,37 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeImportAll<'lo
     }
 }
 
+/// Packs the installed iOS root file system back into an IPSW-shaped
+/// archive at `output`. The caller has stopped the guest. Returns a
+/// short description of the archive.
+#[no_mangle]
+extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeExportIpsw<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass,
+    firmware_root: JString,
+    output: JString,
+    scratch: JString,
+) -> JString<'local> {
+    let result = (|| {
+        let firmware_root = string(&mut env, &firmware_root)?;
+        let output = string(&mut env, &output)?;
+        let scratch = string(&mut env, &scratch)?;
+        let summary = ipsw::export_ipsw(
+            Path::new(&firmware_root),
+            Path::new(&output),
+            Path::new(&scratch),
+        )?;
+        env.new_string(summary).map_err(io::Error::other)
+    })();
+    match result {
+        Ok(output) => output,
+        Err(error) => {
+            report(&mut env, error);
+            JString::from(JObject::null())
+        }
+    }
+}
+
 /// The imported app the user asked SpringBoard to delete, or null.
 #[no_mangle]
 extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeTakeApplicationRemoval<'local>(

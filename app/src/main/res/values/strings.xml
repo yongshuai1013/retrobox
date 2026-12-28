@@ -59,6 +59,9 @@
     <string name="ios_restore_warning">還原會取代目前全部紀錄與匯入的 App，韌體不變，目前的內容無法復原。需要時先備份一份。繼續？</string>
     <string name="ios_backup_done">備份完成：%1$s</string>
     <string name="ios_restore_done">還原完成：%1$s</string>
+    <string name="ios_ipsw_note">把已安裝的 iOS 系統壓回 IPSW 形狀（zip＋加密 rootfs.dmg），可再匯入回來重建客體；不是蘋果簽名，刷不回真機。不含紀錄與匯入的 App，那些用上面的備份。客體必須關機，壓縮需要幾分鐘與數 GB 暫存空間。</string>
+    <string name="ios_ipsw_guest">壓回 IPSW 檔案…</string>
+    <string name="ios_ipsw_done">壓回 IPSW 完成：%1$s</string>
     <string name="network_note">客體的 WiFi 與行動數據走手機的網路；立即生效。</string>
     <string name="gpu">GPU 加速</string>
     <string name="gpu_note">Android 2.3–4.1 適用（尚未在實機上測過）。手機 GPU 缺少需要的功能時自動改用軟體繪圖；客體畫面異常或當掉時請關閉。下次開機生效。</string>

@@ -19,5 +19,5 @@ mod jni;
 mod session;
 
 pub use archive::install_firmware;
-pub use ipsw::{install_ipsw, InstallStage};
+pub use ipsw::{export_ipsw, install_ipsw, InstallStage};
 pub use session::{GuestSession, ScreenFrame};
