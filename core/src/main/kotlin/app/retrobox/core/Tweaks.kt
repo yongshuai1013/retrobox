@@ -305,6 +305,22 @@ object Tweaks {
             "power/wake_lock" to "",
             "power/wake_unlock" to "",
             "power/state" to "",
+            // Android 1.1 的 libhardware power_init() 以 O_RDWR 開
+            // /sys/android_power/ 下四個節點（acquire_partial/full_wake_lock、
+            // release_wake_lock、request_state），任一開失敗就把 errno 存進
+            // g_error，set_screen_state 直接回傳它；PMS.setPowerState 只有在
+            // Power.setScreenState(true)==0 時才設 mPowerState 的 SCREEN_ON
+            // 位（EventLog 的 power_screen_state 在檢查前就寫，diag
+            // 20261228-0757 客體有 on=true 卻整場觸控死）。SCREEN_ON 不起來，
+            // screenIsOn() 永遠 false，WMS preprocessEvent 把觸控事件
+            // （isWakeAbsMovement flags&3==0）與非喚醒鍵全丟。1.6 起改名
+            // /sys/power/*（上面三個），故舊名四個一併種好（auto_off_timeout
+            // 是 set_last_user_activity_timeout 的目標，同種免失敗紀錄）。
+            "android_power/acquire_partial_wake_lock" to "",
+            "android_power/acquire_full_wake_lock" to "",
+            "android_power/release_wake_lock" to "",
+            "android_power/request_state" to "",
+            "android_power/auto_off_timeout" to "",
             "class/rfkill/rfkill0/type" to "bluetooth\n",
             "class/rfkill/rfkill0/name" to "bcm4329\n",
             "class/rfkill/rfkill0/state" to "0\n",

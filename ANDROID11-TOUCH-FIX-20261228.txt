@@ -1,0 +1,80 @@
+RetroBox Android 1.1 (sdk 2): guest touch dead although delivery confirmed -> fix
+2026-12-28 (diag retrobox-diag-20261228-0757; verified against the official
+ADP1 Android 1.1 system image: libhardware.so / libandroid_runtime.so
+disassembly + framework dex bytecode)
+
+Symptom (from the diag zip)
+---------------------------
+* Host touch reaches the guest: host input.log shows DOWN/MOVE/UP batches,
+  the engine pump forwards them, and the guest EventHub reads them
+  ("pump guest unread queue=0").
+* The merged input device enumerates correctly: /dev/input/event0
+  "guest-touch", id=0x10000, classes=0x3 (keyboard|touchscreen in 1.1
+  bit terms), KeyInputQueue id=0, axes X 0-319 / Y 0-479 / Pressure 0-255.
+  No "Bad device id" anywhere. Native 1.1 EventHub and the Java
+  KeyInputQueue both handle this shape correctly (1.6 comparable).
+* Yet SetupWizard (the foreground activity) never reacts to touch, and
+  the chin keys are dead too, for the whole session.
+
+Root cause: guest PowerManagerService never sets its SCREEN_ON bit
+-------------------------------------------------------------------
+* 1.1 PMS.setPowerState(on) calls Power.setScreenState(true). The JNI
+  (libandroid_runtime.so, undefined symbol set_screen_state) forwards to
+  libhardware.so set_screen_state().
+* libhardware's lazy power_init() opens FOUR files O_RDWR under the
+  pre-rename directory /sys/android_power/:
+    acquire_partial_wake_lock, acquire_full_wake_lock,
+    release_wake_lock, request_state
+  (fds[3] = request_state; set_screen_state writes "wake"/"standby" to
+  it). If ANY open fails, power_init stores errno in g_error and every
+  set_screen_state call returns that error, permanently.
+* RetroBox seeded only the post-1.6 names (/sys/power/state, wake_lock,
+  wake_unlock in Tweaks.writeSysNodes) plus the SurfaceFlinger
+  wait_for_fb_* fifos. The four legacy nodes did not exist in the guest
+  tree, so the opens failed with ENOENT.
+* PMS bytecode (official 1.1 dex, setPowerState): the
+  EventLog power_screen_state (tag 2728, on=1) record is written BEFORE
+  the result is checked; `if-nez v0` then skips `mPowerState |=
+  SCREEN_ON` and sendNotificationLocked. That is exactly the diag
+  signature: the guest emitted one power_screen_state on=true (host
+  ScreenPower logged it) while screenIsOn() remained false forever.
+* WMS$KeyQ.preprocessEvent with the screen "off": EV_ABS/EV_REL go
+  through PhoneWindowManager.isWakeAbsMovementTq/isWakeRelMovementTq,
+  which return false for touch (flags&3==0, no WAKE flag on motion), so
+  the events are dropped. EV_KEY goes through interceptKeyTq wake
+  handling; a wake key would call userActivity -> setPowerState ->
+  setScreenState, which fails again. Result: touch and chin keys dead
+  all session. The display still drew because SF's wait_for_fb_wake is
+  faked awake (engine fbwait nodes / ScreenPower fifos) and the host
+  compositor shows the guest framebuffer regardless of PMS state.
+  (This also explains why the merged-vs-split device flip-flopping
+  never changed anything, in diag 2048 or diag 0757: the drop was
+  downstream of input entirely.)
+
+Fix
+---
+core/src/main/kotlin/app/retrobox/core/Tweaks.kt, writeSysNodes():
+also seed the legacy nodes as empty regular files:
+  sys/android_power/acquire_partial_wake_lock
+  sys/android_power/acquire_full_wake_lock
+  sys/android_power/release_wake_lock
+  sys/android_power/request_state
+  sys/android_power/auto_off_timeout   (set_last_user_activity_timeout
+                                        target; same dir, avoids the
+                                        failure log line)
+Guests open them O_RDWR and write short strings ("wake", lock names,
+timeout numbers); regular files in the tree accept that. Seeding is
+unconditional: newer guests use the /sys/power/* names and simply
+ignore the extra files. writeSysNodes already runs in prepareRuntime
+before the guest starts, and creates parent dirs per node.
+
+Retest
+------
+* Boot the Android 1.1 (sdk 2) image and tap through SetupWizard:
+  touch should respond; HOME/BACK chin keys should work too.
+* input.log should still show the single guest power_screen_state
+  on=true; the difference is that SCREEN_ON is now actually set in the
+  guest, so preprocessEvent passes motion events to the user.
+* Regression check 1.6 touch (uses /sys/power/*, unchanged path).
+* Not compile-tested in the sandbox (no kotlinc/Android SDK there);
+  the change is data-only map entries in Tweaks.writeSysNodes.
