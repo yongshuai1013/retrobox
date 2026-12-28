@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
@@ -14,6 +15,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -182,27 +184,59 @@ class ScreenActivity : IosGuestHost() {
         return bar
     }
 
-    /** iOS 客體的下巴列：與 Android 客體同一列、同字形同順序。
-     *  ☰ 按鈕保留但不彈選單（iOS 沒有選單鍵，點擊無動作）；
-     *  ⋮ 在 ✕ 左邊開宿主選單、✕ 離開畫面客體留著。iOS 沒有返回／
-     *  搜尋鍵，對應到最近的真動作（回主畫面／Spotlight／
-     *  睡眠喚醒），由 IosGuestHost 提供。 */
+    /** iOS 客體的下巴列：照 iPhone 本機形狀——左 ⏻ 睡眠喚醒、
+     *  正中間一顆大圓 Home、右 ⋮ 宿主選單（在 ✕ 左邊）與 ✕ 離開。
+     *  iOS 沒有返回／選單／搜尋鍵，那三顆不放（返回在主畫面再按
+     *  會跳 Spotlight）；進搜尋照真機在桌面往右滑。Android 客體
+     *  下巴列不動。 */
     override fun createGuestKeyBar(actions: IosGuestHost.IosKeyActions): View {
         val bar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.BLACK)
         }
-        fun key(label: String, description: Int, action: () -> Unit): View =
-            chinButton(bar, label, description) {
+        fun section(): LinearLayout {
+            val s = LinearLayout(this).apply { gravity = Gravity.CENTER }
+            bar.addView(s, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            return s
+        }
+        fun key(parent: LinearLayout, label: String, description: Int, action: () -> Unit): View =
+            chinButton(parent, label, description) {
                 if (it.actionMasked == MotionEvent.ACTION_UP) action()
             }
-        key("◁", R.string.key_back) { actions.back() }
-        iosHomeKey = key("○", R.string.key_home) { actions.home() }
-        key("☰", R.string.key_menu) { }
-        key("⌕", R.string.key_search) { actions.search() }
-        key("⏻", R.string.key_power) { actions.power() }
-        iosHostKey = key("⋮", R.string.key_host_menu) { actions.hostMenu() }
-        key("✕", R.string.key_leave) { actions.leave() }
+        // 左：⏻
+        val left = section()
+        (key(left, "⏻", R.string.key_power) { actions.power() } as TextView).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(20), 0, 0, 0)
+        }
+        // 中：大圓 Home（圓環＋方框字形，照 iPhone Home 鍵）
+        val center = FrameLayout(this)
+        bar.addView(center, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        val home = TextView(this).apply {
+            text = "▢"
+            textSize = 17f
+            setTextColor(Color.LTGRAY)
+            gravity = Gravity.CENTER
+            contentDescription = getString(R.string.key_home)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.rgb(28, 28, 30))
+                setStroke(dp(1), Color.rgb(110, 110, 115))
+            }
+            setOnTouchListener { view, e ->
+                if (e.actionMasked == MotionEvent.ACTION_UP) actions.home()
+                view.alpha = if (e.actionMasked == MotionEvent.ACTION_DOWN ||
+                    e.actionMasked == MotionEvent.ACTION_MOVE
+                ) 0.5f else 1f
+                true
+            }
+        }
+        center.addView(home, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+        iosHomeKey = home
+        // 右：⋮ ✕（⋮ 在 ✕ 左邊，同 Android 客體）
+        val right = section()
+        iosHostKey = key(right, "⋮", R.string.key_host_menu) { actions.hostMenu() }
+        key(right, "✕", R.string.key_leave) { actions.leave() }
         return bar
     }
 

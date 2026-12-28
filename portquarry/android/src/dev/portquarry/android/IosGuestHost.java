@@ -78,9 +78,7 @@ public abstract class IosGuestHost extends Activity {
 
     /** Chin key actions the guest window wires to its own key bar. */
     public interface IosKeyActions {
-        void back();
         void home();
-        void search();
         void power();
         void hostMenu();
         void leave();
@@ -446,9 +444,7 @@ public abstract class IosGuestHost extends Activity {
         installBar.setBackgroundColor(Color.BLACK);
         layout.addView(installBar, new LinearLayout.LayoutParams(-1, -2));
         layout.addView(createGuestKeyBar(new IosKeyActions() {
-            @Override public void back() { returnHome(); }
             @Override public void home() { returnHome(); }
-            @Override public void search() { openSpotlight(); }
             @Override public void power() { toggleSleep(); }
             @Override public void hostMenu() { showHostMenu(); }
             @Override public void leave() { leaveToList(); }
@@ -504,20 +500,6 @@ public abstract class IosGuestHost extends Activity {
         }
     }
 
-    /** Search key: swipe right on the guest, which opens Spotlight on the Home screen. */
-    private void openSpotlight() {
-        if (!running || busy || booting || bootRevealing || sleeping) return;
-        int finger = 90;
-        long start = SystemClock.uptimeMillis();
-        NativeRuntime.nativeTouch(finger, 1, 16f, 240f, 0);
-        for (int step = 1; step <= 6; step++) {
-            float x = 16f + step * 44f;
-            main.postDelayed(() -> NativeRuntime.nativeTouch(finger, 2, x, 240f,
-                SystemClock.uptimeMillis() - start), step * 40L);
-        }
-        main.postDelayed(() -> NativeRuntime.nativeTouch(finger, 6, 292f, 240f,
-            SystemClock.uptimeMillis() - start), 300L);
-    }
 
     /** Power key: sleep covers the guest and suspends it; power again wakes it. */
     private void toggleSleep() {
