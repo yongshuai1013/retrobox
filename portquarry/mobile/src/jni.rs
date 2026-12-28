@@ -44,12 +44,16 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeInstallIpsw(
     _: JClass,
     descriptor: jint,
     key: JString,
+    logo_iv: JString,
+    logo_key: JString,
     destination: JString,
     scratch: JString,
     progress: JObject,
 ) {
     let result = (|| {
         let key = string(&mut env, &key)?;
+        let logo_iv = optional_string(&mut env, &logo_iv)?;
+        let logo_key = optional_string(&mut env, &logo_key)?;
         let destination = string(&mut env, &destination)?;
         let scratch = string(&mut env, &scratch)?;
         let mut last_update = Instant::now();
@@ -57,6 +61,7 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeInstallIpsw(
         ipsw::install_file(
             duplicate(descriptor)?,
             &key,
+            logo_iv.as_deref().zip(logo_key.as_deref()),
             Path::new(&destination),
             Path::new(&scratch),
             false,
@@ -922,6 +927,13 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeCrashTest(
     if let Ok(kind) = string(&mut env, &kind) {
         crate::crash::test(&kind);
     }
+}
+
+fn optional_string(env: &mut JNIEnv, value: &JString) -> io::Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    string(env, value).map(Some)
 }
 
 fn string(env: &mut JNIEnv, value: &JString) -> io::Result<String> {

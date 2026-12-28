@@ -107,6 +107,7 @@ unsafe extern "C" fn pq_install_ipsw(
         install_ipsw(
             &path_from_c(source)?,
             key,
+            None,
             &path_from_c(destination)?,
             &path_from_c(scratch)?,
             false,

@@ -16,7 +16,8 @@ final class NativeRuntime {
 
     static native void nativeValidateIpa(String application) throws IOException;
     static native void nativeImport(int fd, String destination) throws IOException;
-    static native void nativeInstallIpsw(int fd, String key, String destination, String scratch,
+    static native void nativeInstallIpsw(int fd, String key, String logoIv, String logoKey,
+                                         String destination, String scratch,
                                          InstallProgress progress) throws IOException;
     static native void nativeOpenHome(String firmwareRoot, String[] archives, String scratch, String data,
                                       String documents, boolean network) throws IOException;

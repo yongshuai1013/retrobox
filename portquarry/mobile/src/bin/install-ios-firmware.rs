@@ -27,6 +27,7 @@ fn run() -> io::Result<()> {
     install_ipsw(
         Path::new(source),
         &key,
+        None,
         Path::new(destination),
         &std::env::temp_dir(),
         full,

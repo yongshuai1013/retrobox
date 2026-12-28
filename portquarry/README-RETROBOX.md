@@ -25,9 +25,11 @@ package 名保留是因為 JNI 符號綁它），裝好後客體清單多一張�
   同 Android 客體形狀）、⌕ 右滑進 Spotlight、⏻ 睡眠／喚醒客體畫面。
   清單卡片也照 Android 客體：執行中顯示畫面／關機、更多有客體設定
   （網路／藍牙／行動數據／window server 開關）／重新匯入／刪除；
-  ✕ 回清單客體留著。簡訊模擬 iOS 引擎無注入路徑，不假裝。開機不用上游 P 圖標（`boot_logo.png` 已刪），改原生
-  iOS 6 開機形狀：黑底銀色蘋果剪影淡入、第一幀淡出進鎖屏，
-  不放大、無進度條。
+  ✕ 回清單客體留著。簡訊模擬 iOS 引擎無注入路徑，不假裝。開機不用上游 P 圖標（`boot_logo.png` 已刪），蘋果圖示用映像
+  自己的：匯入時從 IPSW 的 `applelogo@2x.s5l8930x.img3` 解出原圖
+  （132×164、offset 1/−72）存 `.retrobox-boot-logo`，舊匯入則讀根
+  檔案系統 ProgressUI 的 `apple-logo@2x~iphone.png`；黑底、原廠大小
+  與位置淡入、第一幀淡出進鎖屏，不放大、無進度條、不手畫。
 - 三格假形狀（同 Android 客體哲學，假形狀夠用、不做真掃描真配對）：
   Wi-Fi 假 AP 名稱 `RetroBox`、客體網路預設開、客體 Wi-Fi 開關閘網路；
   藍牙假開關（宿主設定，預設開，狀態列圖標＋種 `com.apple.Bluetooth.plist`

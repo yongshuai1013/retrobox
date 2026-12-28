@@ -3,3 +3,4 @@
 local.properties
 app/src/main/jniLibs/
 app/src/main/assets/rbgl/
+portquarry/mobile/target/

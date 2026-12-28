@@ -88,7 +88,8 @@ final class FirmwareDownload {
         }
     }
 
-    static String rootKey() throws IOException {
+    /** Root file system key, plus the AppleLogo IV and key when the service has them. */
+    static String[] keys() throws IOException {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(KEY_SERVICE).openConnection();
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(15_000);
@@ -101,12 +102,22 @@ final class FirmwareDownload {
                 body.write(buffer, 0, count);
             }
             JSONArray keys = new JSONObject(new String(body.toByteArray(), StandardCharsets.UTF_8)).getJSONArray("keys");
+            String root = null;
+            String logoIv = null;
+            String logoKey = null;
             for (int index = 0; index < keys.length(); index++) {
                 JSONObject entry = keys.getJSONObject(index);
                 String key = entry.optString("key");
-                if ("RootFileSystem".equals(entry.optString("image")) && isRootKey(key)) return key;
+                if ("RootFileSystem".equals(entry.optString("image")) && isRootKey(key)) root = key;
+                if ("AppleLogo".equals(entry.optString("image"))
+                        && entry.optString("iv").matches("[0-9a-fA-F]{32}")
+                        && key.matches("[0-9a-fA-F]{64}")) {
+                    logoIv = entry.optString("iv");
+                    logoKey = key;
+                }
             }
-            throw new IOException("The service did not return the root file system key.");
+            if (root == null) throw new IOException("The service did not return the root file system key.");
+            return new String[] {root, logoIv, logoKey};
         } catch (JSONException error) {
             throw new IOException("The firmware key response could not be read.", error);
         } finally {

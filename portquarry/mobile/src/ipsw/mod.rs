@@ -39,6 +39,7 @@ impl std::error::Error for DamagedDownload {}
 pub fn install_ipsw(
     source: &Path,
     root_key: &str,
+    logo_key: Option<(&str, &str)>,
     destination: &Path,
     scratch: &Path,
     full: bool,
@@ -47,6 +48,7 @@ pub fn install_ipsw(
     install_file(
         File::open(source)?,
         root_key,
+        logo_key,
         destination,
         scratch,
         full,
@@ -57,6 +59,7 @@ pub fn install_ipsw(
 pub(crate) fn install_file(
     mut source: File,
     root_key: &str,
+    logo_key: Option<(&str, &str)>,
     destination: &Path,
     scratch: &Path,
     full: bool,
@@ -91,7 +94,16 @@ pub(crate) fn install_file(
         .prefix(".portquarry-ipsw-")
         .tempdir_in(parent)?;
     let mut image = tempfile::tempfile_in(scratch)?;
-    decrypt_zip(source.into_inner(), &key, &mut image, |done, total| {
+    let mut source = source.into_inner();
+    // The boot logo is cosmetic next to the root file system: extract the
+    // firmware's own applelogo image when its key is known, and let the
+    // host fall back to the root file system's copy when it is not.
+    let boot_logo = logo_key.and_then(|(iv, key)| {
+        source.rewind().ok()?;
+        extract_boot_logo(&mut source, iv, key).ok()
+    });
+    source.rewind()?;
+    decrypt_zip(source, &key, &mut image, |done, total| {
         progress(InstallStage::Decrypt, done, total)
     })?;
     let mut volume = hfs::Volume::read(disk::Image::read(image)?)?;
@@ -99,6 +111,9 @@ pub(crate) fn install_file(
         progress(InstallStage::Unpack, done, total)
     })?;
     crate::archive::validate_firmware(staging.path())?;
+    if let Some(logo) = boot_logo {
+        fs::write(staging.path().join(BOOT_LOGO_FILE), logo)?;
+    }
     fs::rename(staging.path(), destination)
 }
 
@@ -265,6 +280,181 @@ fn le32(data: &[u8], offset: usize) -> io::Result<u32> {
     ))
 }
 
+/// The firmware's own boot logo, extracted at import time next to the root
+/// file system: magic, width, height, offsetX, offsetY (little-endian
+/// u16/i16), then one ARGB u32 per pixel. The host draws it at the size
+/// and offset the firmware itself specifies.
+pub(crate) const BOOT_LOGO_FILE: &str = ".retrobox-boot-logo";
+
+fn hex_bytes(text: &str, length: usize) -> io::Result<Vec<u8>> {
+    let text = text.trim().as_bytes();
+    if text.len() != length * 2 {
+        return Err(invalid("firmware key has the wrong length"));
+    }
+    text.chunks_exact(2)
+        .map(|pair| {
+            let digit = |index: usize| {
+                char::from(pair[index])
+                    .to_digit(16)
+                    .ok_or_else(|| invalid("invalid hexadecimal firmware key"))
+            };
+            Ok(((digit(0)? << 4) | digit(1)?) as u8)
+        })
+        .collect()
+}
+
+/// Pulls `applelogo@2x.s5l8930x.img3` out of the IPSW, decrypts its DATA
+/// tag, and decodes the iBootIm image inside. Nothing is redrawn: the
+/// pixels are the firmware's, at the firmware's size and offset.
+fn extract_boot_logo(source: &mut File, iv: &str, key: &str) -> io::Result<Vec<u8>> {
+    let iv = hex_bytes(iv, 16)?;
+    let key = hex_bytes(key, 32)?;
+    let mut archive = zip::ZipArchive::new(source.try_clone()?).map_err(io::Error::other)?;
+    let mut member = None;
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).map_err(io::Error::other)?;
+        let name = entry.name().map_err(io::Error::other)?;
+        if name.contains("applelogo") && name.ends_with(".img3") {
+            member = Some(index);
+            break;
+        }
+    }
+    let index = member.ok_or_else(|| invalid("the IPSW has no applelogo image"))?;
+    let mut img3 = Vec::new();
+    archive
+        .by_index(index)
+        .map_err(io::Error::other)?
+        .read_to_end(&mut img3)?;
+    let data = img3_data(&img3)?;
+    let plain = decrypt_img3_data(data, &iv, &key)?;
+    decode_ibootim(&plain)
+}
+
+fn img3_data(img3: &[u8]) -> io::Result<&[u8]> {
+    if img3.get(..4) != Some(b"3gmI".as_slice()) {
+        return Err(invalid("applelogo is not an IMG3 image"));
+    }
+    let mut offset = 20usize;
+    while offset + 12 <= img3.len() {
+        let tag = &img3[offset..offset + 4];
+        let total = le32(img3, offset + 4)? as usize;
+        let length = le32(img3, offset + 8)? as usize;
+        if total < 12 || offset + total > img3.len() || 12 + length > total {
+            return Err(invalid("damaged IMG3 tag in applelogo"));
+        }
+        if tag == b"ATAD" {
+            return Ok(&img3[offset + 12..offset + 12 + length]);
+        }
+        offset += total;
+    }
+    Err(invalid("applelogo IMG3 has no DATA tag"))
+}
+
+fn decrypt_img3_data(data: &[u8], iv: &[u8], key: &[u8]) -> io::Result<Vec<u8>> {
+    // IMG3 encrypts whole AES blocks; a trailing partial block is stored
+    // as-is.
+    let blocks = data.len() / 16 * 16;
+    let mut plain = data.to_vec();
+    cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
+        .map_err(io::Error::other)?
+        .decrypt_padded_mut::<NoPadding>(&mut plain[..blocks])
+        .map_err(|_| invalid("invalid applelogo AES block length"))?;
+    Ok(plain)
+}
+
+fn decode_ibootim(image: &[u8]) -> io::Result<Vec<u8>> {
+    if image.get(..8) != Some(b"iBootIm\0".as_slice()) {
+        return Err(invalid("applelogo payload is not an iBootIm image"));
+    }
+    let compression = field(image, 12, 4)?;
+    let format = field(image, 16, 4)?;
+    let width = u16::from_le_bytes(field(image, 20, 2)?.try_into().unwrap()) as usize;
+    let height = u16::from_le_bytes(field(image, 22, 2)?.try_into().unwrap()) as usize;
+    let offset_x = i16::from_le_bytes(field(image, 24, 2)?.try_into().unwrap());
+    let offset_y = i16::from_le_bytes(field(image, 26, 2)?.try_into().unwrap());
+    let compressed = le32(image, 28)? as usize;
+    if compression != b"sszl" || width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(invalid("unsupported iBootIm boot logo"));
+    }
+    let pixels = match format {
+        b"yerg" => 2,
+        b"bgra" => 4,
+        _ => return Err(invalid("unsupported iBootIm pixel format")),
+    };
+    let source = field(image, 64, compressed)?;
+    let mut raw = lzss_decompress(source, width * height * pixels);
+    // The stock stream can end a few transparent pixels short.
+    raw.resize(width * height * pixels, 0);
+    let mut output = Vec::with_capacity(12 + width * height * 4);
+    output.extend_from_slice(b"RBL1");
+    output.extend_from_slice(&(width as u16).to_le_bytes());
+    output.extend_from_slice(&(height as u16).to_le_bytes());
+    output.extend_from_slice(&offset_x.to_le_bytes());
+    output.extend_from_slice(&offset_y.to_le_bytes());
+    for pixel in raw.chunks_exact(pixels) {
+        let argb: u32 = if pixels == 2 {
+            // Grey level plus inverted coverage, composited on black.
+            let coverage = 255 - u32::from(pixel[1]);
+            let level = u32::from(pixel[0]) * coverage / 255;
+            0xff00_0000 | level << 16 | level << 8 | level
+        } else {
+            u32::from(pixel[3]) << 24
+                | u32::from(pixel[2]) << 16
+                | u32::from(pixel[1]) << 8
+                | u32::from(pixel[0])
+        };
+        output.extend_from_slice(&argb.to_le_bytes());
+    }
+    Ok(output)
+}
+
+/// Okumura LZSS as iBoot uses it: 4096-byte ring buffer primed with
+/// spaces, flag bits low-first, a set bit is a literal byte.
+fn lzss_decompress(source: &[u8], expected: usize) -> Vec<u8> {
+    const N: usize = 4096;
+    const F: usize = 18;
+    let mut ring = [b' '; N];
+    let mut r = N - F;
+    let mut output = Vec::with_capacity(expected);
+    let mut index = 0usize;
+    let mut flags = 0u32;
+    while index < source.len() && output.len() < expected {
+        flags >>= 1;
+        if flags & 0x100 == 0 {
+            flags = u32::from(source[index]) | 0xff00;
+            index += 1;
+        }
+        if flags & 1 != 0 {
+            if index >= source.len() {
+                break;
+            }
+            let byte = source[index];
+            index += 1;
+            output.push(byte);
+            ring[r] = byte;
+            r = (r + 1) % N;
+        } else {
+            if index + 1 >= source.len() {
+                break;
+            }
+            let position =
+                usize::from(source[index]) | (usize::from(source[index + 1] & 0xf0) << 4);
+            let length = usize::from(source[index + 1] & 0x0f) + 2;
+            index += 2;
+            for step in 0..=length {
+                if output.len() >= expected {
+                    break;
+                }
+                let byte = ring[(position + step) % N];
+                output.push(byte);
+                ring[r] = byte;
+                r = (r + 1) % N;
+            }
+        }
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +470,7 @@ mod tests {
         let error = install_ipsw(
             &ipsw,
             &"4a".repeat(36),
+            None,
             &destination,
             directory.path(),
             false,
@@ -289,5 +480,36 @@ mod tests {
         assert!(error.get_ref().unwrap().is::<DamagedDownload>());
         assert!(!destination.exists());
         assert!(previous.is_dir());
+    }
+    #[test]
+    fn decodes_ibootim_grey_logo_at_firmware_size() {
+        // 2x1 grey image, literal-only LZSS: flag byte 0x0f, then pixels
+        // (level 200, coverage 255) and (level 100, coverage 0).
+        let compressed = [0x0fu8, 200, 0, 100, 255];
+        let mut image = Vec::new();
+        image.extend_from_slice(b"iBootIm\0");
+        image.extend_from_slice(&0u32.to_le_bytes());
+        image.extend_from_slice(b"sszl");
+        image.extend_from_slice(b"yerg");
+        image.extend_from_slice(&2u16.to_le_bytes());
+        image.extend_from_slice(&1u16.to_le_bytes());
+        image.extend_from_slice(&1i16.to_le_bytes());
+        image.extend_from_slice(&(-72i16).to_le_bytes());
+        image.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        image.resize(64, 0);
+        image.extend_from_slice(&compressed);
+        let logo = decode_ibootim(&image).unwrap();
+        assert_eq!(&logo[..4], b"RBL1");
+        assert_eq!(u16::from_le_bytes(logo[4..6].try_into().unwrap()), 2);
+        assert_eq!(i16::from_le_bytes(logo[8..10].try_into().unwrap()), 1);
+        assert_eq!(i16::from_le_bytes(logo[10..12].try_into().unwrap()), -72);
+        assert_eq!(
+            u32::from_le_bytes(logo[12..16].try_into().unwrap()),
+            0xffc8_c8c8
+        );
+        assert_eq!(
+            u32::from_le_bytes(logo[16..20].try_into().unwrap()),
+            0xff00_0000
+        );
     }
 }

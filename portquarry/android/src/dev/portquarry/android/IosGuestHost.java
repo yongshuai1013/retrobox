@@ -791,7 +791,7 @@ public abstract class IosGuestHost extends Activity {
         if (running && !busy) screen.show(presentPixels);
         if (wasBooting) {
             booting = true;
-            bootView.showBoot();
+            bootView.showBoot(firmwareRoot());
         }
         updateControls("");
     }
@@ -1036,8 +1036,8 @@ public abstract class IosGuestHost extends Activity {
         updateControls("Looking up the firmware key…");
         new Thread(() -> {
             try {
-                String key = FirmwareDownload.rootKey();
-                onUi(() -> importArchive(uri, key, downloaded));
+                String[] keys = FirmwareDownload.keys();
+                onUi(() -> importArchive(uri, keys, downloaded));
             } catch (IOException error) {
                 onUi(() -> requestRootKey(uri, downloaded, error.getMessage()));
             }
@@ -1067,12 +1067,12 @@ public abstract class IosGuestHost extends Activity {
             }
             dialog.setOnDismissListener(null);
             dialog.dismiss();
-            importArchive(uri, value, downloaded);
+            importArchive(uri, new String[] {value, null, null}, downloaded);
         }));
         dialog.show();
     }
 
-    private void importArchive(Uri uri, String key, boolean downloaded) {
+    private void importArchive(Uri uri, String[] keys, boolean downloaded) {
         busy = true;
         updateControls("Importing and verifying firmware…");
         worker.post(() -> {
@@ -1081,10 +1081,11 @@ public abstract class IosGuestHost extends Activity {
             File previous = firmwareRoot();
             try (ParcelFileDescriptor archive = getContentResolver().openFileDescriptor(uri, "r")) {
                 if (archive == null) throw new IOException("Unable to open the selected firmware");
-                if (key == null) {
+                if (keys == null) {
                     NativeRuntime.nativeImport(archive.getFd(), destination.getAbsolutePath());
                 } else {
-                    NativeRuntime.nativeInstallIpsw(archive.getFd(), key, destination.getAbsolutePath(),
+                    NativeRuntime.nativeInstallIpsw(archive.getFd(), keys[0], keys[1], keys[2],
+                        destination.getAbsolutePath(),
                         getCacheDir().getAbsolutePath(), (stage, fraction) -> {
                             String label = stage == 0 ? "Verifying the IPSW" : stage == 1 ? "Decrypting the disk image" : "Unpacking iOS 6";
                             onUi(() -> updateControls(label + " " + (int) (fraction * 100) + "%"));
@@ -2048,7 +2049,7 @@ public abstract class IosGuestHost extends Activity {
         booting = true;
         bootRevealing = false;
         screen.clear();
-        bootView.showBoot();
+        bootView.showBoot(firmwareRoot());
         updateControls("Starting " + title + "…");
         DiagnosticLog.setState("starting " + title);
         worker.post(() -> {
