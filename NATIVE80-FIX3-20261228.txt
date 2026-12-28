@@ -1,0 +1,91 @@
+RetroBox Android 8.0 native mode: boot stuck at the host "booting" screen
+-> zygote ART fixed-address mmap fix
+2026-12-28 (diag retrobox-diag-20261228-0843; follows cabfbe4 binder fix)
+
+Symptom (from the diag zip + screenshot)
+----------------------------------------
+* Host shows the black "開機中…第一次開機要幾分鐘" overlay forever; guest
+  framebuffer stays black. No exit.log (session never finished boot).
+* The cabfbe4 binder fix IS active: binderd.log shows three distinct
+  context-manager pids (10527/10531/10533), no EBUSY restart loop, and
+  servicemanager/hwservicemanager/logd/vold/netd/installd/keystore/
+  storaged/tombstoned/mediaextractor all come up and stay up.
+  mediaextractor loads and survives now (the 10 tombstones in the diag
+  are the old pre-cd2f61c crashes still sitting in the tree).
+* But boot never completes: init.out shows ~12 restart cycles of
+  zygote, surfaceflinger, netd, all the HALs and the media services.
+
+Root cause: ART's fixed-address heap spaces cannot land in rbself
+------------------------------------------------------------------
+Zygote's own log (captured via rbself logdw in init.out) ends with:
+
+  ashmem_create_region failed for 'zygote space': Not a typewriter.
+  heap.cc:386] Check failed: non_moving_space_mem_map != nullptr
+    Failed to mmap at expected address, mapped at 0x20172cb000
+    instead of 0x0ec00000 : Failed to build process map.
+  runtime.cc:492] Runtime aborting...  Fatal signal 6 (SIGABRT)
+
+Trap log for that call: "mmap addr=ec00000 len=67108864 prot=3
+flags=22 fd=-1 -> 20172cb000" — ART asks for its non-moving space at
+the fixed address 0x0ec00000 (MAP_PRIVATE|MAP_ANONYMOUS, no
+MAP_FIXED), the rbself mmap trap slid it into the arena because
+0x0ec00000 is inside the RB_EXEC exclusion window [0x10000,
+0x20000000), ART CHECK-fails on the different address, and zygote
+aborts every cycle. system_server therefore never starts. Worse,
+each zygote death fires init's "init.svc.zygote=stopping" trigger,
+which stops surfaceflinger (and the SIGKILL cascade takes netd too),
+so even the boot animation never appears. (patchoat failing to exec
+and the imageless fallback are background noise here: imageless
+zygote is a designed fallback and survives on real hardware.)
+
+Fix (native/runner/rbself.c, mmap trap)
+---------------------------------------
+Before the existing branches, for a non-binder mmap with a nonzero
+address below GUEST_BASE, first try the exact address with
+MAP_FIXED_NOREPLACE (never clobbers anything). On success, return
+that address (logged as "mmap: exact low addr=..."). On failure
+(EEXIST etc.) fall through to the previous paths completely
+unchanged. A free low address in the exec child collides with
+nothing (guest image/arena/heap/stacks are all >= GUEST_BASE, host
+PIE/libs are high), and munmap outside the arena is already verbatim
+passthrough, so the mapping stays consistent afterwards.
+Also added rb_log lines for /dev/ashmem open and ASHMEM_SET_NAME
+ioctls: the ENOTTY above is not yet explained (the ioctl absorb
+looks correct on paper) — the next diag will show whether the memfd
+open/ioctl even reach the trap. ART tolerates that failure, so it
+is not this round's blocker.
+
+Other findings in diag0843 (not fixed here, next layers)
+--------------------------------------------------------
+* 32-bit services can never load: rb_load_one rejects ELFCLASS32, so
+  audioserver, cameraserver, drmserver, mediadrmserver, mediaserver,
+  the OMX HAL service, patchoat and iptables-restore (all 32-bit in
+  AOSP 8.0, audioserver included) exit 127 every cycle. Supporting
+  AArch32 guests in rbself is a separate large feature; these
+  services are not on the boot_completed path, so this is deferred.
+  (install-recovery.sh also exits 127: the loader has no #! handling.)
+* HIDL registration returns -38 (ENOSYS): allocator@1.0-service dies
+  with "Unable to register allocator service: -38", the WiFi/USB HALs
+  fail registerAsService the same way, and SurfaceFlinger logs
+  "Could not get passthrough implementation for
+  android.hardware.graphics.allocator@2.0::IAllocator/default".
+  No ENOSYS is generated in binderd/rb_binder, and shim.log contains
+  no hwbinder transactions at all — the next layer to dissect once
+  zygote lives. Expect display/gralloc trouble until this is fixed.
+* wificond dies on "Unable to create netlink socket: Permission
+  denied" (host seccomp EPERM on AF_NETLINK from the trap socket
+  call) -> CHECK abort. Not boot-critical; deferred.
+
+Retest
+------
+* Rebuild the native runner/engine (rbself.c changed; app Kotlin
+  unchanged this round) and boot the 8.0 image.
+* init.out should show "mmap: exact low addr=ec00000 ..." lines from
+  zygote, no more heap.cc:386 abort, and zygote should stay up and
+  fork system_server. The ashmem watch lines ("openat /dev/ashmem",
+  "ioctl ashmem SET_NAME") will pin down the ENOTTY source.
+* Next blockers to expect, in order: system_server early init
+  (it has its own fixed-address spaces), then the hwbinder -38 HAL
+  registration issue for gralloc/display.
+* Not compile-tested in the sandbox (no clang/Android NDK there);
+  change is confined to the mmap trap plus two log lines.

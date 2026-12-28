@@ -4895,6 +4895,8 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 } else res = -EFAULT;
             } else {
                 res = 0;   /* SET_NAME / PIN / UNPIN: no-ops for a memfd */
+                if (req == 0x41007701UL)   /* ASHMEM_SET_NAME */
+                    rb_log("ioctl ashmem SET_NAME fd=%d kind=%d -> 0 (diag0843 ENOTTY watch)", fd, kind);
             }
         } else if (kind == FD_BINDER) {
             int br = rb_binder_ioctl(fd, req, (void *)(uintptr_t)r[2]);
@@ -4927,7 +4929,42 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         long prot = r[2], flags = r[3];
         int fd = (int)r[4];
         long off = r[5];
-        if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER) {
+        bool exact_low = false;
+        if (addr >= 0x10000 && addr < GUEST_BASE && len &&
+            !(fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER)) {
+            /* ART reserves fixed heap spaces below the guest window
+             * (non-moving space at 0x0ec00000, zygote space at
+             * 0x60000000) with a specific-address mmap and no
+             * MAP_FIXED (diag 20261228-0843: flags=0x22), then
+             * CHECK-fails when the result differs.  0x0ec00000 sits
+             * inside the RB_EXEC exclusion below, so the slide put
+             * it in the arena (0x20172cb000) and zygote aborted
+             * every restart cycle ("Failed to mmap at expected
+             * address ... instead of 0x0ec00000"), taking
+             * system_server and (via init.svc.zygote=stopping)
+             * surfaceflinger with it.  Try the exact address with
+             * MAP_FIXED_NOREPLACE first: never clobbers anything,
+             * and on EEXIST we fall through to the old paths below
+             * unchanged.  A free low address in the exec child is
+             * outside every rbself mapping (guest image, arena,
+             * heap and stacks all live at vectors >= GUEST_BASE;
+             * host PIE/libs are high), and munmap outside the
+             * arena is verbatim passthrough, so the result stays
+             * consistent afterwards. */
+            void *p = (void *)HOST_CALL(__NR_mmap, (void *)addr, len, prot,
+                                        (flags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE,
+                                        fd, off);
+            if ((uintptr_t)p == addr) {
+                res = (long)p;
+                exact_low = true;
+                rb_log("mmap: exact low addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %lx",
+                       (unsigned long)addr, len, (unsigned long)prot,
+                       (unsigned long)flags, fd, (unsigned long)p);
+            }
+        }
+        if (exact_low) {
+            /* resolved above */
+        } else if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_BINDER) {
             void *ba = NULL;
             if (rb_binder_mmap(fd, len, &ba) && ba != (void *)-1) {
                 res = (long)ba;
