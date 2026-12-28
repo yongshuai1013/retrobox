@@ -194,3 +194,43 @@ Next diag should show patchoat's ELF class and the exact address
 ART wanted for the boot image reserve vs what it got. The SIGSEGV
 pc after imageless fallback is still unknown (bionic's crash
 handler replaces rb_fault; no backtrace without debuggerd).
+
+ROUND 5 (diag8new7, 20261228-1346 — with 9743a95 instrumentation)
+-----------------------------------------------------------------
+Instrumentation answers:
+  * ELF class: 100 — ALL class 1 (32-bit): audioserver/cameraserver
+    ×32 each, mediaserver ×26, mediadrmserver ×3, patchoat ×3,
+    drmserver ×2, omx@1.0 ×2. Hypothesis confirmed: permanent for
+    the media stack (32-bit ELFs cannot run under rbself).
+  * not-an-ELF: 117 — iptables-restore ×68, ip6tables-restore ×48,
+    install-recovery.sh ×1. These are #-scripts; rbself has no #!
+    handling (errno=2 in the log is stale). Not boot-critical.
+  * open failed 0, seg mmap 0. child load failed total 217 =
+    100 ELF-class + 117 not-ELF. Loader itself is healthy.
+  * exact-low refused / hint slid / hint missed: ALL ZERO.
+    exact-low successes remain only the 9 heap ashmem reserves.
+    → ART never even attempted a low-address boot-image mmap.
+
+ART 8.0.0_r46 source (runtime/gc/space/image_space.cc,
+CreateBootImage) explains why: Step 1 tries the dalvik-cache
+image (absent on fresh /data); Step 2.a loads /system image
+directly only when !ShouldRelocate(); Step 2.b — zygote default,
+must_relocate_=true (kDefaultMustRelocate) — relocates FIRST via
+patchoat with a RANDOM delta (ChooseRelocationOffsetDelta), then
+loads the patched cache copy. So there is no failed reserve to
+find: relocation is mandatory-for-ASLR, patchoat is 32-bit, done.
+Zygote attempts ×3 this diag, all SIGSEGV addr 0 after imageless
+fallback. HIDL still clean (Buffer-parent 0, register 0).
+Tombstones now collected: all 10 are mediaextractor minijail_enter
+SIGABRT (pre-existing, unrelated). logcat-*.txt still 0 bytes.
+
+Fix (this commit): inject "-Xnorelocate" into app_process64 zygote
+execve argv in rbself (parsed_options.cc: -Xrelocate/-Xnorelocate
+→ Opt::Relocate). ART then takes Step 2.a: map boot.art at its
+compiled base (hint mmap, low_4gb) with no patchoat. Gated on
+-Xzygote + --start-system-server so Dalvik-era guests are
+untouched; skipped if a relocate option is already present.
+Next diag tells: if direct load fails, ART's error_msg now says
+why ("Failed to mmap at expected address ... instead of ...") and
+the exact-low instrumentation will show any refusal. If it loads,
+zygote proceeds with image and the next blockers surface.

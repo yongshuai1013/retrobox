@@ -4911,6 +4911,39 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         henvp = calloc(envc + 1, sizeof(char *));
         for (int i = 0; i < argc; i++) hargv[i] = strdup(gargv[i]);
         for (int i = 0; i < envc; i++) henvp[i] = strdup(genvp[i]);
+        /* ART zygote must relocate the system boot image for ASLR
+         * (Runtime::ShouldRelocate defaults true; image_space.cc
+         * CreateBootImage Step 2.b): on a fresh /data there is no
+         * cached relocated image, so zygote execs patchoat — a
+         * 32-bit ELF in 8.0 images, which rbself can never run
+         * natively (diag8new7: ELF class 1, then imageless fallback
+         * and SIGSEGV addr 0).  -Xnorelocate (parsed_options.cc)
+         * makes ART load /system/framework/boot.art directly at its
+         * compiled base (Step 2.a), skipping patchoat entirely; we
+         * give up the ASLR randomization, which is meaningless under
+         * rbself anyway.  Gate on --start-system-server so Dalvik-era
+         * guests (1.1/2.3.3 app_process, which would not know the ART
+         * option) are untouched. */
+        if (ag && strstr(ag, "app_process64")) {
+            int has_zygote = 0, has_sss = 0, has_reloc = 0;
+            for (int i = 0; i < argc; i++) {
+                if (!strcmp(hargv[i], "-Xzygote")) has_zygote = 1;
+                else if (!strcmp(hargv[i], "--start-system-server")) has_sss = 1;
+                else if (!strcmp(hargv[i], "-Xrelocate") ||
+                         !strcmp(hargv[i], "-Xnorelocate")) has_reloc = 1;
+            }
+            if (has_zygote && has_sss && !has_reloc) {
+                char **na = realloc(hargv, (argc + 2) * sizeof(char *));
+                if (na) {
+                    hargv = na;
+                    hargv[argc] = strdup("-Xnorelocate");
+                    hargv[argc + 1] = NULL;
+                    argc++;
+                    rb_log("execve %s: injected -Xnorelocate (skip patchoat relocate)",
+                           ag);
+                }
+            }
+        }
         /* Fork-on-exec: each guest process becomes its own host
          * process (distinct pid for binderd, fresh address space for
          * the load).  The parent thread then exits (thread exit only
