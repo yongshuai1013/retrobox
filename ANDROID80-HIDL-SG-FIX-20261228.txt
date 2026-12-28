@@ -587,3 +587,29 @@ host mapping containing pc and si_addr.
 Next capture targets: "guest abort str" CHECK site, ART
 handler completing (signal 11 death again), and HOST-fault
 classification by faultmap for the daemon-phase deaths.
+
+ROUND: diag2234（8.0 Nexus 6P/OPR6 原廠映像，abort-handler 修復裝置驗證）
+- abort-handler passthrough 裝置確認有效：guest abort handler 跑完
+  （mediaextractor 完整 tombstone、"guest abort str" 點名 CHECK 站）。
+  nested log 的 "fatal=true-nested" 只是 label：outer=tgkill/kill
+  時實際走 passthrough 分支（這輪 855 行都是 passthrough 在跑）。
+- zygote#1：ZygoteInit main 啟動、preload 資源（114+41）後，TLS/clone
+  churn 中 HOST-pc fault（addr=0、host libc、fp 進 maps 列印字串）
+  以 status 139 死。zygote#2/#3：走到 graphics preload，libEGL
+  "couldn't find an OpenGL ES implementation" abort（handler 完整
+  跑完，仍被 init 記 killed by signal 11——handler 尾段 host fault
+  90071 addr=0x28 同族）。
+- EGL 死因是映像：profile 假設 emulator 映像（vendor/lib64/egl
+  SwiftShader 或 system libGLES_android）；這輪是原廠 angler 映像，
+  兩者皆無（只有 Mali）。ro.hardware.egl=android 只會先找
+  libGLES_android.so 撲空。解法在映像側（換 emulator 映像，或把
+  SwiftShader .so 種進客體），rbself 改不了。
+- netd ×45 迴圈：socket(AF_NETLINK, ROUTE) 在宿主 app uid 恆
+  EACCES（無 CAP_NET_ADMIN）→ NetlinkManager::Start 失敗 →
+  main.cpp:121 CHECK abort。原碼只在 VPN 模式才假 NETLINK；
+  改為 ROUTE/GENERIC 無條件假 socketpair（answer 機器本來就只靠
+  fd 狀態），非 VPN 時 netd 至少活著、查詢有合成應答。
+- mprotect 熱路徑拿掉 rb_log_maps_range：每次成功 mprotect 全量
+  掃 /proc/self/maps 只為印除錯行，preload 期 14MB log 大半來自
+  此且是 zygote#1 HOST fault 的嫌疑面（fault 堆疊字串正是 maps
+  列印建構中）。函式與 callback 一併刪（rb_maps_each 保留）。

@@ -508,8 +508,8 @@ gid_t rbself_gid(void) { return v_gid; }
 static int rb_arena_lock;
 
 /* End of the first mapping overlapping [hint, hint+len), or 0 if
- * none is listed.  Ground truth from /proc/self/maps, same shape
- * as rb_log_maps_range below; handler context (host TLS + private
+ * none is listed.  Ground truth from /proc/self/maps via
+ * rb_maps_each below; handler context (host TLS + private
  * handler stack), so libc is usable. */
 struct rb_overlap_ctx { uintptr_t hint, end, hit; };
 static int rb_overlap_cb(char *line, void *vctx)
@@ -3802,32 +3802,11 @@ static void rb_reassert_host_altstack(void)
     }
 }
 
-/* Authoritative protection of the mapping containing addr, from
- * /proc/self/maps (pread on /proc/self/mem cannot distinguish
- * PROT_NONE from RW).  Handler context: host TLS + hstk, libc ok. */
-struct rb_logmaps_ctx { uintptr_t addr; int found; };
-static int rb_logmaps_cb(char *line, void *vctx)
-{
-    struct rb_logmaps_ctx *c = vctx;
-    unsigned long lo, hi;
-    if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 &&
-        c->addr >= lo && c->addr < hi) {
-        rb_log("maps: %lx in %s", (unsigned long)c->addr, line);
-        c->found = 1;
-        return 1;
-    }
-    return 0;
-}
-static void rb_log_maps_range(uintptr_t addr)
-{
-    struct rb_logmaps_ctx c = { addr, 0 };
-    if (rb_maps_each(rb_logmaps_cb, &c) < 0) {
-        rb_log("maps: open failed");
-        return;
-    }
-    if (!c.found)
-        rb_log("maps: %lx not in any mapping", (unsigned long)addr);
-}
+/* rb_log_maps_range 已刪（diag2234）：原本在每次成功 mprotect
+ * 後全量掃 /proc/self/maps 只為印一行除錯，preload 期觸發幾千
+ * 次、14MB log 與 HOST fault 嫌疑都源於此。需要 mapping 保護
+ * 資訊時用 rb_maps_each + classify callback（rb_maps_overlap_end
+ * 仍在用），不在 trap 熱路徑印字。 */
 
 /* Per-(pid,tid) SIGSYS nesting depth.  The old single global
  * counter false-positived on fork: a guest fork is not trapped,
@@ -6510,11 +6489,16 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * behaviour when no policy change / uevent ever arrives;
          * mirrors SENSES patch 0089 for QEMU mode).  The peer fd
          * is deliberately leaked (one per avc_init/ueventd). */
-        /* VPN：假 NETLINK_ROUTE/GENERIC。radiod 才是真的路由表
-         * （rb_vpn_netlink_answer 翻譯＋假答 ACK）；socketpair 一端
-         * 交客體、另一端收回覆（rb_fd_peer），close 由
-         * rb_fd_state_clear 收 peer。VPN 關時完全不走這裡。 */
-        if (rb_vpn_dir[0] && (int)r[0] == 16 /* AF_NETLINK */ &&
+        /* 假 NETLINK_ROUTE/GENERIC（不限 VPN）：宿主 app uid 建真
+         * socket 必 EACCES（無 CAP_NET_ADMIN），8.0 netd 的
+         * NetlinkManager::Start 直接 CHECK abort 迴圈（diag2234：
+         * "Unable to create netlink socket: Permission denied"
+         * → main.cpp:121 Check failed ×45 重啟）。改走 socketpair
+         * 假 socket：bind 記 pid、connect 吞掉、send/recv 由
+         * rb_vpn_netlink_answer 合成回覆（含 ACK 與 dump 應答），
+         * close 由 rb_fd_state_clear 收 peer；VPN 模式下答案語意
+         * 不變，非 VPN 時 netd 至少活著且查詢有應答。 */
+        if ((int)r[0] == 16 /* AF_NETLINK */ &&
             ((int)r[2] == 0 /* NETLINK_ROUTE */ ||
              (int)r[2] == 16 /* NETLINK_GENERIC */)) {
             int sv[2];
@@ -6851,7 +6835,12 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         rb_log("mprotect %lx+%lx prot=%lx -> %ld",
                (unsigned long)r[0], (unsigned long)r[1],
                (unsigned long)r[2], res);
-        if (res == 0) rb_log_maps_range((uintptr_t)r[0]);
+        /* 不再呼叫 rb_log_maps_range：每次成功 mprotect 都全量掃
+         * /proc/self/maps 是 diag 時期的除錯輸出，zygote preload
+         * 期間觸發幾千次（init.out 14MB 大半來自這裡），且
+         * diag2234 zygote#1 在 TLS/clone  churn 中 HOST-pc fault
+         * 的堆疊字串正是 maps 列印建構中——熱路徑裡的格式化/
+         * proc 掃描是嫌疑面，拿掉（diag2234）。 */
         break;
 #endif
 #ifdef __NR_munmap
