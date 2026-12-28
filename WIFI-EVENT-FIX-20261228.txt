@@ -1,0 +1,82 @@
+Wi-Fi shows disconnected on Android 1.1 + Samsung 2.3.3 after eb7f316
+diag: 1036 (GT-I9000 2.3.3 retest of f62be77+eb7f316), 1.1 screenshot
+Status: implemented, host syntax-checked (g++ -fsyntax-only -Wall
+clean). Needs on-device retest on both guests.
+
+======================================================================
+SYMPTOMS
+======================================================================
+- 1.1 (ADP1): Bluetooth now toggles fine. Wi-Fi settings: "Scanning",
+  network "RetroBox / Remembered", never connects.
+- 2.3.3 (GT-I9000, diag1036): radiod associates and fires
+  CTRL-EVENT-STATE-CHANGE state=7 + CTRL-EVENT-CONNECTED, netgate=1,
+  STATUS polls answered COMPLETED-shaped. Guest side: ZERO dhcp.*
+  props, no ctl.start=dhcpcd in prop.log, ConnectivityService keeps
+  Wi-Fi DISCONNECTED. Framework never runs DHCP.
+
+======================================================================
+ROOT CAUSE (2.3.3): events sent from the wrong socket are kernel-dropped
+======================================================================
+wpa_ctrl clients use connect()ed SOCK_DGRAM unix sockets; the kernel
+only delivers datagrams from the connected peer address.
+
+radiod binds two ctrl sockets: main /dev/socket/wpa_eth0 (fd_) and
+the Samsung alias /data/misc/wifi/eth0 (fd2_). Samsung's WifiHW
+connects BOTH its command and monitor sockets to the alias.
+Wpa::event() always sendto()ed from fd_ (main). Commands worked
+(replies originate from fd2_ when the command arrived there), but
+events from fd_ to the alias-connected monitor were silently
+dropped by the kernel. The 2.3 WifiStateTracker only sets supplicant
+state from STATUS at first connect ("Once we're connected, we should
+always receive an event upon any state change" — requestConnection-
+Status in AOSP 2.3.3) and transitions to COMPLETED/DHCP exclusively
+via WifiMonitor events. No events -> stuck DISCONNECTED forever.
+(AOSP guests on the main socket were unaffected: events came from
+fd_, matching their connect target.)
+
+FIX: monitors_ now records (fd, client path) from ATTACH; event()
+sends each event from the socket that monitor attached on
+(eventTo()). Alias guests finally receive STATE-CHANGE/CONNECTED.
+
+======================================================================
+SECONDARY FIX (both guests): replay state on ATTACH + STATUS order
+======================================================================
+radiod associates almost instantly at boot (host network already
+online), so the COMPLETED event burst can fire before the
+framework's monitor ATTACHes (1.1's WifiService attaches late;
+screenshot-identical symptom). On ATTACH, after the OK reply is
+sent, radiod now replays STATE-CHANGE(state=COMPLETED) +
+CTRL-EVENT-CONNECTED to that monitor (200 ms deferred so the
+replay cannot overtake the ATTACH reply).
+
+STATUS reply: wpa_state= moved to the FIRST line (real
+wpa_supplicant order). 2.3's Java parser scans all lines, but
+1.x-era native supplicantState() may read only the first line;
+order is canonical either way.
+
+Ruled out by source check (AOSP 2.3.3): SupplicantState enum order
+matches radiod's kStateNames exactly (COMPLETED=7), and
+requestConnectionStatus parses every STATUS line — so neither the
+event state numbers nor STATUS field order were the 2.3.3 problem.
+
+======================================================================
+FILES CHANGED
+======================================================================
+- native/radiod/wifi/wpa_supplicant.cpp
+  eventTo() per-monitor fd; monitors_ (fd,path); ATTACH replay;
+  STATUS wpa_state first; stateChangeText()/connectedText() helpers.
+- native/radiod/radiod.h  matching declarations.
+
+======================================================================
+RETEST
+======================================================================
+1. 2.3.3 GT-I9000: Wi-Fi connects at boot, dhcp.eth0.result=ok in
+   prop.log, status bar Wi-Fi icon, browser works on Wi-Fi.
+2. 1.1 ADP1: Wi-Fi leaves Scanning, shows Connected to RetroBox.
+   If still stuck, export a fresh 1.1 diag — radiod.log will show
+   whether COMPLETED fired before/after ATTACH (replay should make
+   that moot; if the monitor never ATTACHes at all, next suspect is
+   1.1's socket path /data/system/wpa_supplicant vs /dev/socket).
+3. Regression: 4.x guest (wlan0 shape) Wi-Fi still connects
+   (event fd recorded = main socket there; ATTACH replay no-ops
+   when association happens after attach, the normal case).

@@ -135,13 +135,29 @@ void Wpa::onPacket(int fd) {
     if (n <= 0 || flen <= offsetof(sockaddr_un, sun_path)) return;
     std::string client(from.sun_path, strnlen(from.sun_path, flen - offsetof(sockaddr_un, sun_path)));
     std::string cmd(buf, strnlen(buf, n));
-    std::string reply = command(cmd, client);
+    std::string reply = command(cmd, fd, client);
     debugf("wpa %s → %.60s", cmd.c_str(), reply.c_str());
-    if (sendto(fd, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0)
+    if (sendto(fd, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0) {
         logf("回覆 wpa 命令失敗：%s", strerror(errno));
+        return;
+    }
+    /* ATTACH 的 OK 回覆之後才重放目前狀態：真 supplicant 的關聯要
+     * 花幾秒，框架 monitor 多半先就位；radiod 開機即已 evaluate
+     * 完成（主機網路早已線上），COMPLETED 事件可能趕在框架
+     * ATTACH 之前就發完，2.3 tracker 只認事件轉狀態（STATUS
+     * 只在初次連線時採信），錯過就永遠 DISCONNECTED、不跑 DHCP
+     * （diag0950 1.1、diag1036 2.3.3）。延遲 200ms 避免事件跑在
+     * ATTACH 的 OK 回覆前面讓 attach 讀到事件當回覆而失敗。 */
+    if (word(stripIfname(cmd), 0) == "ATTACH" && state_ == COMPLETED && current_ >= 0) {
+        r_.loop.after(200, [this, fd, client]() {
+            if (state_ != COMPLETED) return;
+            eventTo(fd, client, stateChangeText(COMPLETED, r_.host.bssid));
+            eventTo(fd, client, connectedText());
+        });
+    }
 }
 
-void Wpa::event(const std::string& text) {
+bool Wpa::eventTo(int fd, const std::string& client, const std::string& text) {
     // wlan0 客體的事件要帶 IFNAME= 前綴：WifiMonitor 靠它分派到 wlan0 的
     // monitor，沒前綴的事件它當 p2p0 的，掃描／連線事件就被丟掉。原生層
     // （wifi_wait_on_socket）認的形狀是「IFNAME=wlan0 <3>CTRL-…」，它剝掉
@@ -149,12 +165,23 @@ void Wpa::event(const std::string& text) {
     // 不認前綴，維持原樣。
     std::string msg = ifaceName(r_.cfg.wpaSocket) == "wlan0" ? "IFNAME=wlan0 <3>" : "<3>";
     msg += text;
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, client.c_str(), sizeof a.sun_path - 1);
+    if (sendto(fd, msg.data(), msg.size(), 0, (sockaddr*)&a, sizeof a) < 0 &&
+        (errno == ECONNREFUSED || errno == ENOENT)) {
+        return false;
+    }
+    return true;
+}
+
+void Wpa::event(const std::string& text) {
+    /* 必須從 monitor ATTACH 的那顆 socket 發（見 radiod.h）：
+     * Samsung 2.3.3 的 monitor 連在 alias /data/misc/wifi/eth0 上
+     * (fd2_)，先前一律用 fd_ 發、被內核依 connect 對端丟棄，
+     * tracker 收不到 COMPLETED 事件、DHCP 永遠不啟動（diag1036）。 */
     for (auto it = monitors_.begin(); it != monitors_.end();) {
-        sockaddr_un a{};
-        a.sun_family = AF_UNIX;
-        strncpy(a.sun_path, it->c_str(), sizeof a.sun_path - 1);
-        if (sendto(fd_, msg.data(), msg.size(), 0, (sockaddr*)&a, sizeof a) < 0 &&
-            (errno == ECONNREFUSED || errno == ENOENT)) {
+        if (!eventTo(it->first, it->second, text)) {
             it = monitors_.erase(it);
         } else {
             ++it;
@@ -163,8 +190,7 @@ void Wpa::event(const std::string& text) {
     debugf("wpa 事件 %s", text.c_str());
 }
 
-void Wpa::stateEvent(int state, const std::string& bssid) {
-    state_ = state;
+std::string Wpa::stateChangeText(int state, const std::string& bssid) const {
     // 真 wpa_supplicant 的 STATE-CHANGE 尾巴帶 SSID=（未關聯時為空），
     // WifiMonitor.handleSupplicantStateChange 用 lastIndexOf("SSID=") 取
     // 整段尾巴當 WifiSsid。少了這一截，WifiInfo 的 SSID 是空的，4.4
@@ -176,7 +202,20 @@ void Wpa::stateEvent(int state, const std::string& bssid) {
     char line[256];
     snprintf(line, sizeof line, "CTRL-EVENT-STATE-CHANGE id=%d state=%d BSSID=%s SSID=%s",
              current_, state, bssid.c_str(), ssid.c_str());
-    event(line);
+    return line;
+}
+
+std::string Wpa::connectedText() const {
+    char line[160];
+    snprintf(line, sizeof line,
+             "CTRL-EVENT-CONNECTED - Connection to %s completed (auth) [id=%d id_str=]",
+             r_.host.bssid.c_str(), current_);
+    return line;
+}
+
+void Wpa::stateEvent(int state, const std::string& bssid) {
+    state_ = state;
+    event(stateChangeText(state, bssid));
 }
 
 Wpa::Network* Wpa::find(int id) {
@@ -226,12 +265,9 @@ void Wpa::associate(int id) {
     timer_ = r_.loop.after(400, [this]() {
         timer_ = 0;
         stateEvent(COMPLETED, r_.host.bssid);
-        char line[160];
-        snprintf(line, sizeof line, "CTRL-EVENT-CONNECTED - Connection to %s completed (auth) [id=%d id_str=]",
-                 r_.host.bssid.c_str(), current_);
         r_.wifiConnected = true;
         r_.updateGate();
-        event(line);
+        event(connectedText());
         logf("WiFi 已連線（網路 %d）", current_);
     });
 }
@@ -251,7 +287,7 @@ void Wpa::disconnect(bool announce) {
     state_ = DISCONNECTED;
 }
 
-std::string Wpa::command(const std::string& raw, const std::string& from) {
+std::string Wpa::command(const std::string& raw, int fd, const std::string& from) {
     std::string cmd = stripIfname(raw);
     if (cmd.empty()) return "FAIL\n";
     std::string verb = word(cmd, 0);
@@ -261,11 +297,17 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
      * 真正的關 Wi-Fi 框架會停送命令，寬限期到才會真的收攤。 */
     if (verb != "TERMINATE") revive();
     if (verb == "ATTACH") {
-        if (std::find(monitors_.begin(), monitors_.end(), from) == monitors_.end()) monitors_.push_back(from);
+        std::pair<int, std::string> mon{fd, from};
+        if (std::find(monitors_.begin(), monitors_.end(), mon) == monitors_.end())
+            monitors_.push_back(mon);
         return "OK\n";
     }
     if (verb == "DETACH") {
-        monitors_.erase(std::remove(monitors_.begin(), monitors_.end(), from), monitors_.end());
+        monitors_.erase(std::remove_if(monitors_.begin(), monitors_.end(),
+                                       [&](const std::pair<int, std::string>& m) {
+                                           return m.second == from;
+                                       }),
+                        monitors_.end());
         return "OK\n";
     }
     if (verb == "PING") return "PONG\n";

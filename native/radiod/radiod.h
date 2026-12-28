@@ -131,8 +131,15 @@ private:
     };
 
     void onPacket(int fd);
-    std::string command(const std::string& cmd, const std::string& from);
+    std::string command(const std::string& cmd, int fd, const std::string& from);
     void event(const std::string& text);
+    /** 事件必須從 monitor 當初 ATTACH 的那顆 socket 回送：wpa_ctrl
+     *  客戶端是 connect() 的 datagram socket，內核只收來自所連
+     *  位址的封包，alias 形狀上從主 socket 發的事件會被默默丟棄
+     *  （diag1036 Samsung 2.3.3）。回 false＝對端已消失可剔除。 */
+    bool eventTo(int fd, const std::string& client, const std::string& text);
+    std::string stateChangeText(int state, const std::string& bssid) const;
+    std::string connectedText() const;
     void stateEvent(int state, const std::string& bssid);
     void load();
     void save();
@@ -148,7 +155,7 @@ private:
     Radio& r_;
     int fd_ = -1;
     int fd2_ = -1;   /* /data/misc/wifi/<iface> alias (Samsung shape) */
-    std::vector<std::string> monitors_;
+    std::vector<std::pair<int, std::string>> monitors_;  // (ATTACH 的 fd, 客戶端路徑)
     std::vector<Network> networks_;
     int nextId_ = 0;
     int state_ = 0;       // android.net.wifi.SupplicantState 的序號
