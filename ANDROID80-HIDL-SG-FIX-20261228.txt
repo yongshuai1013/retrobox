@@ -284,3 +284,30 @@ safe because the range is ours by construction. MAP_FIXED
 elsewhere keeps NOREPLACE-then-slide. Next diag should show
 "exact low MAP_FIXED-in-reservation" x5 per attempt, no slid for
 oat segments, and zygote proceeding past oat load into preload.
+
+ROUND 8 (diag8new10, 20261228-1456 — with 23b398e)
+-------------------------------------------------
+Oat reservation fix WORKS: MAP_FIXED-in-reservation x292,
+refused/slid zero, 15 framework oat reservations all land exact.
+Boot image + all oats load; then ~25 native .so load (last:
+libart-compiler — Runtime::Start's JIT LoadCompilerLibrary),
+daemon/JIT threads spawn (1MiB pthread stacks), property areas
+open — and zygote dies SIGSEGV addr 0 (main) x3 attempts, still
+no pc: bionic's crash handler replaced rb_fault and wrote no
+tombstone (10 tombstones are all mediaextractor minijail).
+Restart loop is slower now (attempts are long), init.out 11.7MB
+untruncated.
+
+Fix (this commit, diagnostic): chain-log guest fault handlers.
+In the rt_sigaction trap, a guest SIGSEGV/SIGBUS/SIGILL install
+with a real handler now gets host disposition = rb_chain_wrap
+(naked asm): log sig/info/ctx (pc/lr/sp/addr/code + insn words)
+via raw syscalls only, then tail-branch to the guest handler
+with x0-x2/x29/x30/sp restored and lr still the guest restorer,
+so guest semantics are unchanged. rb_chain_target[sig] is reset
+on exec (both paths); logging is rate-limited to 300/signal
+(ART implicit checks take legitimate faults during preload);
+helper functions get no_stack_protector (guest TPIDR_EL0 is live
+at delivery). Next diag: "rbself: CHAIN ..." lines show the
+faulting pc — map it against libart/boot.oat ranges to find the
+null deref in Runtime::Start.

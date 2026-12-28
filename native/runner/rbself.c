@@ -3901,6 +3901,41 @@ static int rb_buf_addhex(char *buf, int n, int cap, unsigned long v)
     return n;
 }
 
+/* ---- fault-handler chaining (diag) ----
+ * The guest replaces rb_fault with its sigchain/crash handlers, after
+ * which a fatal fault leaves only bionic's "Fatal signal" line — no
+ * pc anywhere (diag8new10 zygote SIGSEGV addr 0).  When the
+ * rt_sigaction trap sees the guest install SIGSEGV/SIGBUS/SIGILL with
+ * a real handler, the host disposition becomes the naked wrapper
+ * below instead: it logs (sig,info,ctx) via rb_chain_log (raw
+ * syscalls only; TPIDR_EL0 is the guest thread's at delivery), then
+ * branches to the guest's real handler with x0-x2, x29/x30 and sp
+ * restored and lr still holding the guest restorer, so the guest
+ * handler runs exactly as if the kernel called it directly.  The
+ * trap passes the guest act through otherwise (the kernel writes
+ * the true previous disposition into the guest's oldact) and records
+ * the real handler in rb_chain_target[sig]. */
+#if defined(__has_attribute) && __has_attribute(no_stack_protector)
+#define RB_NSP __attribute__((no_stack_protector))
+#else
+#define RB_NSP
+#endif
+static uintptr_t rb_chain_target[65];
+static uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv);
+__attribute__((naked)) static void rb_chain_wrap(void)
+{
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-112]!\n"
+        "stp x0, x1, [sp, #16]\n"
+        "str x2, [sp, #32]\n"
+        "bl rb_chain_log\n"
+        "mov x16, x0\n"
+        "ldp x0, x1, [sp, #16]\n"
+        "ldr x2, [sp, #32]\n"
+        "ldp x29, x30, [sp], #112\n"
+        "br x16\n");
+}
+
 static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void *ctxv)
 {
     ucontext_t *uc = (ucontext_t *)ctxv;
@@ -5084,6 +5119,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_arena_next = ARENA_START;
             rb_stack_next = STACK_START;
             rb_exact_res_reset(); /* parent's low reservations are not the child's */
+            memset(rb_chain_target, 0, sizeof(rb_chain_target));
             if (!rb_load_program(hpath, &img)) {
                 rb_log("execve %s: child load failed -> exit_group(127)", ag);
                 HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
@@ -5141,6 +5177,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * to match (surviving threads re-register on next use). */
         rb_vthreads_reset();
         rb_exact_res_reset();
+        memset(rb_chain_target, 0, sizeof(rb_chain_target));
         stack_top = rb_new_stack();
         sp = rb_setup_stack(stack_top, &img, argc, hargv, henvp, envc, ag);
         /* rewrite the trapped context into a fresh program entry */
@@ -6357,10 +6394,24 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         {
             unsigned char act[32];
             unsigned long *maskp;
+            int sig = (int)r[0];
+            uintptr_t guest_handler;
+            int chain;
             memcpy(act, (const void *)(uintptr_t)r[1], 32);
+            guest_handler = *(uintptr_t *)(void *)act;
+            chain = (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) &&
+                    guest_handler > 1 && /* not SIG_DFL/SIG_IGN */
+                    guest_handler != (uintptr_t)rb_chain_wrap;
+            if (chain)
+                *(uintptr_t *)(void *)act = (uintptr_t)rb_chain_wrap;
             maskp = (unsigned long *)(act + 24);
             *maskp &= ~(1UL << 30);   /* SIGSYS stays deliverable */
             res = HOST_CALL(nr, r[0], (long)act, r[2], r[3], 0, 0);
+            if (chain && res == 0) {
+                rb_chain_target[sig] = guest_handler;
+                rb_log("sigaction: chained sig=%d guest handler=%lx (fault pc logging)",
+                       sig, (unsigned long)guest_handler);
+            }
         }
         break;
     }
@@ -7586,13 +7637,13 @@ extern void rb_jump(uintptr_t entry, uintptr_t sp, long argc, void *argv, void *
  * the signal, that disposition replaces this one (normal semantics).
  * After logging we restore SIG_DFL and re-raise so waitpid status
  * still reports the real signal. */
-static void rb_puts2(const char *s)
+static RB_NSP void rb_puts2(const char *s)
 {
     size_t n = 0;
     while (s[n]) n++;
     HOST_CALL(__NR_write, rb_log_fd, (long)s, (long)n, 0, 0, 0);
 }
-static void rb_puthex(uintptr_t v)
+static RB_NSP void rb_puthex(uintptr_t v)
 {
     char buf[20];
     int i = 0;
@@ -7613,7 +7664,7 @@ static void rb_puthex(uintptr_t v)
  * process_vm_readv it is not on the host app seccomp blocklist,
  * where a SIGSYS here would truncate the fault log).  Returns
  * bytes read. */
-static long rb_peek(uintptr_t addr, void *buf, size_t len)
+static RB_NSP long rb_peek(uintptr_t addr, void *buf, size_t len)
 {
     long fd = HOST_CALL(__NR_openat, AT_FDCWD, (long)"/proc/self/mem",
                         O_RDONLY, 0, 0, 0);
@@ -7627,7 +7678,7 @@ static long rb_peek(uintptr_t addr, void *buf, size_t len)
 /* Instruction word at addr (call sites: lr-4 holds the bl, whose
  * imm26 names the callee entry — enough to identify the abort
  * caller chain offline against the guest binary). */
-static void rb_putinsn(uintptr_t addr)
+static RB_NSP void rb_putinsn(uintptr_t addr)
 {
     unsigned int w = 0;
     if (addr >= 4 && rb_peek(addr, &w, sizeof(w)) == (long)sizeof(w)) {
@@ -7797,6 +7848,50 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
     HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
     _exit(128 + sig);
 }
+/* Front end for rb_chain_wrap: log the faulting pc/lr/sp/addr with
+ * raw syscalls only (TPIDR_EL0 is the guest thread's at delivery —
+ * no libc, no TLS, no stack canary: RB_NSP), then return the guest
+ * handler to branch to (rb_fault if none was recorded).  Rate-limited
+ * per signal: ART's implicit-check handlers legitimately take faults
+ * during preload (null/suspend checks) and this must not flood
+ * init.out — the fatal one is still within the first 300 deliveries
+ * of a boot attempt in every capture so far. */
+static RB_NSP uintptr_t rb_chain_log(int sig, siginfo_t *info, void *ctxv)
+{
+    static int seen[65];
+    int slot = (sig >= 0 && sig < 65) ? sig : 0;
+    uintptr_t target = rb_chain_target[slot];
+    if (++seen[slot] <= 300) {
+        ucontext_t *uc = (ucontext_t *)ctxv;
+        greg_t *r = (greg_t *)uc->uc_mcontext.regs;
+        uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+        rb_puts2("\nrbself: CHAIN sig=");
+        rb_puthex((uintptr_t)sig);
+        rb_puts2(" pid=");
+        rb_puthex((uintptr_t)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
+        rb_puts2(" tid=");
+        rb_puthex((uintptr_t)HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0));
+        rb_puts2(" addr=0x");
+        rb_puthex((uintptr_t)(info ? info->si_addr : 0));
+        rb_puts2(" code=");
+        rb_puthex((uintptr_t)(info ? info->si_code : 0));
+        rb_puts2((pc >= GUEST_BASE && pc < GUEST_END) ||
+                 (pc >= RB_EXEC_LO && pc < RB_EXEC_HI) ? " guest-pc=0x" : " HOST-pc=0x");
+        rb_puthex(pc);
+        rb_puts2(" lr=0x");
+        rb_puthex((uintptr_t)r[30]);
+        rb_puts2(" sp=0x");
+        rb_puthex((uintptr_t)uc->uc_mcontext.sp);
+        rb_puts2(" target=0x");
+        rb_puthex(target);
+        rb_putinsn(pc >= 4 ? pc - 4 : pc);
+        rb_putinsn(pc);
+        rb_putinsn((uintptr_t)r[30] >= 4 ? (uintptr_t)r[30] - 4 : 0);
+        rb_puts2("\n");
+    }
+    return target ? target : (uintptr_t)rb_fault;
+}
+
 static void rb_install_fault_logger(void)
 {
     struct sigaction sa;
