@@ -87,6 +87,49 @@ impl Mach {
         self.status_bar.as_mut().unwrap().deadline = Some(now + Duration::from_millis(250));
     }
 
+    /// Rewrites a record SpringBoard posted to its own status bar server so the
+    /// desktop bar shows the same fake cellular shape the runtime serves to
+    /// apps. SpringBoard has no CommCenter to ask, so its own record says
+    /// "Searching..." with no bars; forwarded as-is it overwrites the fake
+    /// record on the desktop, while apps show RetroBox. Patching the carrier,
+    /// signal, Bluetooth and data-network fields in transit keeps both bars
+    /// in agreement, and the host toggles still gate what shows.
+    pub(super) fn rewrite_status_bar_post(&mut self, bytes: &mut [u8]) {
+        self.note_status_bar_post(bytes);
+        let Some((clock_offset, battery_offset)) = layout(bytes.len()) else {
+            return;
+        };
+        let service = clock_offset + CLOCK_LENGTH + 8;
+        if self.wifi.cellular {
+            bytes[SIGNAL_ITEM] = 1;
+            bytes[CARRIER_ITEM] = 1;
+            let raw = clock_offset + CLOCK_LENGTH;
+            bytes[raw..raw + 4].copy_from_slice(&0u32.to_le_bytes());
+            bytes[raw + 4..raw + 8].copy_from_slice(&5u32.to_le_bytes());
+            // serviceString is 100 bytes; clear it so no tail of
+            // "Searching..." survives past the shorter carrier name.
+            bytes[service..service + 100].fill(0);
+            bytes[service..service + CARRIER.len()].copy_from_slice(CARRIER);
+        } else {
+            bytes[SIGNAL_ITEM] = 0;
+            bytes[CARRIER_ITEM] = 0;
+        }
+        bytes[BLUETOOTH_ITEM] = u8::from(self.wifi.bluetooth);
+        if self.wifi_online() || self.wifi.cellular {
+            bytes[DATA_NETWORK_ITEM] = 1;
+            let (bars, network) = if self.wifi_online() {
+                (WIFI_BARS, WIFI_NETWORK)
+            } else {
+                (0, CELLULAR_NETWORK)
+            };
+            bytes[battery_offset - 8..battery_offset - 4]
+                .copy_from_slice(&bars.to_le_bytes());
+            bytes[battery_offset - 4..battery_offset].copy_from_slice(&network.to_le_bytes());
+        } else {
+            bytes[DATA_NETWORK_ITEM] = 0;
+        }
+    }
+
     /// Remembers the time string of a record SpringBoard posted to its own status bar server.
     pub(super) fn note_status_bar_post(&mut self, bytes: &[u8]) {
         let offset = match bytes.len() {
@@ -207,6 +250,16 @@ const BLUETOOTH_ITEM: usize = 9;
 const CELLULAR_NETWORK: u32 = 3;
 const CARRIER: &[u8] = b"RetroBox";
 
+/// The clock and battery field offsets of a status bar record of this size,
+/// in the wide (iOS 6) and narrow layouts.
+fn layout(size: usize) -> Option<(usize, usize)> {
+    match size {
+        1964 => Some((0x18, 0x600)),
+        2064 => Some((0x17, 0x664)),
+        _ => None,
+    }
+}
+
 fn record(
     wide: bool,
     clock: &[u8],
@@ -283,6 +336,36 @@ mod tests {
         assert_eq!(clock_text(&app.clock, now + 60), clock);
         let record = record(false, &clock, HostBattery::default(), false, false, false);
         assert_eq!(&record[0x17..0x17 + 11], "下午1:52\0".as_bytes());
+    }
+
+    #[test]
+    fn springboards_searching_record_is_rewritten_to_the_fake_carrier() {
+        let mut springboard = Mach::new(true);
+        springboard.wifi.cellular = true;
+        springboard.wifi.bluetooth = true;
+        let mut posted = vec![0; 1964];
+        posted[0] = 1;
+        posted[0x18..0x18 + 7].copy_from_slice(b"1:11 AM");
+        posted[CARRIER_ITEM] = 1;
+        let service = 0x18 + CLOCK_LENGTH + 8;
+        posted[service..service + 12].copy_from_slice(b"Searching...");
+        springboard.rewrite_status_bar_post(&mut posted);
+        assert_eq!(posted[SIGNAL_ITEM], 1);
+        assert_eq!(posted[CARRIER_ITEM], 1);
+        assert_eq!(posted[BLUETOOTH_ITEM], 1);
+        assert_eq!(&posted[service..service + 9], b"RetroBox\0");
+        assert!(!posted.windows(9).any(|window| window == b"Searching"));
+        let bars = 0x18 + CLOCK_LENGTH + 4;
+        assert_eq!(&posted[bars..bars + 4], &5u32.to_le_bytes());
+        // The clock SpringBoard posted is still noted for the apps' bar.
+        assert_eq!(springboard.status_clock().text, b"1:11 AM");
+
+        springboard.wifi.cellular = false;
+        springboard.wifi.bluetooth = false;
+        springboard.rewrite_status_bar_post(&mut posted);
+        assert_eq!(posted[SIGNAL_ITEM], 0);
+        assert_eq!(posted[CARRIER_ITEM], 0);
+        assert_eq!(posted[BLUETOOTH_ITEM], 0);
     }
 
     #[test]

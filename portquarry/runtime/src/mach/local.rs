@@ -75,8 +75,8 @@ impl Mach {
         }).count() as u32;
         self.next_port.checked_add(aliases * 4).ok_or(NO_BUFFER)?;
         if word(request, 20) == status_bar::POST_DATA {
-            if let Some(Descriptor::Memory { bytes, .. }) = descriptors.first() {
-                self.note_status_bar_post(bytes);
+            if let Some(Descriptor::Memory { bytes, .. }) = descriptors.first_mut() {
+                self.rewrite_status_bar_post(bytes);
             }
         }
         // Stage every out-of-line copy before consuming any sender rights or mappings.
