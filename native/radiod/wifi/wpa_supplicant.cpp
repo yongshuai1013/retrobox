@@ -137,7 +137,9 @@ void Wpa::onPacket(int fd) {
     std::string cmd(buf, strnlen(buf, n));
     std::string reply = command(cmd, fd, client);
     debugf("wpa %s → %.60s", cmd.c_str(), reply.c_str());
-    if (sendto(fd, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0) {
+    /* 空回覆＝不回覆（terminated_ 閘門）：真 supplicant 已退出，
+     * datagram 直接丟棄，對方 recv 逾時判死。 */
+    if (!reply.empty() && sendto(fd, reply.data(), reply.size(), 0, (sockaddr*)&from, flen) < 0) {
         logf("回覆 wpa 命令失敗：%s", strerror(errno));
         return;
     }
@@ -291,6 +293,20 @@ std::string Wpa::command(const std::string& raw, int fd, const std::string& from
     std::string cmd = stripIfname(raw);
     if (cmd.empty()) return "FAIL\n";
     std::string verb = word(cmd, 0);
+    if (terminated_) {
+        /* 真 supplicant 收到 TERMINATE 就結束：同一 ctrl 連線的後續
+         * 命令（Samsung 2.3 關 Wi-Fi 時在 wifi_stop_supplicant 裡
+         * 輪詢 STATUS，diag2145：status(connected) 刷 49 次後
+         * exit abnormally、tracker 卡 ERROR）不再回覆，對方逾時便
+         * 視為 supplicant 已死。新客戶端 ATTACH（框架重新開啟
+         * supplicant 後的新 ctrl 連線）才解除；8 秒上限（見
+         * TERMINATE 分支的 termTimer_）給重用同一連線的框架留
+         * 復活窗。回空字串＝不回覆（見 onPacket）。 */
+        if (verb != "ATTACH") return "";
+        terminated_ = false;
+        r_.loop.cancel(termTimer_);
+        termTimer_ = 0;
+    }
     /* 框架還在送命令（STATUS/SCAN 照送）就是 supplicant 還活著：
      * init.svc 的暫態 stopped（stub 被判死、ctl.stop 競態）不該把
      * running_ 關掉。任何命令都先 revive 取消待決定的停止；
@@ -482,6 +498,21 @@ std::string Wpa::command(const std::string& raw, int fd, const std::string& from
     }
     if (verb == "TERMINATE") {
         disconnect(true);
+        /* 真 supplicant 回完 OK 就退出：清 monitor、停掃描與寬限
+         * timer、關 running，之後同連線命令一律不回（command 入口
+         * 的 terminated_ 閘門）。8 秒後自動解除，給先 TERMINATE
+         * 再以新連線 ATTACH 重啟的框架（4.4 startSupplicant）與
+         * 重用同一連線者留復活窗；新客戶端 ATTACH 提前解除。 */
+        terminated_ = true;
+        running_ = false;
+        monitors_.clear();
+        r_.loop.cancel(scanTimer_);
+        r_.loop.cancel(stopTimer_);
+        r_.loop.cancel(termTimer_);
+        termTimer_ = r_.loop.after(8000, [this]() {
+            termTimer_ = 0;
+            terminated_ = false;
+        });
         return "OK\n";
     }
     if (verb == "DRIVER") {
@@ -541,6 +572,7 @@ std::string Wpa::command(const std::string& raw, int fd, const std::string& from
 }
 
 void Wpa::revive() {
+    if (terminated_) return;   /* TERMINATE 後由 ATTACH/serviceState 解除 */
     r_.loop.cancel(stopTimer_);
     if (running_) return;
     running_ = true;
@@ -565,6 +597,9 @@ void Wpa::revive() {
 
 void Wpa::serviceState(bool running) {
     if (running) {
+        terminated_ = false;
+        r_.loop.cancel(termTimer_);
+        termTimer_ = 0;
         revive();
         return;
     }

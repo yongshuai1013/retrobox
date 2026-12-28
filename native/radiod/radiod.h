@@ -163,9 +163,14 @@ private:
     int timer_ = 0;
     int scanTimer_ = 0;
     int stopTimer_ = 0;
+    int termTimer_ = 0;
     bool running_ = false;
     bool driver_ = true;
     bool userDisconnected_ = false;
+    /* 收到 TERMINATE 後的真 supplicant 已退出狀態（diag2145）：
+     * 同一 ctrl 連線的後續命令不再回覆，新客戶端 ATTACH 或
+     * serviceState(true) 才解除（另有 8 秒上限）。 */
+    bool terminated_ = false;
 };
 
 class Parcel;

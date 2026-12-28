@@ -55,6 +55,14 @@ END
 # 掃不到退回 bcm4329，framework 找 dhd 不到判 Failed to load
 # Wi-Fi driver（永帥 2026-12-27 目視 Wi-Fi 無法打開）。
 GUEST_WIFI_MODULE = dhd
+# Samsung 2.3 的 wifi_stop_supplicant 等不到 supplicant 真停就
+# exit abnormally、WifiStateTracker 卡 ERROR（diag2145：使用者
+# 在設定裡碰 Wi-Fi 後觸發 releaseWifiDirect→stop，引擎把
+# ctl.stop 改寫成不存在的服務名、stub 永遠 running，最後
+# 「Wi-Fi 已開啟但錯誤」）。放行真 stop：佔位 stub 本就不 trap
+# TERM，ctl.stop 能真停（init.svc=stopped），ctl.start 再起
+# （同 HTC 1.6 的 GUEST_SUPPLICANT_STOP_REAL）。
+GUEST_SUPPLICANT_STOP_REAL = 1
 
 [wifi]
 # macloader 是 Samsung 原廠 oneshot（定義可能在 herring rc，
@@ -120,6 +128,14 @@ on boot
     setprop net.pdp0.gw 10.0.2.2
     setprop net.pdp0.dns1 10.0.2.3
     setprop net.pdp0.dns2 10.0.2.4
+
+# 行動數據 watchdog（見 rb-mdwatch.sh）：Wi-Fi 成為預設網路後
+# Samsung 路徑會把 default APN disable 掉（diag2145）。
+service rbmdwatch /system/bin/sh /system/etc/rb-mdwatch.sh
+    disabled
+
+on boot
+    start rbmdwatch
 END
 
 [prop]
@@ -152,4 +168,69 @@ system/etc/rb-bt-stub.sh <<END
 # （diag 1849 btld signal 11）。exec sleep 後 soft_onoff=0 的
 # stop 以 TERM 殺掉 sleep→stopped→寫 /dev/rb/bt 0，正是原廠形狀。
 exec /system/bin/toolbox sleep 3600
+END
+system/etc/rb-mdwatch.sh <<END
+#!/system/bin/sh
+# Samsung 2.3 行動數據 watchdog（diag2145）：Wi-Fi 成為預設網路
+# 後，Samsung 的 MDST 廣播路徑把 default APN disable 掉
+# （[GsmMultiDCT] EVENT_APN_ENABLE_REQUEST 0, 0 → dataDisabled
+# teardown），之後 trySetupData 永遠 isDataAllowed=false。
+# 但 Settings.Secure.MOBILE_DATA 仍是 1，ConnectivityService
+# handleSetMobileData 見「設定已是該值」就返回——直接
+# setMobileDataEnabled(1) 無效，必須先 0 再 1 強制 MDST
+# .reconnect() → enableApnType("default")。
+# 交易碼（AOSP 順序，diag2145 shim.log 以 code 13/24 雙錨點
+# 驗證過 Samsung 同序）：connectivity 14=setMobileDataEnabled，
+# phone 30=getDataState。
+# 偵測：telephony.registry 的 mDataConnectionState 連續兩次為
+# DISCONNECTED(0)（ITelephony getDataState 讀得到且非 0 時不動）
+# 才 toggle；連上即重置退避，連不上指數退避（上限 120s）。
+SVC=/system/bin/service
+DUMPSYS=/system/bin/dumpsys
+sl() { ( /system/bin/toolbox sleep "$1" ) || ( /system/bin/sleep "$1" ); }
+state() {
+    v=$($DUMPSYS telephony.registry 2>/dev/null | grep -o 'mDataConnectionState=[0-9]*' | head -n 1 | cut -d= -f2)
+    case "$v" in 0|1|2|3) echo "$v" ;; *) echo 9 ;; esac
+}
+callstate() {
+    v=$($SVC call phone 30 2>/dev/null | sed 's/[^0-9a-fA-F]/ /g' | awk '{ for (i = 1; i <= NF; i++) if (length($i) == 8) { c++; if (c == 2) { print $i; exit } } }')
+    case "$v" in
+        00000000) echo 0 ;;
+        00000001) echo 1 ;;
+        00000002) echo 2 ;;
+        00000003) echo 3 ;;
+        *) echo 9 ;;
+    esac
+}
+setmobile() {
+    $SVC call connectivity 14 i32 "$1" >/dev/null 2>&1
+}
+sl 30
+zero=0
+backoff=10
+while true; do
+    sl 10
+    s=$(state)
+    if [ "$s" != 0 ]; then
+        zero=0
+        backoff=10
+        continue
+    fi
+    c=$(callstate)
+    if [ "$c" != 9 ] && [ "$c" != 0 ]; then
+        zero=0
+        continue
+    fi
+    zero=$((zero + 1))
+    if [ "$zero" -ge 2 ]; then
+        zero=0
+        setmobile 0
+        sl 2
+        setmobile 1
+        sl $backoff
+        if [ "$backoff" -lt 120 ]; then
+            backoff=$((backoff * 2))
+        fi
+    fi
+done
 END

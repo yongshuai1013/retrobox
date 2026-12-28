@@ -93,3 +93,59 @@ ROUND: Samsung 2.3 訊號灰（diag20261228-2020）
   DEACTIVATE 後補送的 UNSOL_DATA_CALL_LIST_CHANGED（1836 圖標修）。
 - 修：V2/V3/V5（connectedVersion==0）不再補送；V6 維持。資料穩住後
   inet condition 不再被 default network 切換重置，訊號圖標應轉白。
+
+ROUND: Samsung 2.3 Wi-Fi Error + 行動數據被 MDST 關（diag20261228-2145）
+- diag2145（GT-I9100, 2.3.3, 宿主 Android 12）：灰條仍在、Wi-Fi 設定
+  顯示 Error、行動數據沒開。上輪的 pdpDropped flap 已消失
+  （pdpDropped×0、setup SUCCESS×1），但新症狀浮上來：
+  1) 行動數據：SETUP→SUCCESS(cid=1)→MobileDataStateTracker
+     CONNECTED 後，[GsmMultiDCT] onReceived on MDST →
+     EVENT_APN_ENABLE_REQUEST 0,0 → "Clean up connection due to
+     dataDisabled" teardown；之後 trySetupData 永遠
+     isDataAllowed=false dataEnabled=false（但
+     MasterDataEnabled=true、ConnectivityService
+     getMobileDataEnabled 全程回 true）。對照 AOSP
+     DataConnectionTracker.onEnableApn 行為（log 出舊狀態後清
+     flag、enabledCount 歸零、reason=dataDisabled 清理），這是
+     default APN 被 disable。shim.log 佐證：全程無任何帶字串的
+     ITelephony binder 呼叫（無 enable/disableApnType），teardown
+     是 Samsung 私有 MDST broadcast 路徑（phone process 收到
+     CONNECTIVITY_CHANGE 後觸發），時序上在 Wi-Fi 成為 default
+     之後（diag2020 同一事件只在 Wi-Fi 完成後發生一次，也對得上）。
+     MDST 觸發器本體還沒找到（Samsung framework 未開源），採
+     watchdog 繞法：rbmdwatch 輪詢 mDataConnectionState==0 且
+     getDataState==0/disconnected 連續兩次，用
+     IConnectivityManager code 14 (setMobileDataEnabled) 先 0 後
+     1，強制 MDST.reconnect()→enableApnType("default")。碼表
+     已用 shim.log 的 code 13 (getMobileDataEnabled) 與 code 24
+     (reportInetCondition) 雙錨點驗證 Samsung 同 AOSP 順序。
+  2) Wi-Fi：使用者碰設定頁觸發 WifiDirectController
+     .releaseWifiDirect → Samsung wifi_stop_supplicant 輪詢
+     status(connected) 49 次 → exit abnormally → tracker 卡
+     ERROR/UNKNOWN（radiod 端 wpa 始終 COMPLETED，
+     /dev/rb/wpa 永遠 1）。根因兩層：(a) 引擎 fwinit 把
+     ctl.stop=wpa_supplicant 改寫成 rb_no_such_svc，stub 永遠
+     running，init.svc 永不 stopped（AOSP 原形
+     wifi_stop_supplicant 正是輪詢 init.svc.wpa_supplicant
+     ==stopped，50×100ms）；(b) radiod 收到 TERMINATE 只
+     disconnect，隨後 STATUS 被 revive()/evaluate() 拉回
+     COMPLETED，Samsung 的 STATUS 輪詢永遠看到 connected。
+     修：Samsung profile 加 GUEST_SUPPLICANT_STOP_REAL=1
+     （比照 HTC 1.6，stub 本就不 trap TERM，放行真 stop）；
+     radiod TERMINATE 後設 terminated_：同連線後續命令不再
+     回覆（datagram 丟棄），新客戶端 ATTACH 或 serviceState
+     (true) 或 8 秒上限才復活（保 4.4 的 stop→start 10ms 節奏
+     與 diag1005 暫態 stub 死亡的 revive 行為不變——那條路徑
+     沒有 TERMINATE，寬限 timer 照舊）。
+- 灰條在 diag2145 的解釋：兩個 bearer 都倒（Wi-Fi ERROR +
+  行動 APN 被 disable）→ 沒有 default network → inet=0。
+  重測：開機後 Wi-Fi 連上（COMPLETED/DHCP）、行動數據應在
+  watchdog 校正後穩定 CONNECTED（只出現一次「建立資料連線」、
+  無 pdpDropped、無 dataDisabled 反覆）、關 Wi-Fi 不再 Error、
+  再開 Wi-Fi 能重新連上、狀態列圖標轉白不再灰。
+
+ROUND: rild 服務名（common.profile）
+- common.profile 的 disable 只列 ril-daemon（ICS 名）；1.x/2.x
+  客體 init 的服務名是 rild，原意註解寫停用 rild 卻漏了這個
+  名字——客體 rild 可能起來搶 $tree/dev/socket/rild。
+  補上 rild。
