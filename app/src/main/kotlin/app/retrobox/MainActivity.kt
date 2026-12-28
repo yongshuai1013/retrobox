@@ -30,6 +30,7 @@ import app.retrobox.core.deleteTree
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import dev.portquarry.android.IosGuestHost
 import kotlin.concurrent.thread
 
 /** 系統清單：每套系統一張卡片；右上角選單有「設定」。 */
@@ -39,6 +40,9 @@ class MainActivity : Activity() {
     private lateinit var list: LinearLayout
     private lateinit var add: Button
     private lateinit var ios6: View
+    private lateinit var ios6Detail: TextView
+    private lateinit var ios6Boot: Button
+    private lateinit var ios6Shutdown: Button
     private lateinit var phantom: TextView
     private val cards = LinkedHashMap<String, Card>()
     private val onChange = { refresh() }
@@ -120,6 +124,11 @@ class MainActivity : Activity() {
         add.text = getString(if (guests.isEmpty()) R.string.import_firmware else R.string.add_system)
         phantom.visibility = if (phantomKillerActive()) View.VISIBLE else View.GONE
         ios6.visibility = if (ios6Installed()) View.VISIBLE else View.GONE
+        val iosRunning = IosGuestHost.guestRunning
+        ios6Detail.text = getString(R.string.ios6_detail) +
+            if (iosRunning) "\n" + getString(R.string.state_running) else ""
+        ios6Boot.text = getString(if (iosRunning) R.string.show_screen else R.string.boot)
+        ios6Shutdown.visibility = if (iosRunning) View.VISIBLE else View.GONE
 
         // 卡片原地更新：匯入中每 250 ms 重建會吃掉點擊。
         val ids = guests.map { it.id }
@@ -209,22 +218,39 @@ class MainActivity : Activity() {
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
         }, 0)
-        card.addRow(TextView(this).apply {
+        ios6Detail = card.addRow(TextView(this).apply {
             text = getString(R.string.ios6_detail)
             alpha = 0.75f
         }, 4)
         val row = card.addRow(LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }, 8)
-        row.addView(button(R.string.boot) {
+        ios6Boot = button(R.string.boot) {
             startActivity(Intent(this, ScreenActivity::class.java)
-                .putExtra(ScreenActivity.EXTRA_ID, ScreenActivity.IOS_ID))
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                .putExtra(ScreenActivity.EXTRA_ID, ScreenActivity.IOS_ID)
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        }
+        row.addView(ios6Boot, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        ios6Shutdown = button(R.string.power_off) {
+            IosGuestHost.stopGuest()
+            refresh()
+        }
+        row.addView(ios6Shutdown, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         row.addView(Button(this).apply {
             setText(R.string.more)
             setOnClickListener { anchor ->
                 val menu = PopupMenu(this@MainActivity, anchor)
-                menu.menu.add(0, ITEM_DELETE, 0, R.string.delete)
-                menu.setOnMenuItemClickListener {
-                    confirm(getString(R.string.delete_warning, getString(R.string.ios6_title))) { deleteIos6() }
+                val stopped = !IosGuestHost.guestRunning
+                menu.menu.add(0, ITEM_SETTINGS, 0, R.string.guest_settings)
+                menu.menu.add(0, ITEM_REIMPORT, 1, R.string.reimport_firmware).isEnabled = stopped
+                menu.menu.add(0, ITEM_DELETE, 2, R.string.delete).isEnabled = stopped
+                menu.setOnMenuItemClickListener { item ->
+                    when (item.itemId) {
+                        ITEM_SETTINGS -> startActivity(
+                            Intent(this@MainActivity, GuestSettingsActivity::class.java)
+                                .putExtra(GuestSettingsActivity.EXTRA_GUEST, ScreenActivity.IOS_ID))
+                        ITEM_REIMPORT -> chooseFirmware(ScreenActivity.IOS_ID, false)
+                        ITEM_DELETE -> confirm(
+                            getString(R.string.delete_warning, getString(R.string.ios6_title))) { deleteIos6() }
+                    }
                     true
                 }
                 menu.show()

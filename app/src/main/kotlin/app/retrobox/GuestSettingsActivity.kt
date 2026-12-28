@@ -19,6 +19,7 @@ import app.retrobox.core.GuestBackup
 import app.retrobox.core.Recovery
 import app.retrobox.core.deleteTree
 import java.io.File
+import dev.portquarry.android.IosGuestHost
 import kotlin.concurrent.thread
 
 /** 每套客體各自的設定（從系統清單的「更多」→「客體設定」進入）。 */
@@ -37,6 +38,7 @@ class GuestSettingsActivity : Activity() {
         setTitle(R.string.guest_settings)
         actionBar?.setDisplayHomeAsUpEnabled(true)
         val id = intent.getStringExtra(EXTRA_GUEST) ?: run { finish(); return }
+        if (id == ScreenActivity.IOS_ID) { iosSettings(); return }
         guest = Guests.get(this, id)
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -103,6 +105,32 @@ class GuestSettingsActivity : Activity() {
         status = TextView(this).apply { textSize = 13f }
         column.addView(status, row(8))
         refreshEnabled()
+        setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
+    }
+
+    /** iOS 客體設定：與 Android 客體同一頁形狀，開關寫 portquarry 偏好並即時套到執行中客體。 */
+    private fun iosSettings() {
+        val prefs = getSharedPreferences("portquarry", MODE_PRIVATE)
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(20)
+            setPadding(p, p, p, p)
+        }
+        fun toggle(label: String, key: String, top: Int) {
+            column.addView(Switch(this).apply {
+                text = label
+                textSize = 16f
+                isChecked = prefs.getBoolean(key, true)
+                setOnCheckedChangeListener { _, on ->
+                    prefs.edit().putBoolean(key, on).apply()
+                    IosGuestHost.applyGuestSettings()
+                }
+            }, row(top))
+        }
+        toggle("Guest network access", "guestNetwork", 0)
+        toggle("Bluetooth", "fakeBluetooth", 16)
+        toggle("Cellular data (3G)", "fakeCellular", 16)
+        toggle("Window server rendering", "uikitWindowServer", 16)
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
 

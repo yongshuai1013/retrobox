@@ -93,6 +93,39 @@ public abstract class IosGuestHost extends Activity {
     protected abstract void onCreateAndroidGuest(Bundle state);
     protected abstract void onActivityResultAndroidGuest(int request, int result, Intent data);
 
+    /** Whether the iOS guest is running, for the system list card (same shape as Android guests). */
+    public static volatile boolean guestRunning;
+    private static volatile IosGuestHost activeInstance;
+
+    /** Power off from the system list: close the guest and its window. */
+    public static void stopGuest() {
+        IosGuestHost host = activeInstance;
+        guestRunning = false;
+        if (host == null) return;
+        host.worker.post(host::closeGuest);
+        host.runOnUiThread(() -> {
+            host.running = false;
+            host.booting = false;
+            host.bootRevealing = false;
+            host.bootView.hideBoot();
+            host.screen.clear();
+            host.updateControls("");
+            host.finish();
+        });
+    }
+
+    /** Apply guest-settings toggles (network/radios/window server) to the running guest. */
+    public static void applyGuestSettings() {
+        IosGuestHost host = activeInstance;
+        if (host == null) return;
+        NativeRuntime.nativeSetWindowServer(
+            host.preferences.getBoolean(WINDOW_SERVER_KEY, true));
+        host.worker.post(() -> {
+            NativeRuntime.nativeSetNetwork(host.preferences.getBoolean(NETWORK_KEY, true));
+            host.applyRadios();
+        });
+    }
+
     protected final boolean iosMode() {
         return IOS_GUEST_ID.equals(getIntent().getStringExtra(EXTRA_GUEST));
     }
@@ -219,6 +252,7 @@ public abstract class IosGuestHost extends Activity {
         if (crashTest != null) {
             new Handler(getMainLooper()).postDelayed(() -> NativeRuntime.nativeCrashTest(crashTest), 10_000);
         }
+        activeInstance = this;
         firmwareDownload = new FirmwareDownload(this, preferences);
         guestThread.start();
         worker = new Handler(guestThread.getLooper());
@@ -277,11 +311,11 @@ public abstract class IosGuestHost extends Activity {
         layout.addView(createGuestKeyBar(new IosKeyActions() {
             @Override public void back() { returnHome(); }
             @Override public void home() { returnHome(); }
-            @Override public void menu() { showSettings(); }
+            @Override public void menu() { showHostMenu(); }
             @Override public void search() { openSpotlight(); }
             @Override public void power() { toggleSleep(); }
-            @Override public void hostMenu() { showSettings(); }
-            @Override public void leave() { moveTaskToBack(true); }
+            @Override public void hostMenu() { showHostMenu(); }
+            @Override public void leave() { leaveToList(); }
         }), new LinearLayout.LayoutParams(-1, dp(52)));
         setContentView(layout);
         if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
@@ -428,6 +462,28 @@ public abstract class IosGuestHost extends Activity {
         drawable.setCornerRadius(dp(radius));
         if (stroke != 0) drawable.setStroke(dp(1), stroke);
         return drawable;
+    }
+
+    /** Host menu, same shape as an Android guest's: install APP, import file, settings. */
+    private void showHostMenu() {
+        if (busy || sleeping) return;
+        screen.cancelTouch();
+        String[] items = {"\u5b89\u88dd APP", "\u532f\u5165\u6a94\u6848", "\u8a2d\u5b9a"};
+        dialogBuilder()
+            .setTitle("\u9078\u55ae")
+            .setItems(items, (dialog, which) -> {
+                if (which == 0) pickArchive(ADD_IPA);
+                else if (which == 1) new GuestFiles("/data", false);
+                else showSettings();
+            })
+            .show();
+    }
+
+    /** Leave key: back to the system list, guest stays (like an Android guest). */
+    private void leaveToList() {
+        Intent list = new Intent().setClassName(this, getPackageName() + ".MainActivity");
+        list.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        startActivity(list);
     }
 
     private void showSettings() {
@@ -834,6 +890,8 @@ public abstract class IosGuestHost extends Activity {
             return;
         }
         destroyed = true;
+        guestRunning = false;
+        if (activeInstance == this) activeInstance = null;
         main.removeCallbacks(checkDownload);
         unregisterReceiver(battery);
         worker.post(() -> {
@@ -1986,6 +2044,7 @@ public abstract class IosGuestHost extends Activity {
     private void startGuest(String title, GuestStart start) {
         busy = true;
         running = false;
+        guestRunning = false;
         booting = true;
         bootRevealing = false;
         screen.clear();
@@ -2113,6 +2172,7 @@ public abstract class IosGuestHost extends Activity {
             if (startsGuest) {
                 busy = false;
                 running = true;
+                guestRunning = true;
                 updateControls("");
                 if (booting) {
                     booting = false;
@@ -2151,6 +2211,7 @@ public abstract class IosGuestHost extends Activity {
             String message = operation + " failed. " + error.getMessage();
             if (guest) {
                 running = false;
+                guestRunning = false;
                 screen.clear();
             } else if (running) {
                 dialogBuilder().setTitle(operation).setMessage(error.getMessage())
