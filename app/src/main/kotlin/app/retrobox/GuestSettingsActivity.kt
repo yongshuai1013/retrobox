@@ -31,6 +31,9 @@ class GuestSettingsActivity : Activity() {
     private lateinit var uploadRecoveryButton: Button
     private lateinit var recoveryStatus: TextView
     private lateinit var status: TextView
+    private var iosBackupButton: Button? = null
+    private var iosRestoreButton: Button? = null
+    private var iosStatus: TextView? = null
     private var busy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -131,12 +134,85 @@ class GuestSettingsActivity : Activity() {
         toggle("Bluetooth", "fakeBluetooth", 16)
         toggle("Cellular data (3G)", "fakeCellular", 16)
         toggle("Window server rendering", "uikitWindowServer", 16)
+        column.addView(TextView(this).apply {
+            setText(R.string.backup_section)
+            textSize = 16f
+        }, row(24))
+        column.addView(note(R.string.ios_backup_note), row(4))
+        iosBackupButton = Button(this).apply {
+            setText(R.string.ios_backup_guest)
+            setOnClickListener {
+                if (IosGuestHost.guestRunning || busy) { refreshIosEnabled(); return@setOnClickListener }
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                    .format(java.util.Date())
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_TITLE, "RetroBox-iOS6-backup-$stamp.pqbackup")
+                }, REQUEST_IOS_BACKUP)
+            }
+        }
+        column.addView(iosBackupButton, row(12))
+        iosRestoreButton = Button(this).apply {
+            setText(R.string.ios_restore_guest)
+            setOnClickListener {
+                if (IosGuestHost.guestRunning || busy) { refreshIosEnabled(); return@setOnClickListener }
+                AlertDialog.Builder(this@GuestSettingsActivity)
+                    .setMessage(R.string.ios_restore_warning)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.ios_restore_guest) { _, _ ->
+                        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }, REQUEST_IOS_RESTORE)
+                    }
+                    .show()
+            }
+        }
+        column.addView(iosRestoreButton, row(8))
+        iosStatus = TextView(this).apply { textSize = 13f }
+        column.addView(iosStatus, row(8))
+        refreshIosEnabled()
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
+    }
+
+    private fun refreshIosEnabled() {
+        val enabled = !IosGuestHost.guestRunning && !busy
+        iosBackupButton?.isEnabled = enabled
+        iosRestoreButton?.isEnabled = enabled
+        val note = getString(R.string.backup_running_note)
+        if (IosGuestHost.guestRunning && !busy) iosStatus?.text = note
+        else if (!busy && iosStatus?.text == note) iosStatus?.text = ""
+    }
+
+    private fun runIosTransfer(uri: Uri, backup: Boolean) {
+        busy = true
+        refreshIosEnabled()
+        iosStatus?.text = getString(
+            if (backup) R.string.ios_backup_guest else R.string.ios_restore_guest)
+        thread(name = if (backup) "ios-backup" else "ios-restore") {
+            val message = try {
+                val summary = if (backup) IosGuestHost.exportBackup(this, uri)
+                    else IosGuestHost.importBackup(this, uri)
+                getString(if (backup) R.string.ios_backup_done else R.string.ios_restore_done,
+                    summary)
+            } catch (e: Exception) {
+                getString(if (backup) R.string.backup_failed else R.string.restore_failed,
+                    e.message ?: e.javaClass.simpleName)
+            }
+            runOnUiThread {
+                busy = false
+                iosStatus?.text = message
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                refreshIosEnabled()
+                iosStatus?.text = message
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        if (::guest.isInitialized) refreshEnabled()
+        if (::guest.isInitialized) refreshEnabled() else refreshIosEnabled()
     }
 
     private fun refreshEnabled() {
@@ -166,6 +242,8 @@ class GuestSettingsActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
+            REQUEST_IOS_BACKUP -> runIosTransfer(uri, backup = true)
+            REQUEST_IOS_RESTORE -> runIosTransfer(uri, backup = false)
             REQUEST_RECOVERY -> runUploadRecovery(uri)
             REQUEST_BACKUP -> runBackup(uri)
             REQUEST_RESTORE -> AlertDialog.Builder(this)
@@ -342,5 +420,7 @@ class GuestSettingsActivity : Activity() {
         private const val REQUEST_BACKUP = 1
         private const val REQUEST_RESTORE = 2
         private const val REQUEST_RECOVERY = 3
+        private const val REQUEST_IOS_BACKUP = 4
+        private const val REQUEST_IOS_RESTORE = 5
     }
 }

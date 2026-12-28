@@ -126,6 +126,66 @@ public abstract class IosGuestHost extends Activity {
         });
     }
 
+    /**
+     * Whole-guest backup for the guest settings page (same shape as Android
+     * guests there): one .pqbackup file with every record and imported app,
+     * no firmware. The guest must be stopped first.
+     */
+    public static String exportBackup(android.content.Context context, Uri destination)
+            throws IOException {
+        if (guestRunning) throw new IOException("guest is running");
+        File staged = File.createTempFile("portquarry-backup-", ".pqbackup", context.getCacheDir());
+        try {
+            String version = "";
+            try {
+                version = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0).versionName;
+            } catch (Exception ignored) { }
+            String summary = NativeRuntime.nativeExportAll(
+                new File(context.getFilesDir(), "ios6-data").getAbsolutePath(),
+                new File(context.getFilesDir(), "Documents").getAbsolutePath(),
+                staged.getAbsolutePath(), version == null ? "" : version);
+            try (InputStream input = new FileInputStream(staged);
+                 OutputStream output = context.getContentResolver()
+                     .openOutputStream(destination, "wt")) {
+                if (output == null) throw new IOException("Cannot write the selected file");
+                copyStream(input, output);
+            }
+            return summary;
+        } catch (IOException | RuntimeException error) {
+            // Do not leave a partial backup under a name the user may trust later.
+            try {
+                DocumentsContract.deleteDocument(context.getContentResolver(), destination);
+            } catch (Exception ignored) { }
+            throw error;
+        } finally {
+            if (staged.exists() && !staged.delete()) {
+                Log.w(TAG, "Unable to remove the temporary backup");
+            }
+        }
+    }
+
+    /** Restore counterpart of {@link #exportBackup}; replaces all records and imported apps. */
+    public static String importBackup(android.content.Context context, Uri source)
+            throws IOException {
+        if (guestRunning) throw new IOException("guest is running");
+        File staged = File.createTempFile("portquarry-import-", ".pqbackup", context.getCacheDir());
+        try {
+            try (InputStream input = context.getContentResolver().openInputStream(source);
+                 FileOutputStream output = new FileOutputStream(staged)) {
+                copyStream(input, output);
+            }
+            return NativeRuntime.nativeImportAll(
+                new File(context.getFilesDir(), "ios6-data").getAbsolutePath(),
+                new File(context.getFilesDir(), "Documents").getAbsolutePath(),
+                staged.getAbsolutePath());
+        } finally {
+            if (staged.exists() && !staged.delete()) {
+                Log.w(TAG, "Unable to remove the temporary import");
+            }
+        }
+    }
+
     protected final boolean iosMode() {
         return IOS_GUEST_ID.equals(getIntent().getStringExtra(EXTRA_GUEST));
     }
