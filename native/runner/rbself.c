@@ -747,9 +747,24 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
     *entry_out = 0;
     *phdr_out = 0;
     *phnum_out = 0;
-    if (fd < 0) return false;
+    if (fd < 0) {
+        rb_log("load %s: open failed errno=%d", host_path, errno);
+        return false;
+    }
     if (read(fd, &eh, sizeof(eh)) != (ssize_t)sizeof(eh) ||
-        memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64) {
+        memcmp(eh.e_ident, ELFMAG, SELFMAG)) {
+        rb_log("load %s: not an ELF image (errno=%d)", host_path, errno);
+        goto out;
+    }
+    if (eh.e_ident[EI_CLASS] != ELFCLASS64) {
+        /* diag8new6: 186 load failures (cameraserver, audioserver,
+         * patchoat, iptables, ...) all died silently here — rbself
+         * executes guest code natively on the arm64 host, so a
+         * 32-bit ELF cannot run at all.  Log it: the count and the
+         * class are the difference between "32-bit, give up" and a
+         * loader bug. */
+        rb_log("load %s: ELF class %d type %u — 32-bit guest binary, cannot run under rbself",
+               host_path, eh.e_ident[EI_CLASS], eh.e_type);
         goto out;
     }
     ph = malloc(eh.e_phnum * sizeof(*ph));
@@ -814,15 +829,23 @@ static bool rb_load_one(const char *host_path, uintptr_t bias,
             uintptr_t hi = end < covered_lo ? end : covered_lo;
             if (mmap((void *)addr, hi - addr,
                      PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                rb_log("load %s: seg mmap %lx+%lx failed errno=%d",
+                       host_path, (unsigned long)addr,
+                       (unsigned long)(hi - addr), errno);
                 goto out;
+            }
         }
         if (end > covered_hi) {
             uintptr_t lo = addr > covered_hi ? addr : covered_hi;
             if (mmap((void *)lo, end - lo,
                      PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                rb_log("load %s: seg mmap %lx+%lx failed errno=%d",
+                       host_path, (unsigned long)lo,
+                       (unsigned long)(end - lo), errno);
                 goto out;
+            }
         }
         if (addr < covered_lo) covered_lo = addr;
         if (end > covered_hi) covered_hi = end;
@@ -5141,6 +5164,19 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 rb_log("mmap: exact low addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %lx",
                        (unsigned long)addr, len, (unsigned long)prot,
                        (unsigned long)flags, fd, (unsigned long)p);
+            } else {
+                /* Diag (zygote boot image reserve): log every refusal
+                 * so the next capture shows WHICH fixed address ART
+                 * wanted and why it fell back to relocation.  NOREPLACE
+                 * fails with -EEXIST when the host process already has
+                 * that range (its own boot image/heap live low too). */
+                static int refused;
+                if (refused < 300) {
+                    refused++;
+                    rb_log("mmap: exact-low refused addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %ld",
+                           (unsigned long)addr, len, (unsigned long)prot,
+                           (unsigned long)flags, fd, (long)p);
+                }
             }
         }
         if (exact_low) {
@@ -5166,6 +5202,15 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = rb_arena_mmap_raw(len, prot,
                                     flags & ~(MAP_FIXED | MAP_FIXED_NOREPLACE),
                                     fd, off);
+            if (addr >= 0x10000 && addr < GUEST_BASE) {
+                static int slid;
+                if (slid < 300) {
+                    slid++;
+                    rb_log("mmap: hint slid addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %lx",
+                           (unsigned long)addr, len, (unsigned long)prot,
+                           (unsigned long)flags, fd, (unsigned long)res);
+                }
+            }
         } else if (addr && !(addr >= RB_EXEC_LO && addr < RB_EXEC_HI)) {
             /* Explicit hint outside the window: let the kernel
              * choose, as it would natively.  If the result lands
@@ -5181,6 +5226,18 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             void *p = (void *)HOST_CALL(__NR_mmap, r[0], r[1], r[2],
                                         r[3], r[4], r[5]);
             res = (long)p;
+            if ((uintptr_t)p != addr && addr >= 0x10000 && addr < GUEST_BASE) {
+                /* ART checks result == hint for its fixed reservations
+                 * (boot image / heap spaces); a miss here is what turns
+                 * into base-offset-delta and the patchoat detour. */
+                static int missed;
+                if (missed < 300) {
+                    missed++;
+                    rb_log("mmap: hint missed addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %lx",
+                           (unsigned long)addr, len, (unsigned long)prot,
+                           (unsigned long)flags, fd, (unsigned long)p);
+                }
+            }
             if ((uintptr_t)p >= ARENA_START && (uintptr_t)p < ARENA_END) {
                 uintptr_t end = (uintptr_t)p +
                                 ((len + 0xfff) & ~(uintptr_t)0xfff);
