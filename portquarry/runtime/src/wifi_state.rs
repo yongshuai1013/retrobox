@@ -133,3 +133,39 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"guest");
     }
 }
+
+/// Seeds the Bluetooth preferences with the controller powered on, matching the
+/// fake Bluetooth toggle's default. A guest's own preferences are left as they are.
+pub(crate) fn seed_bluetooth(volume: &Path) -> io::Result<()> {
+    let directory = volume.join("preferences");
+    match std::fs::create_dir(&directory) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !directory.symlink_metadata()?.is_dir() {
+                return Ok(());
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("com.apple.Bluetooth.plist"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let preferences: plist::Dictionary = [
+        ("ControllerPowerState".to_owned(), plist::Value::Integer(1.into())),
+        ("DiscoverableState".to_owned(), plist::Value::Integer(1.into())),
+    ]
+    .into_iter()
+    .collect();
+    let mut bytes = Vec::new();
+    plist::Value::Dictionary(preferences)
+        .to_writer_binary(&mut bytes)
+        .expect("a plist in memory");
+    file.write_all(&bytes)
+}

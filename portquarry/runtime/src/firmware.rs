@@ -31,6 +31,11 @@ pub struct Firmware {
     /// Whether the host lets the guest use its network. The host can change it while the guest
     /// runs; every process of a session shares it.
     network: Rc<Cell<bool>>,
+    /// Fake radios (RetroBox): Bluetooth and cellular toggles, on by default.
+    /// Cellular is a second bearer: guest traffic flows while either Wi-Fi
+    /// (guest switch) or cellular is on, under the host network master switch.
+    bluetooth: Rc<Cell<bool>>,
+    cellular: Rc<Cell<bool>>,
     pub(crate) wifi: Rc<crate::wifi_state::WifiState>,
     pub(crate) brightness: Rc<crate::brightness::Brightness>,
     pub(crate) wall_clock: Rc<crate::wall_clock::WallClock>,
@@ -159,6 +164,8 @@ impl Firmware {
             launch_observer: None,
             verified_window_server_cache: Rc::default(),
             network: Rc::default(),
+            bluetooth: Rc::new(Cell::new(true)),
+            cellular: Rc::new(Cell::new(true)),
             wifi: Rc::default(),
             brightness: Rc::default(),
             wall_clock: Rc::default(),
@@ -250,7 +257,16 @@ impl Firmware {
     }
 
     pub(crate) fn network_online(&self) -> bool {
-        self.network_enabled() && self.wifi.powered(true)
+        self.network_enabled() && (self.wifi.powered(true) || self.cellular.get())
+    }
+
+    pub fn set_radios(&self, bluetooth: bool, cellular: bool) {
+        self.bluetooth.set(bluetooth);
+        self.cellular.set(cellular);
+    }
+
+    pub(crate) fn radios(&self) -> (bool, bool) {
+        (self.bluetooth.get(), self.cellular.get())
     }
 
     /// Seeds a new device data directory from the firmware, or reopens a previously created one.
@@ -327,6 +343,7 @@ impl Firmware {
         }
         let wifi = crate::wifi_state::WifiState::mount(&volume)?;
         crate::wifi_state::seed_network_service(&volume)?;
+        crate::wifi_state::seed_bluetooth(&volume)?;
         let brightness = crate::brightness::Brightness::mount(&volume)?;
         let wall_clock = crate::wall_clock::WallClock::mount(&volume)?;
         let applications = crate::app_homes::ApplicationHomes::open(&volume)?;

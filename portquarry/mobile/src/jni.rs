@@ -773,6 +773,20 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeSetNetwork(
 }
 
 #[no_mangle]
+extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeSetRadios(
+    _: JNIEnv,
+    _: JClass,
+    bluetooth: jboolean,
+    cellular: jboolean,
+) {
+    SESSION.with(|session| {
+        if let Some(guest) = session.borrow_mut().as_mut() {
+            guest.set_radios(bluetooth != 0, cellular != 0);
+        }
+    });
+}
+
+#[no_mangle]
 extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeBlockedNetworkAttempts(
     _: JNIEnv,
     _: JClass,

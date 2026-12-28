@@ -11,9 +11,17 @@ package 名保留是因為 JNI 符號綁它），裝好後客體清單多一張�
 - vendor 範圍：`cpu/`、`runtime/`、`mobile/` 的 Cargo 檔與 `src/`（＋ runtime 測試
   fixtures）、`android/src` 宿主 Java、`android/build-openal.sh`、`LICENSE`、
   `THIRD-PARTY-NOTICES.txt`。iOS 宿主、網站、範例與測試未帶入。
-- 本地修改只有一格：`MainActivity.copyBuzzBee()` 讓 BuzzBee.ipa 變成可選
+- 本地修改：`MainActivity.copyBuzzBee()` 讓 BuzzBee.ipa 變成可選
   （它要用 Apple 的 ld 建，Linux CI 建不出來；沒有它 iOS 6 主畫面照常，
-  只是少一支內建遊戲）。其餘與上游逐檔一致，方便日後同步。
+  只是少一支內建遊戲）；匯入 `.ipsw` 的 intent 接線；三格假形狀（下）。
+  其餘與上游逐檔一致，方便日後同步。
+- 三格假形狀（同 Android 客體哲學，假形狀夠用、不做真掃描真配對）：
+  Wi-Fi 假 AP 名稱 `RetroBox`、客體網路預設開、客體 Wi-Fi 開關閘網路；
+  藍牙假開關（宿主設定，預設開，狀態列圖標＋種 `com.apple.Bluetooth.plist`
+  ControllerPowerState；客體設定頁的藍牙 daemon 協定未接、真配對不做）；
+  行動網路假狀態（宿主設定 Cellular data 開關，預設開，狀態列 RetroBox
+  電信商＋滿格，Wi-Fi 關時顯示 3G 且流量走宿主網路；Wi-Fi 與行動都關
+  或宿主總開關關，客體網路即斷）。
 - 建置：CI 的 `portquarry/build-android.sh` 用 Rust `aarch64-linux-android`
   建 `libportquarry_mobile.so`，OpenAL Soft 由上游腳本建 `libopenal.so`
   （原始碼 tar 與 notices 進 APK assets，LGPL 要求）。

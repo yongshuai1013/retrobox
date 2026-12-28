@@ -135,7 +135,14 @@ impl Mach {
     fn publish_status_bar(&mut self, port: u32, memory: &mut Memory, vm: &mut Vm) -> bool {
         let wall = self.wall_clock.now();
         let clock = clock_text(&self.clock, wall.as_secs());
-        let record = record(self.wide_context, &clock, self.battery, self.wifi_online());
+        let record = record(
+            self.wide_context,
+            &clock,
+            self.battery,
+            self.wifi_online(),
+            self.wifi.bluetooth,
+            self.wifi.cellular,
+        );
         let length = record.len() as u32;
         let Ok(address) = vm.allocate(memory, length, 3) else {
             return false;
@@ -192,8 +199,22 @@ const DATA_NETWORK_ITEM: usize = 5;
 /// The data network type for Wi-Fi, and the most Wi-Fi bars.
 const WIFI_NETWORK: u32 = 5;
 const WIFI_BARS: u32 = 3;
+/// Fake cellular: signal bars item, carrier item, Bluetooth item (iOS 6 order),
+/// the 3G data-network type, and the carrier name shown.
+const SIGNAL_ITEM: usize = 3;
+const CARRIER_ITEM: usize = 4;
+const BLUETOOTH_ITEM: usize = 9;
+const CELLULAR_NETWORK: u32 = 3;
+const CARRIER: &[u8] = b"RetroBox";
 
-fn record(wide: bool, clock: &[u8], battery: HostBattery, wifi: bool) -> Vec<u8> {
+fn record(
+    wide: bool,
+    clock: &[u8],
+    battery: HostBattery,
+    wifi: bool,
+    bluetooth: bool,
+    cellular: bool,
+) -> Vec<u8> {
     let (size, clock_offset, battery_offset) = if wide {
         (1964, 0x18, 0x600)
     } else {
@@ -207,11 +228,26 @@ fn record(wide: bool, clock: &[u8], battery: HostBattery, wifi: bool) -> Vec<u8>
     }
     data[6] = 1;
     data[BATTERY_PERCENT_ITEM] = 1;
-    if wifi {
+    if cellular {
+        // Fake cellular shape: full bars and the RetroBox carrier, like the
+        // Android guests' test SIM. Fields follow the clock string:
+        // gsmSignalStrengthRaw, gsmSignalStrengthBars, serviceString[100].
+        data[SIGNAL_ITEM] = 1;
+        data[CARRIER_ITEM] = 1;
+        let bars = clock_offset + CLOCK_LENGTH + 4;
+        data[bars..bars + 4].copy_from_slice(&5u32.to_le_bytes());
+        data[bars + 4..bars + 4 + CARRIER.len()].copy_from_slice(CARRIER);
+    }
+    if bluetooth {
+        data[BLUETOOTH_ITEM] = 1;
+    }
+    if wifi || cellular {
         // The Wi-Fi signal's bars and the data network type come right before the battery.
+        // Without Wi-Fi the fake cellular bearer shows as 3G.
         data[DATA_NETWORK_ITEM] = 1;
-        data[battery_offset - 8..battery_offset - 4].copy_from_slice(&WIFI_BARS.to_le_bytes());
-        data[battery_offset - 4..battery_offset].copy_from_slice(&WIFI_NETWORK.to_le_bytes());
+        let (bars, network) = if wifi { (WIFI_BARS, WIFI_NETWORK) } else { (0, CELLULAR_NETWORK) };
+        data[battery_offset - 8..battery_offset - 4].copy_from_slice(&bars.to_le_bytes());
+        data[battery_offset - 4..battery_offset].copy_from_slice(&network.to_le_bytes());
     }
     // The capacity, the state (unplugged, charging or charged) and the percentage shown beside it.
     let state = match battery.state {
@@ -245,7 +281,7 @@ mod tests {
         assert_eq!(clock, "下午1:52".as_bytes());
         // Until SpringBoard's own minute timer posts the next minute.
         assert_eq!(clock_text(&app.clock, now + 60), clock);
-        let record = record(false, &clock, HostBattery::default(), false);
+        let record = record(false, &clock, HostBattery::default(), false, false, false);
         assert_eq!(&record[0x17..0x17 + 11], "下午1:52\0".as_bytes());
     }
 
