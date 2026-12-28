@@ -4951,7 +4951,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
              * host PIE/libs are high), and munmap outside the
              * arena is verbatim passthrough, so the result stays
              * consistent afterwards. */
-            void *p = (void *)HOST_CALL(__NR_mmap, (void *)addr, len, prot,
+            void *p = (void *)HOST_CALL(__NR_mmap, (long)addr, len, prot,
                                         (flags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE,
                                         fd, off);
             if ((uintptr_t)p == addr) {
