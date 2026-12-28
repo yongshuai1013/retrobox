@@ -5241,7 +5241,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
                 if (req == 0x41007701UL) {   /* diag: the name identifies the MemMap owner */
                     static int ashmem_name_left = 400;
                     if (ashmem_name_left > 0 && r[2]) {
-                        char nm[64];
+                        char nm[64] = { 0 };
                         long pn = rb_peek((uintptr_t)r[2], nm, sizeof(nm) - 1);
                         if (pn > 0) {
                             nm[pn] = 0;
@@ -7049,6 +7049,50 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         break;
     }
 #endif
+#if defined(__NR_tgkill) || defined(__NR_kill)
+#ifdef __NR_kill
+    case __NR_kill:
+#endif
+#ifdef __NR_tgkill
+    case __NR_tgkill:
+#endif
+        /* diag8new17: zygote main thread aborts (guest SIGABRT)
+         * right after the libEGL "couldn't find an OpenGL ES
+         * implementation" preload step, and the abort message never
+         * reaches init.out (ART's handler dies with signal 11 while
+         * dumping).  bionic abort() raises via tgkill; trap kill/
+         * tgkill and log SIGABRT senders with pc/lr + a stack word
+         * scan so the LogMessage/check caller in libart is named.
+         * Everything passes through untouched. */
+        if (nr == __NR_kill ? (r[1] == 6) : (r[2] == 6)) {
+            static int abort_log_left = 64;
+            if (abort_log_left > 0) {
+                uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+                uintptr_t off;
+                int shown = 0;
+                abort_log_left--;
+                rb_log("guest abort via %s pid=%ld tid=%ld sig=%ld pc=%lx lr=%lx sp=%lx",
+                       nr == __NR_kill ? "kill" : "tgkill",
+                       HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0),
+                       HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0),
+                       nr == __NR_kill ? r[1] : r[2],
+                       (unsigned long)uc->uc_mcontext.pc,
+                       (unsigned long)r[30], (unsigned long)sp);
+                for (off = 0; off < 0x800 && shown < 12; off += 8) {
+                    uintptr_t w;
+                    if (rb_peek(sp + off, &w, sizeof(w)) != (long)sizeof(w)) break;
+                    if ((w >= GUEST_BASE && w < GUEST_END) ||
+                        (w >= RB_EXEC_LO && w < RB_EXEC_HI)) {
+                        rb_log("guest abort stack sp+%lx=%lx",
+                               (unsigned long)off, (unsigned long)w);
+                        shown++;
+                    }
+                }
+            }
+        }
+        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+        break;
+#endif
 #if defined(__NR_exit) || defined(__NR_exit_group)
 #ifdef __NR_exit
     case __NR_exit:
@@ -7623,6 +7667,12 @@ static const int rb_trapped[] = {
 #endif
 #ifdef __NR_madvise
     __NR_madvise,
+#endif
+#ifdef __NR_kill
+    __NR_kill,
+#endif
+#ifdef __NR_tgkill
+    __NR_tgkill,
 #endif
 };
 

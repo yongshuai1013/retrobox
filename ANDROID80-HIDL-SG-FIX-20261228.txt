@@ -518,3 +518,37 @@ SystemServer). Residual: other destructive ops over the
 live guest stack during a trap (munmap dontneed path,
 mprotect of the top page) have the same sigframe-exposure
 shape; watch for pc=0 faults not preceded by madvise.
+
+ROUND 15 (diag8new17, 20261228-1905 — madvise fix 052f423 verified)
+-------------------------------------------------------------------
+The MADV_DONTNEED clamp works: "covers trap frame" x19, and in
+all four zygote attempts the daemon threads now SURVIVE
+Thread::Init and get named (FinalizerDaemon,
+FinalizerWatcher, HeapTaskDaemon, ReferenceQueueDaemon) —
+Daemons.start completes. Zygote gets much further:
+START ZygoteInit, boot_zygote_init, preloads 114+41
+resources, libEGL logs "couldn't find an OpenGL ES
+implementation" — then the MAIN thread aborts: logdw shows
+"Fatal signal 6 (SIGABRT), code -6 in tid <main>", and the
+process dies by signal 11 (ART's own signal handler faults
+while dumping, so no tombstone and the abort message never
+reaches init.out; the logdw fragments contain only the
+"Fatal signal 6" record). Attempts 18323/18522/18914 die
+identically at the same point.
+
+Attempt 18776 died differently: a HOST-pc fault inside the
+trap handler on the main thread during an ashmem SET_NAME
+ioctl (ring entry res=deadbeef, si_addr=0x84 in host libc).
+3 of 4 attempts pass the same code path, so this looks
+racy; the name buffer is now zero-initialised as cheap
+hardening. Single-write fault dumps work (that fault's
+section is clean; one early double-fault spool still
+splices above PIPE_BUF).
+
+This commit (diagnostic): trap kill/tgkill and log SIGABRT
+senders (pc/lr + guest-stack code scan, cap 64) before
+passing through — bionic abort() raises via tgkill, so the
+next capture names the CHECK/LOG caller that aborts zygote
+right after the libEGL preload step. Noise unchanged: netd
+(librbself.so) periodic SIGABRT "netlink_manager.Start()"
+and mediaextractor minijail tombstones.
