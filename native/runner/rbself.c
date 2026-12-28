@@ -4087,7 +4087,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         }
         if (ag && !strcmp(ag, "/dev/ashmem")) {
             fd = (int)HOST_CALL(__NR_memfd_create, (long)"ashmem",
-                                2 /* MFD_ALLOW_SEALING */, 0, 0, 0);
+                                2 /* MFD_ALLOW_SEALING */, 0, 0, 0, 0);
             if (fd >= 0 && fd < 4096) rb_fd_kind[fd] = FD_ASHMEM;
             if (fd >= 0 && rb_ashmem_watch_left > 0) {
                 rb_ashmem_watch_left--;
