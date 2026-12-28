@@ -178,6 +178,35 @@ enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, F
 static int rb_fd_peer[4096]; /* sink peer fd+1, 0=none */
 static unsigned char rb_fd_kind[4096];
 static int rb_ashmem_watch_left = 100;  /* diag: cap ashmem watch logs */
+/* libcutils __ashmem_open() fstat()s the fresh fd and requires a char
+ * device with nonzero rdev, else it synthesizes ENOTTY and never
+ * issues an ioctl (8.0 diag8new2: 700 opens hit our handler, 0 ioctls,
+ * 2075 create_region failures).  Our /dev/ashmem is a memfd (S_IFREG);
+ * present the char-device fiction in every stat flavor.  The rdev must
+ * be identical across all ashmem fds (__ashmem_is_ashmem compares). */
+#define RB_ASHMEM_RDEV_MAJOR 10
+#define RB_ASHMEM_RDEV_MINOR 59
+static void rb_ashmem_stat_force(struct stat *st)
+{
+    st->st_mode = (st->st_mode & ~S_IFMT) | S_IFCHR;
+    st->st_rdev = ((dev_t)RB_ASHMEM_RDEV_MAJOR << 20) | RB_ASHMEM_RDEV_MINOR;
+}
+static void rb_ashmem_stat_fix(int fd, struct stat *st)
+{
+    if (fd >= 0 && fd < 4096 && rb_fd_kind[fd] == FD_ASHMEM)
+        rb_ashmem_stat_force(st);
+}
+static int rb_fd_from_proc_fd_path(const char *ag)
+{
+    const char *s;
+    char *e;
+    long v;
+    if (!ag || strncmp(ag, "/proc/self/fd/", 14)) return -1;
+    s = ag + 14;
+    v = strtol(s, &e, 10);
+    if (e == s || *e) return -1;
+    return (int)v;
+}
 /* /proc/self/attr/<name> write sinks: which attribute a memfd opened for
  * writing must be committed to on close (see rb_attr_apply). */
 static unsigned char rb_fd_attr[4096];
@@ -4306,6 +4335,14 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             struct stat *st = (struct stat *)(uintptr_t)r[2];
             if (!(r[3] & AT_SYMLINK_NOFOLLOW))
                 rb_fix_owner(&st->st_uid, &st->st_gid, host, -1);
+            if (ag && !strcmp(ag, "/dev/ashmem")) {
+                rb_ashmem_stat_force(st);
+            } else {
+                int afd = (!r[1] ||
+                           ((const char *)(uintptr_t)r[1])[0] == 0)
+                          ? (int)r[0] : rb_fd_from_proc_fd_path(ag);
+                rb_ashmem_stat_fix(afd, st);
+            }
         }
         break;
     }
@@ -4376,6 +4413,27 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             rb_fix_owner(&u, &g, host, -1);
             *(uid_t *)(sx + 20) = u;
             *(gid_t *)(sx + 24) = g;
+        }
+        if (res == 0) {
+            int is_ash = 0;
+            if (ag && !strcmp(ag, "/dev/ashmem"))
+                is_ash = 1;
+            else {
+                int afd = (!r[1] ||
+                           ((const char *)(uintptr_t)r[1])[0] == 0)
+                          ? (int)r[0] : rb_fd_from_proc_fd_path(ag);
+                is_ash = (afd >= 0 && afd < 4096 &&
+                          rb_fd_kind[afd] == FD_ASHMEM);
+            }
+            if (is_ash) {
+                /* statx: mode@28 (u16), rdev_major@128, rdev_minor@132 */
+                unsigned char *sx = (unsigned char *)(uintptr_t)r[4];
+                *(unsigned short *)(sx + 28) =
+                    (*(unsigned short *)(sx + 28) &
+                     ~(unsigned short)S_IFMT) | S_IFCHR;
+                *(unsigned int *)(sx + 128) = RB_ASHMEM_RDEV_MAJOR;
+                *(unsigned int *)(sx + 132) = RB_ASHMEM_RDEV_MINOR;
+            }
         }
         break;
     }
@@ -5478,6 +5536,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
         if (res == 0) {
             struct stat *st = (struct stat *)(uintptr_t)r[1];
             rb_fix_owner(&st->st_uid, &st->st_gid, NULL, (int)r[0]);
+            rb_ashmem_stat_fix((int)r[0], st);
             if (r[0] >= 0 && r[0] < 4096 && rb_fd_kind[r[0]] == FD_PROPS)
                 rb_log("props: fstat fd=%ld size=%lld mode=%o", r[0],
                        (long long)st->st_size, (unsigned)st->st_mode);

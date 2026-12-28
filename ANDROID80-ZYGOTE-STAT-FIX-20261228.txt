@@ -78,3 +78,35 @@ stat 沒做，落到 guest tree 路徑（tree/proc/self/stat 不存在）→ ENO
    - "couldn't open /proc" / "couldn't parse" / "Stack not found in /proc/self/maps"
    - zygote64 的 Fatal signal 前最後一筆 logdw
    - shim.log 是否開始出現 SystemServer / surfaceflinger 註冊
+
+第二輪（diag8new2）
+------------------
+上一版 patch 已在裝置上驗證：/proc/self/stat ENOENT 歸零、diag watch
+確認 /dev/ashmem open 有進 handler（700 筆），但 ioctl 仍是 0 筆、
+create_region 仍 2075 次失敗，zygote 改死於 SIGSEGV addr 0x0。
+
+讀 Android 8.0 libcutils/ashmem-dev.c 才找到真兇：
+
+  static int __ashmem_open_locked() {
+    int fd = open("/dev/ashmem", O_RDWR);
+    ...
+    ret = fstat(fd, &st);
+    if (!S_ISCHR(st.st_mode) || !st.st_rdev) {
+      close(fd); errno = ENOTTY; return -1;   // ← 合成 ENOTTY
+    }
+  }
+
+我們的 /dev/ashmem 回的是 memfd（S_IFREG），fstat 驗證不過，libcutils
+直接合成 ENOTTY 回傳，ioctl 從未被呼叫——這就是六個月來 ENOTTY 之謎
+（ioctl trap 其實一直正常，binder 也一直走同一條 case）。
+
+修復：stat 呈現層修正。fstat / newfstatat / statx 三種口味，只要是
+ashmem fd（或路徑 /dev/ashmem、/proc/self/fd/<n> 指向 ashmem fd），
+回傳時改成 S_IFCHR + rdev 10:59（全程序一致，__ashmem_is_ashmem 會
+比對 rdev 相等）。之後 libcutils 驗證通過 → SET_NAME/SET_SIZE ioctl
+被吸收 → create_region 成功，zygote 不再走 anonymous fallback，
+allocator/gralloc 的 ashmem 也一併恢復。
+
+若 zygote 仍 segv：新 diag 看 Fatal 前最後 logdw（不再有 ENOTTY 噪音）、
+mmap 是否有 "Failed to mmap at expected address"、以及
+"(diag watch)" ioctl 是否出現。
