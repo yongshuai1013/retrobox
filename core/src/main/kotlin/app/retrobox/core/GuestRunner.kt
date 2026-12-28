@@ -314,9 +314,18 @@ class GuestRunner(
 
     /** 即時安裝：叫客體自己的 pm install -r，結果照 pm 輸出判
      *  （Success／Failure [INSTALL_FAILED_...]），不用重啟客體。
-     *  [guestPath] 是客體路徑（如 /data/local/tmp/rb-install.apk）。 */
+     *  [guestPath] 是客體路徑（如 /data/local/tmp/rb-install.apk）。
+     *  讀到 Success／Failure 行即算完成、不等 pm 自行退出：
+     *  2.3 的 pm 收到 IPackageInstallObserver 回呼、印出 Success
+     *  後主執行緒沒被喚醒退出（diag 1924：客體 1 秒裝完 ReteGet，
+     *  宿主等滿 90 秒逾時誤報安裝失敗）。 */
     fun installApk(guestPath: String, onLine: ((String) -> Unit)? = null): GuestCommandResult =
-        runGuestCommand(listOf("/system/bin/sh", "/system/bin/pm", "install", "-r", guestPath), 90, onLine)
+        runGuestCommand(
+            listOf("/system/bin/sh", "/system/bin/pm", "install", "-r", guestPath), 90, onLine,
+        ) { line ->
+            val t = line.trim()
+            t == "Success" || t.startsWith("Failure [")
+        }
 
     /**
      * 在執行中的客體裡跑一支命令：同環境（GUEST_BINDER 等）新起一個
@@ -328,6 +337,7 @@ class GuestRunner(
     private fun runGuestCommand(
         argv: List<String>, timeoutSec: Int,
         onLine: ((String) -> Unit)? = null,
+        doneWhen: ((String) -> Boolean)? = null,
     ): GuestCommandResult {
         synchronized(commandLock) {
             if (stopping || config.recoveryMode || !running)
@@ -363,6 +373,7 @@ class GuestRunner(
             p.outputStream.close()
             val out = StringBuilder()
             val t0 = System.currentTimeMillis()
+            @Volatile var doneLine: String? = null
             val reader = thread(name = "guest-command", isDaemon = true) {
                 runCatching {
                     p.inputStream.bufferedReader().forEachLine { line ->
@@ -371,20 +382,31 @@ class GuestRunner(
                             File(paths.run, "pm-install.log").appendText(
                                 "[+${(System.currentTimeMillis() - t0) / 1000}s] $line\n")
                         }
+                        if (doneLine == null && doneWhen?.invoke(line) == true) doneLine = line
                         onLine?.invoke(line)
                     }
                 }
             }
             val deadline = System.currentTimeMillis() + timeoutSec * 1000L
-            while (alive(p) && System.currentTimeMillis() < deadline) Thread.sleep(100)
-            if (alive(p)) {
+            while (alive(p) && doneLine == null && System.currentTimeMillis() < deadline)
+                Thread.sleep(100)
+            if (alive(p) && doneLine == null) {
                 p.destroy()
                 reader.join(2000)
                 logCommand(argv, "timeout", out.toString())
                 throw IOException("客體命令逾時（${timeoutSec} 秒）：${out.toString().trim().takeLast(200)}")
             }
+            // 已讀到完成行但行程還活著（2.3 pm 不自行退出）：
+            // 給短寬限讓它自己收尾，逾時就收掉，成敗照完成行判。
+            val graceDeadline = System.currentTimeMillis() + 2000
+            while (alive(p) && System.currentTimeMillis() < graceDeadline) Thread.sleep(100)
+            val killedAfterDone = alive(p)
+            if (killedAfterDone) p.destroy()
             reader.join(2000)
-            val result = GuestCommandResult(p.exitValue(), out.toString())
+            val exitCode = if (killedAfterDone) {
+                if (doneLine?.trim() == "Success") 0 else 1
+            } else p.exitValue()
+            val result = GuestCommandResult(exitCode, out.toString())
             logCommand(argv, result.exitCode.toString(), result.output)
             return result
         }
