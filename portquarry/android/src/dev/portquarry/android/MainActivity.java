@@ -21,7 +21,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -43,8 +42,6 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageButton;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -97,8 +94,6 @@ public final class MainActivity extends Activity {
     private int ICON_RIPPLE;
     private int ICON;
     private int WARNING;
-    private static final int TOP_BEZEL = 48;
-    private static final int BOTTOM_BEZEL = 70;
     private static final long FRAME_INTERVAL_NS = 1_000_000_000L / 60;
     // "adb shell setprop log.tag.PortQuarryTouch VERBOSE" logs touches and changed frames from the next resume.
     private static final String TOUCH_TAG = "PortQuarryTouch";
@@ -136,7 +131,7 @@ public final class MainActivity extends Activity {
     private BootView bootView;
     /** The logo replaces the placeholder while the VM starts. */
     private boolean booting;
-    /** The logo is growing and fading into the first frame. */
+    /** The boot logo is fading into the first frame. */
     private boolean bootRevealing;
     private LinearLayout placeholder;
     private TextView placeholderTitle;
@@ -145,8 +140,10 @@ public final class MainActivity extends Activity {
     private LinearLayout firmwareChoices;
     private Button cancelDownload;
     private ProgressBar progress;
-    private ImageButton homeButton;
-    private ImageButton settingsButton;
+    private TextView homeButton;
+    private TextView settingsButton;
+    private View sleepCover;
+    private boolean sleeping;
     private boolean foreground;
     private boolean guestOpen;
     /** Worker thread. The blocked network attempts seen so far, and whether the user was told, once per launch. */
@@ -204,79 +201,124 @@ public final class MainActivity extends Activity {
         else if (firmwareRoot() != null) openHome();
     }
 
-    /** Builds the phone and display for the current palette. Also used after changing the appearance. */
+    /**
+     * Builds the guest screen in the same shape as an Android guest in
+     * RetroBox: the display fills the screen on black, with the chin key
+     * bar underneath. No phone frame, no gear, no round Home button.
+     * Also used after changing the appearance.
+     */
     private void buildMainLayout() {
-        FrameLayout layout = new FrameLayout(this);
-        layout.setBackgroundColor(BACKGROUND);
-        layout.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setBackgroundColor(Color.BLACK);
         if (Build.VERSION.SDK_INT >= 30) {
             layout.setOnApplyWindowInsetsListener((view, windowInsets) -> {
                 android.graphics.Insets bars = windowInsets.getInsets(WindowInsets.Type.systemBars()
                     | WindowInsets.Type.displayCutout());
-                view.setPadding(dp(10) + bars.left, dp(8) + bars.top,
-                    dp(10) + bars.right, dp(8) + bars.bottom);
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return windowInsets;
             });
         } else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         }
-        layout.addView(makePhone(), new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackgroundColor(Color.BLACK);
+        screen = new ScreenView();
+        stage.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+        stage.addView(makePlaceholder(), new FrameLayout.LayoutParams(-1, -1));
+        bootView = new BootView(this);
+        stage.addView(bootView, new FrameLayout.LayoutParams(-1, -1));
+        sleepCover = new View(this);
+        sleepCover.setBackgroundColor(Color.BLACK);
+        sleepCover.setVisibility(View.GONE);
+        stage.addView(sleepCover, new FrameLayout.LayoutParams(-1, -1));
+        layout.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        layout.addView(keyBar(), new LinearLayout.LayoutParams(-1, dp(52)));
         setContentView(layout);
         if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
             getWindow().getInsetsController().hide(WindowInsets.Type.statusBars());
         }
     }
 
-    private LinearLayout makePhone() {
-        LinearLayout phone = new PhoneLayout();
-        phone.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable rim = darkAppearance
-            ? gradient(GradientDrawable.Orientation.TL_BR, 25, 0xffcbd0d8, 0xff4c5059, 0xff8e959e)
-            : gradient(GradientDrawable.Orientation.TL_BR, 25, 0xfff7f8fa, 0xff989ea9, 0xffd7dbe2);
-        GradientDrawable glass = darkAppearance
-            ? gradient(GradientDrawable.Orientation.TOP_BOTTOM, 23, 0xff222329, 0xff090a0d, 0xff16171b)
-            : gradient(GradientDrawable.Orientation.TOP_BOTTOM, 23, 0xfffbfcfd, 0xffe0e2e8, 0xfff4f5f7);
-        LayerDrawable shell = new LayerDrawable(new Drawable[] {rim, glass});
-        shell.setLayerInset(1, dp(2), dp(2), dp(2), dp(2));
-        phone.setBackground(shell);
-        phone.setPadding(dp(11), dp(3), dp(11), dp(3));
-        phone.setElevation(dp(10));
+    /**
+     * The chin key bar, same glyphs, order and shape as an Android guest:
+     * back, home, menu, search, power, then the host menu (\u22ee) left of
+     * leave (\u2715). iOS has no back/menu/search keys, so those keys do the
+     * nearest real thing: back and home return to the Home screen, menu
+     * opens the host menu, search swipes to Spotlight, power sleeps and
+     * wakes the guest screen. Leave backgrounds the task; the guest stays.
+     */
+    private LinearLayout keyBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER);
+        bar.setBackgroundColor(Color.BLACK);
+        chinKey(bar, "\u25c1", "Back", view -> returnHome());
+        homeButton = chinKey(bar, "\u25cb", "Home", view -> returnHome());
+        chinKey(bar, "\u2630", "Menu", view -> showSettings());
+        chinKey(bar, "\u2315", "Search", view -> openSpotlight());
+        chinKey(bar, "\u23fb", "Power", view -> toggleSleep());
+        settingsButton = chinKey(bar, "\u22ee", "Host menu", view -> showSettings());
+        chinKey(bar, "\u2715", "Leave", view -> moveTaskToBack(true));
+        return bar;
+    }
 
-        FrameLayout bezel = new FrameLayout(this);
-        View speaker = new View(this);
-        speaker.setBackground(darkAppearance
-            ? surface(0xff08090b, 3, 0xff373940) : surface(0xffd4d7de, 3, 0xffa9aeba));
-        bezel.addView(speaker, new FrameLayout.LayoutParams(dp(46), dp(5), Gravity.CENTER));
-        View camera = new View(this);
-        camera.setBackground(darkAppearance
-            ? surface(0xff202933, 4, 0xff363c46) : surface(0xff1e2732, 4, 0xffc2c7d0));
-        camera.setTranslationX(-dp(41));
-        bezel.addView(camera, new FrameLayout.LayoutParams(dp(6), dp(6), Gravity.CENTER));
-        settingsButton = iconButton("PortQuarry settings", QuarryIcon.Shape.SETTINGS, 11,
-            darkAppearance ? surface(0xff24262c, 10, 0xff34363f) : surface(0xffffffff, 10, 0xffc3c8d2),
-            ICON, view -> showSettings());
-        bezel.addView(settingsButton, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.END | Gravity.CENTER_VERTICAL));
-        phone.addView(bezel, new LinearLayout.LayoutParams(-1, dp(TOP_BEZEL)));
+    private TextView chinKey(LinearLayout bar, String label, String description,
+            View.OnClickListener click) {
+        TextView key = new TextView(this);
+        key.setText(label);
+        key.setTextSize(20);
+        key.setTextColor(Color.LTGRAY);
+        key.setGravity(Gravity.CENTER);
+        key.setContentDescription(description);
+        key.setOnTouchListener((view, event) -> {
+            view.setAlpha(event.getActionMasked() == MotionEvent.ACTION_DOWN
+                || event.getActionMasked() == MotionEvent.ACTION_MOVE ? 0.5f : 1f);
+            return false;
+        });
+        key.setOnClickListener(click);
+        bar.addView(key, new LinearLayout.LayoutParams(0, -1, 1));
+        return key;
+    }
 
-        FrameLayout stage = new FrameLayout(this);
-        stage.setBackgroundColor(SCREEN);
-        screen = new ScreenView();
-        stage.addView(screen, new FrameLayout.LayoutParams(-1, -1));
-        stage.addView(makePlaceholder(), new FrameLayout.LayoutParams(-1, -1));
-        bootView = new BootView(this);
-        stage.addView(bootView, new FrameLayout.LayoutParams(-1, -1));
-        phone.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+    /** Search key: swipe right on the guest, which opens Spotlight on the Home screen. */
+    private void openSpotlight() {
+        if (!running || busy || booting || bootRevealing || sleeping) return;
+        int finger = 90;
+        long start = SystemClock.uptimeMillis();
+        NativeRuntime.nativeTouch(finger, 1, 16f, 240f, 0);
+        for (int step = 1; step <= 6; step++) {
+            float x = 16f + step * 44f;
+            main.postDelayed(() -> NativeRuntime.nativeTouch(finger, 2, x, 240f,
+                SystemClock.uptimeMillis() - start), step * 40L);
+        }
+        main.postDelayed(() -> NativeRuntime.nativeTouch(finger, 6, 292f, 240f,
+            SystemClock.uptimeMillis() - start), 300L);
+    }
 
-        FrameLayout chin = new FrameLayout(this);
-        GradientDrawable round = darkAppearance
-            ? gradient(GradientDrawable.Orientation.TOP_BOTTOM, 28, 0xff07080a, 0xff252831)
-            : gradient(GradientDrawable.Orientation.TOP_BOTTOM, 28, 0xfffcfcfd, 0xffcfd3da);
-        round.setStroke(dp(1), darkAppearance ? 0xff474b55 : 0xffa8aeba);
-        homeButton = iconButton("Home", QuarryIcon.Shape.HOME, 15, round,
-            darkAppearance ? 0xffd1d5dd : 0xff4b505b, view -> returnHome());
-        chin.addView(homeButton, new FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER));
-        phone.addView(chin, new LinearLayout.LayoutParams(-1, dp(BOTTOM_BEZEL)));
-        return phone;
+    /** Power key: sleep covers the guest and suspends it; power again wakes it. */
+    private void toggleSleep() {
+        if (!running || busy) return;
+        sleeping = !sleeping;
+        sleepCover.setVisibility(sleeping ? View.VISIBLE : View.GONE);
+        if (sleeping) {
+            screen.cancelTouch();
+            worker.post(() -> {
+                worker.removeCallbacks(tick);
+                if (guestOpen) {
+                    NativeRuntime.nativeSetSound(false);
+                    NativeRuntime.nativeSetForeground(false);
+                }
+            });
+        } else {
+            worker.post(() -> {
+                if (guestOpen) {
+                    NativeRuntime.nativeSetForeground(true);
+                    NativeRuntime.nativeSetSound(true);
+                    scheduleFrame(0);
+                }
+            });
+        }
     }
 
     private LinearLayout makePlaceholder() {
@@ -366,28 +408,10 @@ public final class MainActivity extends Activity {
         return button;
     }
 
-    private ImageButton iconButton(String description, QuarryIcon.Shape shape, int padding,
-            Drawable background, int iconColor, View.OnClickListener click) {
-        ImageButton button = new ImageButton(this);
-        button.setContentDescription(description);
-        button.setImageDrawable(new QuarryIcon(shape, iconColor));
-        button.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(ICON_RIPPLE), background, null));
-        button.setPadding(dp(padding), dp(padding), dp(padding), dp(padding));
-        button.setOnClickListener(click);
-        return button;
-    }
-
     private QuarryIcon icon(QuarryIcon.Shape shape, int color, int size) {
         QuarryIcon icon = new QuarryIcon(shape, color);
         icon.setBounds(0, 0, dp(size), dp(size));
         return icon;
-    }
-
-    private GradientDrawable gradient(GradientDrawable.Orientation direction, int radius, int... colors) {
-        GradientDrawable drawable = new GradientDrawable(direction, colors);
-        drawable.setCornerRadius(dp(radius));
-        return drawable;
     }
 
     private GradientDrawable surface(int fill, int radius, int stroke) {
@@ -399,7 +423,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettings() {
-        if (busy) return;
+        if (busy || sleeping) return;
         screen.cancelTouch();
         boolean ready = firmwareRoot() != null;
         LinearLayout panel = new LinearLayout(this);
@@ -432,16 +456,15 @@ public final class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(panel);
         AlertDialog dialog = dialogBuilder()
-            .setTitle("PortQuarry Settings")
+            .setTitle("\u9078\u55ae")
             .setView(scroll)
             .setPositiveButton("Done", null)
             .create();
         addHeading(panel, "Appearance");
         addAction(panel, "Appearance · " + appearanceLabel(), null, view -> chooseAppearance(dialog));
         TextView appearanceDetails = text(13, MUTED, false);
-        appearanceDetails.setText("Follow System uses this device's appearance. White mode shows a white boot "
-            + "screen with the PortQuarry logo and a light Home button; Black mode shows a black boot screen with "
-            + "the PortQuarry logo.");
+        appearanceDetails.setText("Follow System uses this device's appearance for menus and dialogs. "
+            + "The guest screen and its boot screen stay black, as on the real iPhone 4.");
         panel.addView(appearanceDetails, new LinearLayout.LayoutParams(-1, -2));
         if (!ready) {
             addAction(panel, "Download iOS 6.0", null, view -> {
@@ -686,8 +709,8 @@ public final class MainActivity extends Activity {
 
     /**
      * Applies a new appearance to the running activity without recreating it: the
-     * iOS 6 process and its open apps keep running. A new palette rebuilds the phone
-     * (including the Home button) and setTheme gives later dialogs the matching style.
+     * iOS 6 process and its open apps keep running. A new palette rebuilds the
+     * layout and setTheme gives later dialogs the matching style.
      */
     private void setAppearance(String mode) {
         preferences.edit().putString(APPEARANCE_KEY, mode).apply();
@@ -704,7 +727,7 @@ public final class MainActivity extends Activity {
         if (running && !busy) screen.show(presentPixels);
         if (wasBooting) {
             booting = true;
-            bootView.showBoot(dark);
+            bootView.showBoot();
         }
         updateControls("");
     }
@@ -749,7 +772,7 @@ public final class MainActivity extends Activity {
         if (firmwareDownload.active() && (!busy || waitingForDownload)) checkFirmwareDownload();
         worker.post(() -> {
             foreground = true;
-            if (guestOpen) {
+            if (guestOpen && !sleeping) {
                 NativeRuntime.nativeSetForeground(true);
                 NativeRuntime.nativeSetSound(true);
                 scheduleFrame(0);
@@ -1047,7 +1070,7 @@ public final class MainActivity extends Activity {
     }
 
     private void returnHome() {
-        if (busy) return;
+        if (busy || sleeping) return;
         if (!running) {
             openHome();
             return;
@@ -1944,7 +1967,7 @@ public final class MainActivity extends Activity {
         booting = true;
         bootRevealing = false;
         screen.clear();
-        bootView.showBoot(darkAppearance);
+        bootView.showBoot();
         updateControls("Starting " + title + "…");
         DiagnosticLog.setState("starting " + title);
         worker.post(() -> {
@@ -2142,24 +2165,6 @@ public final class MainActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(getResources().getDisplayMetrics().density * value);
-    }
-
-    private final class PhoneLayout extends LinearLayout {
-        PhoneLayout() {
-            super(MainActivity.this);
-        }
-
-        @Override
-        protected void onMeasure(int widthSpec, int heightSpec) {
-            int horizontal = getPaddingLeft() + getPaddingRight();
-            int vertical = getPaddingTop() + getPaddingBottom() + dp(TOP_BEZEL) + dp(BOTTOM_BEZEL);
-            int width = Math.min(MeasureSpec.getSize(widthSpec), dp(460)) - horizontal;
-            int height = MeasureSpec.getSize(heightSpec) - vertical;
-            int displayWidth = Math.max(0, Math.min(width, height * GUEST_WIDTH / GUEST_HEIGHT));
-            int displayHeight = displayWidth * GUEST_HEIGHT / GUEST_WIDTH;
-            super.onMeasure(MeasureSpec.makeMeasureSpec(horizontal + displayWidth, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(vertical + displayHeight, MeasureSpec.EXACTLY));
-        }
     }
 
     private final class ScreenView extends View {
