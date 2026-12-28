@@ -114,6 +114,7 @@ pub(crate) struct Input {
     frame_paced_moves: bool,
     wake: Option<Instant>,
     home_button: Option<Option<Instant>>,
+    lock_button: Option<Option<Instant>>,
     pending_url: Option<Vec<u8>>,
     /// The latest accelerometer reading from the host, in g along the guest screen's axes.
     acceleration: Option<[f32; 3]>,
@@ -229,6 +230,16 @@ impl Input {
         }
     }
 
+    /// The lock (sleep/wake) button. SpringBoard locks on the press while
+    /// unlocked and wakes to the lock screen on the press while asleep, the
+    /// same GraphicsServices events backboardd sends it on a phone:
+    /// kGSEventLockButtonDown/Up, beside the menu button's 1000/1001.
+    pub(crate) fn press_lock(&mut self) {
+        if self.lock_button.is_none() {
+            self.lock_button = Some(None);
+        }
+    }
+
     /// One finger's touch, for hosts and checks that track a single finger.
     pub(crate) fn touch(
         &mut self,
@@ -341,13 +352,16 @@ impl Input {
             }
             self.pending_url = None;
         }
-        if let Some(release) = self.home_button {
+        // The hardware buttons SpringBoard hears about: menu (1000/1001) and
+        // lock (1010/1011), each a press, then a release 100 ms later.
+        for (button, down) in [(&mut self.home_button, 1000u32), (&mut self.lock_button, 1010)] {
+            let Some(release) = *button else { continue };
             if let Some(release_at) = release.filter(|&release_at| now < release_at) {
                 self.wake = Some(release_at);
                 return;
             }
             let mut event = [0; 52];
-            event[..4].copy_from_slice(&(1000u32 + u32::from(release.is_some())).to_le_bytes());
+            event[..4].copy_from_slice(&(down + u32::from(release.is_some())).to_le_bytes());
             event[28..36].copy_from_slice(&mach.monotonic_ticks().to_le_bytes());
             if !mach.post_input(&event) {
                 self.wake = Some(now + Duration::from_millis(2));
@@ -355,11 +369,11 @@ impl Input {
             }
             if release.is_none() {
                 let time = now + Duration::from_millis(100);
-                self.home_button = Some(Some(time));
+                *button = Some(Some(time));
                 self.wake = Some(time);
                 return;
             }
-            self.home_button = None;
+            *button = None;
         }
         while let Some(&touch) = self.pending.front() {
             if self.down_delivered && touch.phase != TouchPhase::Down {
@@ -482,6 +496,7 @@ impl Input {
     pub(crate) fn drained(&self, mach: &Mach) -> bool {
         self.pending.is_empty()
             && self.home_button.is_none()
+            && self.lock_button.is_none()
             && self.pending_url.is_none()
             && mach.input_queue_idle()
     }
@@ -502,6 +517,7 @@ impl Input {
     /// Whether the only outstanding input is the movement of a finger the guest already follows.
     pub(crate) fn only_moving(&self) -> bool {
         self.home_button.is_none()
+            && self.lock_button.is_none()
             && self.pending_url.is_none()
             && self.last_posted == Some(TouchPhase::Move)
             && self.pending.iter().all(|touch| touch.phase == TouchPhase::Move)

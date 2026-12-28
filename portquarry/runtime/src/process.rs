@@ -1013,6 +1013,12 @@ impl Process {
         self.input.press_home();
     }
 
+    /// The lock (sleep/wake) button, for SpringBoard: press while unlocked
+    /// to lock, press while asleep to wake to the lock screen.
+    pub fn press_lock_button(&mut self) {
+        self.input.press_lock();
+    }
+
     /// Carries the system-wide notifications `app` posted to this process, as notifyd would.
     pub fn hear_system_notifications(&mut self, app: &mut Self) {
         for name in app.mach.take_system_notifications() {

@@ -881,6 +881,19 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeSetForeground
     });
 }
 
+/// The lock (sleep/wake) button: locks the guest, or wakes it to the lock screen.
+#[no_mangle]
+extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativePressLockButton(
+    _: JNIEnv,
+    _: JClass,
+) {
+    SESSION.with(|session| {
+        if let Some(guest) = session.borrow_mut().as_mut() {
+            guest.press_lock_button();
+        }
+    });
+}
+
 #[no_mangle]
 extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeReleaseSuspended(_: JNIEnv, _: JClass) {
     SESSION.with(|session| {

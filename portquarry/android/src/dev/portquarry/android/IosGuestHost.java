@@ -501,7 +501,13 @@ public abstract class IosGuestHost extends Activity {
     }
 
 
-    /** Power key: sleep covers the guest and suspends it; power again wakes it. */
+    /**
+     * Power key, as on the phone: pressing it while unlocked locks the guest
+     * (SpringBoard hears the lock button and puts its lock screen up) and
+     * blanks the display; pressing it again wakes the guest to that lock
+     * screen, and sliding unlocks back to the desktop. The black cover is
+     * only the blanked display, never the lock itself.
+     */
     private void toggleSleep() {
         if (!running || busy) return;
         sleeping = !sleeping;
@@ -509,15 +515,23 @@ public abstract class IosGuestHost extends Activity {
         if (sleeping) {
             screen.cancelTouch();
             worker.post(() -> {
-                worker.removeCallbacks(tick);
                 if (guestOpen) {
+                    NativeRuntime.nativePressLockButton();
                     NativeRuntime.nativeSetSound(false);
                     NativeRuntime.nativeSetForeground(false);
+                    // Let the guest take the lock press and draw its lock
+                    // screen under the cover, then stop advancing it until
+                    // the next press wakes it.
+                    scheduleFrame(0);
+                    worker.postDelayed(() -> {
+                        if (sleeping) worker.removeCallbacks(tick);
+                    }, 800);
                 }
             });
         } else {
             worker.post(() -> {
                 if (guestOpen) {
+                    NativeRuntime.nativePressLockButton();
                     NativeRuntime.nativeSetForeground(true);
                     NativeRuntime.nativeSetSound(true);
                     scheduleFrame(0);
@@ -1390,7 +1404,12 @@ public abstract class IosGuestHost extends Activity {
     }
 
     private void returnHome() {
-        if (busy || sleeping) return;
+        if (busy) return;
+        if (sleeping) {
+            // Home wakes the phone to its lock screen, as the power key does.
+            toggleSleep();
+            return;
+        }
         if (!running) {
             openHome();
             return;

@@ -89,6 +89,8 @@ final class NativeRuntime {
     /** Any thread. Selects the original window server or bitmaps for system apps. */
     static native void nativeSetWindowServer(boolean enabled);
     static native void nativeSetForeground(boolean foreground);
+    /** The lock (sleep/wake) button: locks the guest, or wakes it to the lock screen. */
+    static native void nativePressLockButton();
     /** Ends the app that waits behind the Home screen, to give its memory back. */
     static native void nativeReleaseSuspended();
     static native void nativeClose();

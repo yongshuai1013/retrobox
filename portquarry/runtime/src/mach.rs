@@ -2058,6 +2058,30 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_button_presses_and_releases_like_the_menu_button() {
+        use crate::input::Input;
+        let mut mach = Mach::new(true);
+        let port = mach.allocate_receive().unwrap();
+        mach.services.insert(b"PurpleSystemAppPort".to_vec(), port);
+        let mut input = Input::default();
+        let start = Instant::now();
+        let kind = |input: &mut Input, mach: &mut Mach, now| {
+            input.deliver_at(mach, now);
+            let message = mach.replies.get_mut(&port).unwrap().messages.pop_front().unwrap();
+            u32::from_le_bytes(message.bytes[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap())
+        };
+        input.press_lock();
+        // kGSEventLockButtonDown, then Up 100 ms later; a second press while
+        // the first is still down is the same press, not another one.
+        input.press_lock();
+        assert_eq!(kind(&mut input, &mut mach, start), 1010);
+        input.deliver_at(&mut mach, start + Duration::from_millis(50));
+        assert!(mach.replies.get_mut(&port).unwrap().messages.is_empty());
+        assert_eq!(kind(&mut input, &mut mach, start + Duration::from_millis(100)), 1011);
+        assert!(input.drained(&mach));
+    }
+
+    #[test]
     fn minecraft_can_take_a_new_sample_after_an_early_frame() {
         use crate::input::{Input, TouchPhase};
         let mut mach = Mach::new(true);

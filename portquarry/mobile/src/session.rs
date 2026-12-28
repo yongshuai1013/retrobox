@@ -416,6 +416,29 @@ impl GuestSession {
         }
     }
 
+    /// The lock (sleep/wake) button. Locking puts the app in front away
+    /// first, as on a phone, so SpringBoard's lock screen is what renders
+    /// when the host wakes the guest; the suspended app resumes from its
+    /// icon after sliding to unlock. Waking sends the same press again,
+    /// which is what brings the lock screen up.
+    pub fn press_lock_button(&mut self) {
+        self.receive_touches();
+        self.pending_shortcut = None;
+        if self.foreground.is_some() {
+            if let Some(app) = self.foreground.as_mut() {
+                app.process.cancel_touch();
+            }
+            self.set_foreground(false);
+            self.returning_home = None;
+            self.settling_home = false;
+            self.present_home_frame = false;
+            self.suspend_foreground();
+        }
+        if self.home {
+            self.process.press_lock_button();
+        }
+    }
+
     pub fn set_foreground(&mut self, foreground: bool) {
         self.set_foreground_with_output(foreground, &mut io::sink(), &mut io::sink());
     }
