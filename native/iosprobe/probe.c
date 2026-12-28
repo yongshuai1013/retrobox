@@ -96,10 +96,18 @@ static int install_filter(void) {
 
 /* Arena guest snippets (ARM state), hand-encoded:
  *  +0x00 exec:  mov r0,#42 ; bx lr
- *  +0x10 svc:   movw r12,#9999 ; mov r7,#0x5a (garbage) ;
- *               svc #0x80 ; bx lr
+ *  +0x10 svc:   push {r7} ; movw r12,#9999 ;
+ *               mov r7,#0x5a (garbage) ; svc #0x80 ;
+ *               pop {r7} ; bx lr
  *  +0x30 fault: movw r1,#0 ; movt r1,#0xdead ; ldr r0,[r1] ;
  *               bx lr
+ *
+ * r7 is callee-saved in AAPCS: the first device run had the svc
+ * snippet (and host_svc) clobber it, corrupting whichever caller
+ * variable the compiler kept there -- allnr_trap printed every
+ * value passing yet judged FAIL.  Save/restore it around the
+ * garbage load; a real engine must do the same around guest
+ * entry generally.
  */
 static int setup_arena(void) {
     void *p = mmap((void *)(uintptr_t)ARENA_BASE, ARENA_SIZE,
@@ -110,10 +118,12 @@ static int setup_arena(void) {
     arena = (uint32_t *)p;
     arena[0] = 0xe3a0002au; /* mov r0,#42 */
     arena[1] = 0xe12fff1eu; /* bx lr */
-    arena[4] = 0xe302c70fu; /* movw r12,#9999 */
-    arena[5] = 0xe3a0705au; /* mov r7,#0x5a */
-    arena[6] = 0xef000080u; /* svc #0x80 */
-    arena[7] = 0xe12fff1eu; /* bx lr */
+    arena[4] = 0xe92d0080u; /* push {r7} */
+    arena[5] = 0xe302c70fu; /* movw r12,#9999 */
+    arena[6] = 0xe3a0705au; /* mov r7,#0x5a */
+    arena[7] = 0xef000080u; /* svc #0x80 */
+    arena[8] = 0xe8bd0080u; /* pop {r7} */
+    arena[9] = 0xe12fff1eu; /* bx lr */
     arena[12] = 0xe3001000u; /* movw r1,#0 */
     arena[13] = 0xe34d1eadu; /* movt r1,#0xdead */
     arena[14] = 0xe5910000u; /* ldr r0,[r1] */
@@ -130,29 +140,54 @@ static guest_fn arena_fn(size_t word_off) {
 /* Host svc outside the arena: must reach the kernel (getpid). */
 __attribute__((noinline, naked)) static long host_svc(void) {
     __asm__ volatile(
+        "push {r7}\n"
         "mov r7, #20\n"
         "svc #0x80\n"
+        "pop {r7}\n"
         "bx lr\n");
 }
 
 /* Gate 3: one asm block, no C (hence no TLS access) between
- * swapping TPIDRURW to the guest value and restoring host. */
+ * swapping TPIDRURW to the guest value and restoring host.
+ *
+ * First device run: host TPIDRURW read 0 and the gate called it
+ * FAIL -- that was the probe's criterion, not a dead gate.
+ * Bionic arm32 keeps host TLS in TPIDRURO (c13,c0,3, kernel-set,
+ * read-only); TPIDRURW (c13,c0,2) is user scratch and normally
+ * 0, which is exactly the register a Darwin guest wants.  Judge:
+ * guest value reads back, URW restores to its original, host
+ * URO is nonzero and untouched, host TLS still works. */
+static uintptr_t read_tpidruro(void) {
+    uintptr_t v;
+    __asm__ volatile("mrc p15, 0, %0, c13, c0, 3\n" : "=r"(v));
+    return v;
+}
+
 static int tls_swap(uintptr_t guest_tp, uintptr_t *host_out,
-                    uintptr_t *seen_out) {
-    uintptr_t host, seen;
+                    uintptr_t *seen_out, uintptr_t *restored_out,
+                    uintptr_t *ro_before_out,
+                    uintptr_t *ro_after_out) {
+    uintptr_t host, seen, restored;
+    uintptr_t ro_before = read_tpidruro();
     __asm__ volatile(
         "mrc p15, 0, %0, c13, c0, 2\n"
-        "mcr p15, 0, %2, c13, c0, 2\n"
+        "mcr p15, 0, %3, c13, c0, 2\n"
         "mrc p15, 0, %1, c13, c0, 2\n"
         "mcr p15, 0, %0, c13, c0, 2\n"
-        : "=r"(host), "=r"(seen)
+        "mrc p15, 0, %2, c13, c0, 2\n"
+        : "=r"(host), "=r"(seen), "=r"(restored)
         : "r"(guest_tp)
         : "memory");
+    uintptr_t ro_after = read_tpidruro();
     *host_out = host;
     *seen_out = seen;
+    *restored_out = restored;
+    *ro_before_out = ro_before;
+    *ro_after_out = ro_after;
     /* Host TLS alive again?  errno is TLS; pthread_self too. */
     errno = 0x2a;
-    return seen == guest_tp && host != 0 && host != guest_tp &&
+    return seen == guest_tp && restored == host &&
+           ro_before != 0 && ro_after == ro_before &&
            errno == 0x2a && pthread_self() != 0;
 }
 
@@ -214,28 +249,38 @@ int main(void) {
         printf("verdict=see-failures-above\n");
         return 2;
     }
+    long pid_before = (long)getpid();
     long svc_ret = arena_fn(4)();
     long traps_after_guest = trap_count;
     long host_ret = host_svc();
-    int gate_allnr = svc_ret == PROBE_MAGIC &&
-                     traps_after_guest == 1 &&
-                     trap_r12 == GUEST_NR &&
-                     host_ret == (long)getpid() &&
-                     trap_count == traps_after_guest;
+    int sub_magic = svc_ret == PROBE_MAGIC;
+    int sub_traps = traps_after_guest == 1;
+    int sub_r12 = trap_r12 == GUEST_NR;
+    int sub_hostpid = host_ret == pid_before;
+    int sub_hosttraps = trap_count == traps_after_guest;
+    int gate_allnr = sub_magic && sub_traps && sub_r12 &&
+                     sub_hostpid && sub_hosttraps;
     printf("allnr_trap=%s ret=0x%lx r12=%ld traps=%ld "
-           "host_ret=%ld host_traps=%ld\n",
+           "host_ret=%ld host_traps=%ld pid=%ld "
+           "sub=magic%d,traps%d,r12%d,hostpid%d,hosttraps%d\n",
            gate_allnr ? "ok" : "FAIL", svc_ret, trap_r12,
            traps_after_guest, host_ret,
-           (long)trap_count - traps_after_guest);
+           (long)trap_count - traps_after_guest, pid_before,
+           sub_magic, sub_traps, sub_r12, sub_hostpid,
+           sub_hosttraps);
     fflush(stdout);
 
     static char guest_tp_area[256];
-    uintptr_t host_tp = 0, seen_tp = 0;
+    uintptr_t host_tp = 0, seen_tp = 0, restored_tp = 0;
+    uintptr_t ro_before = 0, ro_after = 0;
     int gate_tls = tls_swap((uintptr_t)guest_tp_area,
-                            &host_tp, &seen_tp);
-    printf("tls_swap=%s host=0x%lx guest=0x%lx seen=0x%lx\n",
+                            &host_tp, &seen_tp, &restored_tp,
+                            &ro_before, &ro_after);
+    printf("tls_swap=%s host_urw=0x%lx guest=0x%lx seen=0x%lx "
+           "restored=0x%lx host_uro=0x%lx uro_after=0x%lx\n",
            gate_tls ? "ok" : "FAIL", (long)host_tp,
-           (long)(uintptr_t)guest_tp_area, (long)seen_tp);
+           (long)(uintptr_t)guest_tp_area, (long)seen_tp,
+           (long)restored_tp, (long)ro_before, (long)ro_after);
     fflush(stdout);
 
     memset(&sa, 0, sizeof(sa));
