@@ -26,6 +26,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import app.retrobox.core.Diagnostics
+import app.retrobox.core.deleteTree
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
