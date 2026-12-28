@@ -29,18 +29,25 @@ static-wallpaper = true
 # （diag 1856 SIGNAL_STRENGTH ASU 20、data call CONNECTED），
 # 灰只因 inet condition 沒人報滿——原廠靠 GTalk 心跳呼叫
 # reportInetCondition，Talk 已停運、客體也沒登 Google 帳號。
-# rb-inet 以 system uid 定期廣播 INET_CONDITION_ACTION 報 100
-# （protected broadcast 只准 system 發，所以 service user system、
-# 不用 root）；condition 會隨網路開關被框架重設，故常駐重報、
-# 不做一次性。networkType 0=行動、1=Wi-Fi 兩種都報，覆蓋
-# Samsung 狀態列可能多看的那格。腳本避開 trap＋子殼形狀
-# （S II sh 跑那形狀 SIGSEGV，diag 1849）。
-# am 必須背景跑＋逾時 kill：diag 1920 證明 am 送完廣播後
-# 掛住不退出（binder 結果回呼已送達、程序無 exit 紀錄），
-# 前景呼叫會把 while loop 卡死在第一次、之後永不重報，
-# condition 被框架 reportNetworkCondition(0,0) 洗掉後圖標
-# 回灰。背景＋kill 後每 20 秒重報一輪，echo tick 進
-# init.out 供 diag 判 loop 是否活著。
+# AOSP 2.3.3 源碼判讀：INET_CONDITION_ACTION 是
+# ConnectivityService 的輸出（sendInetConditionBroadcast 帶
+# EXTRA_NETWORK_INFO＋EXTRA_INET_CONDITION），不是輸入；
+# StatusBarPolicy 只聽 CONNECTIVITY_ACTION、讀
+# EXTRA_INET_CONDITION、>50 用綠圖標組。輸入只有
+# IConnectivityManager.reportInetCondition binder
+# （STATUS_BAR 權限，system uid 可），GTalk 心跳就是走它。
+# 第一版用 am 廣播 INET_CONDITION_ACTION 方向反了、且 am
+# 送完掛住不退出把 loop 卡死在第一次（diag 1920）。
+# rb-inet 改以 system uid 定期 service call connectivity 24
+# （2.3.3 AIDL 第 24 個方法 reportInetCondition，交易碼
+# 由 1 起算）報 100；condition 會隨網路開關被框架重設
+# （reportNetworkCondition(0,0)），故常駐重報、不做一次性。
+# networkType 0=行動、1=Wi-Fi 兩種都報，非 active 的會被
+# handleInetConditionChange 忽略。service call 背景跑＋
+# 逾時 kill 防掛住 loop，echo tick 與 Result 進 init.out
+# 供 diag 判 loop 與交易碼是否對（logcat 應出現
+# reportNetworkCondition(0/1, 100)）。腳本避開 trap＋子殼
+# 形狀（S II sh 跑那形狀 SIGSEGV，diag 1849）。
 init += <<END
 
 service rb-inet /system/bin/sh /system/etc/rb-inet.sh
@@ -58,11 +65,11 @@ END
 system/etc/rb-inet.sh <<END
 #!/system/bin/sh
 while true; do
-    /system/bin/am broadcast -a android.net.conn.INET_CONDITION_ACTION --ei inetCondition 100 --ei networkType 0 >/dev/null 2>/dev/null &
+    /system/bin/service call connectivity 24 i32 0 i32 100 2>/dev/null &
     p=$!
     /system/bin/toolbox sleep 5 || /system/bin/sleep 5
     kill $p
-    /system/bin/am broadcast -a android.net.conn.INET_CONDITION_ACTION --ei inetCondition 100 --ei networkType 1 >/dev/null 2>/dev/null &
+    /system/bin/service call connectivity 24 i32 1 i32 100 2>/dev/null &
     p=$!
     /system/bin/toolbox sleep 5 || /system/bin/sleep 5
     kill $p
