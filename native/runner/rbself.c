@@ -6999,10 +6999,52 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     case __NR_getrlimit:
 #endif
 #ifdef __NR_madvise
-    case __NR_madvise:
-#endif
-        res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
+    case __NR_madvise: {
+        /* diag8new16: zygote-spawned threads die at pc=0 immediately
+         * after ART InstallImplicitProtection's
+         * madvise(pregion, len, MADV_DONTNEED) over nearly the whole
+         * guest stack.  Cloned guest threads have no host altstack,
+         * so this trap's kernel sigframe -- and the trampoline's
+         * saved x29/x30 just below it -- sits on the guest stack
+         * underneath the guest sp; the passthrough host madvise
+         * zeroes those pages and the handler then returns through a
+         * zeroed x30 (fault signature pc=lr=x29=0, sp == sigframe
+         * base in the zeroed page, stack words below the madvise end
+         * read 0).  No real kernel keeps return metadata below sp.
+         * Clamp a DONTNEED end to a page well below sp: the band
+         * left intact is dead stack space (below sp, overwritten by
+         * future pushes before any sane read) and ART only needs the
+         * bottom pages zeroed.  64 KiB slack covers arm64 sigframes
+         * including fpsimd/SVE state. */
+        uintptr_t addr = (uintptr_t)r[0];
+        uintptr_t len = (uintptr_t)r[1];
+        int clamped = 0;
+        if (nr == __NR_madvise && r[2] == MADV_DONTNEED && len && addr + len > addr) {
+            uintptr_t gsp = (uintptr_t)uc->uc_mcontext.sp;
+            if (gsp > 65536 && addr < gsp) {
+                uintptr_t keep = (gsp - 65536) & ~(uintptr_t)0xfff;
+                if (addr + len > keep) {
+                    clamped = 1;
+                    if (keep <= addr) {
+                        rb_log("madvise DONTNEED %lx+%lx sp=%lx covers trap frame: skipped",
+                               (unsigned long)addr, (unsigned long)len,
+                               (unsigned long)gsp);
+                        res = 0;
+                    } else {
+                        rb_log("madvise DONTNEED %lx+%lx sp=%lx covers trap frame: clamp len=%lx",
+                               (unsigned long)addr, (unsigned long)len,
+                               (unsigned long)gsp,
+                               (unsigned long)(keep - addr));
+                        res = HOST_CALL(nr, r[0], (long)(keep - addr),
+                                        r[2], r[3], r[4], r[5]);
+                    }
+                }
+            }
+        }
+        if (!clamped)
+            res = HOST_CALL(nr, r[0], r[1], r[2], r[3], r[4], r[5]);
         break;
+    }
 #endif
 #if defined(__NR_exit) || defined(__NR_exit_group)
 #ifdef __NR_exit
@@ -7680,11 +7722,35 @@ extern void rb_jump(uintptr_t entry, uintptr_t sp, long argc, void *argv, void *
  * the signal, that disposition replaces this one (normal semantics).
  * After logging we restore SIG_DFL and re-raise so waitpid status
  * still reports the real signal. */
+/* Fault dumps were emitted one write per string and one write per
+ * hex digit, so concurrent guest threads' logs spliced mid-line
+ * (diag13-16: FAULT sections unreadable, fields from two processes
+ * interleaved).  While rb_fault_capture is set, rb_puts2/rb_puthex
+ * append to a static buffer instead; rb_fault flushes it with a
+ * single write loop at the end.  Overflow drops the tail, never
+ * blocks the dying thread. */
+static char rb_fault_buf[32768];
+static int rb_fault_len;
+static int rb_fault_capture;
+
+static RB_NSP void rb_out_mem(const char *s, size_t n)
+{
+    if (rb_fault_capture) {
+        size_t i;
+        for (i = 0; i < n; i++) {
+            if (rb_fault_len < (int)sizeof(rb_fault_buf))
+                rb_fault_buf[rb_fault_len++] = s[i];
+        }
+        return;
+    }
+    HOST_CALL(__NR_write, rb_log_fd, (long)s, (long)n, 0, 0, 0);
+}
+
 static RB_NSP void rb_puts2(const char *s)
 {
     size_t n = 0;
     while (s[n]) n++;
-    HOST_CALL(__NR_write, rb_log_fd, (long)s, (long)n, 0, 0, 0);
+    rb_out_mem(s, n);
 }
 static RB_NSP void rb_puthex(uintptr_t v)
 {
@@ -7696,10 +7762,29 @@ static RB_NSP void rb_puthex(uintptr_t v)
         buf[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
         v >>= 4;
     }
-    while (i > 0) {
-        char c = buf[--i];
-        HOST_CALL(__NR_write, rb_log_fd, (long)&c, 1, 0, 0, 0);
+    if (rb_fault_capture) {
+        while (i > 0)
+            rb_out_mem(&buf[--i], 1);
+    } else {
+        while (i > 0) {
+            char c = buf[--i];
+            HOST_CALL(__NR_write, rb_log_fd, (long)&c, 1, 0, 0, 0);
+        }
     }
+}
+
+static RB_NSP void rb_fault_flush(void)
+{
+    int off = 0;
+    rb_fault_capture = 0;
+    while (off < rb_fault_len) {
+        long w = HOST_CALL(__NR_write, rb_log_fd,
+                           (long)(rb_fault_buf + off),
+                           (long)(rb_fault_len - off), 0, 0, 0);
+        if (w <= 0) break;
+        off += (int)w;
+    }
+    rb_fault_len = 0;
 }
 /* Safe peek at guest memory from the fault handler: pread on
  * /proc/self/mem returns -EIO for unmapped pages (zeros for mapped
@@ -7735,6 +7820,12 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
     ucontext_t *uc = (ucontext_t *)ctxv;
     greg_t *r = (greg_t *)uc->uc_mcontext.regs;
     uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+    if (rb_fault_capture) {   /* fault inside the fault dump: hopeless, exit quietly */
+        HOST_CALL(__NR_exit_group, 128 + sig, 0, 0, 0, 0, 0);
+        _exit(128 + sig);
+    }
+    rb_fault_capture = 1;
+    rb_fault_len = 0;
     rb_puts2("\nrbself: FAULT sig=");
     rb_puthex((uintptr_t)sig);
     rb_puts2(" pid="); rb_puthex((uintptr_t)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0));
@@ -7951,6 +8042,7 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
             rb_puts2("\n");
         }
     }
+    rb_fault_flush();
     signal(sig, SIG_DFL);
     {
         long mypid = HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);

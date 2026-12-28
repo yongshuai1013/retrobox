@@ -454,3 +454,67 @@ syscalls are distinguishable from the main thread's.
 Next diag: arg object fields (ART Thread* tlsPtr_/entrypoint
 table?) + stack-code chain + child-tid traps -> the exact
 null call site inside CreateCallback/Init.
+
+ROUND 14 (diag8new16, 20261228-1753 — with 7210427 diag + this fix)
+-------------------------------------------------------------------
+Capture (200k lines): zygote START x5, SystemServer x0,
+thread-name x28 (still no name for any faulting tid),
+pthread-win x5, start-arg-obj x3, stack-code x192. The
+ring now records tid, and the cleanest fault (pid 18681
+tid 18807, line 107302) is fully explained.
+
+Ring, filtered by the faulting tid, ends deterministically:
+  mmap(0,5000,RW,PRIV|ANON) -> altstack (bionic __pthread_start)
+  mprotect(altstack,1000,0) guard; sigaltstack(...);
+  prctl(PR_SET_VMA "AMVS", altstack, ...) x2
+  mprotect(202124c000,1000,0)   lr=libart+0x438dc0
+  madvise(202124c000,102000,MADV_DONTNEED)  lr=libart+0x438b40
+  -> FAULT pc=lr=x29=0, si_code=SEGV_MAPERR, addr=0
+
+The two libart lrs are InstallImplicitProtection's mprotect
+and madvise return sites (Thread::InitStackHwm from
+CreateCallback's Init). The fault stack dump is the smoking
+gun: every word from sp=202134df40 up to 202134e000 — exactly
+the madvise range end — reads 0, and words above it (saved
+guest frames, mprotect return at sp+0x1208, madvise return
+at sp+0x228) are intact. The DONTNEED really zeroed the live
+guest stack below sp.
+
+Mechanism: cloned guest threads have no host altstack, so
+the SIGSYS trap's kernel sigframe lands on the GUEST stack
+below the guest sp (the handler's C work runs on the private
+rb_hstk stack, but the sigframe and the trampoline's saved
+x29/x30 pair just under it stay on the guest stack). The
+passthrough host madvise therefore zeroes the trap's own
+return path; the handler finishes, the trampoline pops a
+zeroed x30 and rets to 0. Fault sp 202134df40 == the
+sigframe base fits exactly (saved pair at sp-16, inside the
+zeroed page). The zygote MAIN thread survives the identical
+ART sequence because rbself installs a host altstack for it:
+its sigframe is never on the guest stack. This, not a null
+call inside CreateCallback, is the newborn-thread death
+(diag13-15 all died at the same madvise).
+
+Fix (this commit): in the madvise trap, a MADV_DONTNEED
+whose end would cover the area below the guest sp is
+clamped to a page 64KiB below sp (or skipped if the whole
+range is in the slack band), with a log line
+"madvise DONTNEED ... covers trap frame: clamp len=...".
+On a real kernel nothing return-critical lives below sp, so
+leaving that dead-stack band unzeroed is guest-invisible in
+practice (ART needs only the bottom pages zeroed; pushes
+overwrite the band before any sane read). Also: fault dumps
+are now buffered and flushed with one write loop — the
+byte-at-a-time hex writes spliced concurrent logs mid-line
+in diag13-16.
+
+Next diag expectations: "covers trap frame" lines at each
+zygote thread birth, then the newborn threads SURVIVE
+InitStackHwm -> InitTid/Register -> SetThreadName should
+finally appear for child tids, and boot proceeds past
+zygote thread spawn to the next blocker (whatever follows
+Daemons.start / heap thread pool in Runtime::Start ->
+SystemServer). Residual: other destructive ops over the
+live guest stack during a trap (munmap dontneed path,
+mprotect of the top page) have the same sigframe-exposure
+shape; watch for pc=0 faults not preceded by madvise.
