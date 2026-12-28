@@ -241,13 +241,12 @@ class ScreenActivity : Activity() {
 
 
     /** 下巴列 ✕ 旁邊 ⋮ 的宿主選單（照 App 現有深色對話框形狀）：
-     *  簡訊模擬、切換系統。✕ 本身維持離開畫面。 */
+     *  簡訊模擬、安裝 APK、匯入檔案。✕ 本身維持離開畫面。 */
     private fun showHostMenu() {
         val items = arrayOf(
             getString(R.string.host_menu_sms),
             getString(R.string.host_menu_install_apk),
             getString(R.string.host_menu_import_file),
-            getString(R.string.key_switch),
         )
         AlertDialog.Builder(this)
             .setTitle(R.string.host_menu_title)
@@ -256,7 +255,6 @@ class ScreenActivity : Activity() {
                     0 -> showSmsDialog()
                     1 -> pickApk()
                     2 -> pickImportFile()
-                    3 -> showNext()
                 }
             }
             .show()
