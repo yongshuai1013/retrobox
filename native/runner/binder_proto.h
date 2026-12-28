@@ -109,6 +109,13 @@ struct binder_transaction_data {
     } data;
 };
 
+/* SG-вариант (libhwbinder): та же transaction_data плюс суммарный размер
+ * внеочередных буферов BINDER_TYPE_PTR. Ядро: binder_transaction_data_sg. */
+struct binder_transaction_data_sg {
+    struct binder_transaction_data transaction_data;
+    binder_size_t buffers_size;
+};
+
 struct binder_ptr_cookie { binder_uintptr_t ptr; binder_uintptr_t cookie; };
 
 struct binder_handle_cookie {
@@ -141,6 +148,8 @@ enum binder_driver_command_protocol {
     BC_REQUEST_DEATH_NOTIFICATION = _IOW('c', 14, struct binder_handle_cookie),
     BC_CLEAR_DEATH_NOTIFICATION = _IOW('c', 15, struct binder_handle_cookie),
     BC_DEAD_BINDER_DONE = _IOW('c', 16, binder_uintptr_t),
+    BC_TRANSACTION_SG = _IOW('c', 17, struct binder_transaction_data_sg),
+    BC_REPLY_SG = _IOW('c', 18, struct binder_transaction_data_sg),
 };
 
 // Ответы драйвера процессу
@@ -189,6 +198,28 @@ struct flat_binder_object {
     binder_uintptr_t cookie;
 };
 
+/* SG-объекты (include/uapi/linux/android/binder.h). parent — индекс в
+ * массиве смещений посылки, не адрес: ядро на приёме ставит туда адрес
+ * родительского объекта в пространстве получателя. */
+struct binder_buffer_object {
+    uint32_t type;
+    uint32_t flags;
+    binder_uintptr_t buffer;
+    binder_size_t length;
+    binder_size_t parent;
+    binder_size_t parent_offset;
+};
+
+struct binder_fd_array_object {
+    uint32_t type;
+    uint32_t pad;
+    binder_size_t num_fds;
+    binder_size_t parent;
+    binder_size_t parent_offset;
+};
+
+#define BINDER_BUFFER_FLAG_HAS_PARENT 0x01
+
 // Раскладка обязана совпасть с ядерной: гостевой libbinder читает эти поля по
 // смещениям, вкомпилированным в него в 2017 году.
 // Раскладка ГОСТЕВЫХ структур: 32-битный гость — как было (24/40/16/8/8),
@@ -199,12 +230,18 @@ _Static_assert(sizeof(struct binder_transaction_data) == 64, "binder_transaction
 _Static_assert(sizeof(struct flat_binder_object) == 24, "flat_binder_object");
 _Static_assert(sizeof(struct binder_ptr_cookie) == 16, "binder_ptr_cookie");
 _Static_assert(sizeof(struct binder_handle_cookie) == 12, "binder_handle_cookie");
+_Static_assert(sizeof(struct binder_transaction_data_sg) == 72, "binder_transaction_data_sg");
+_Static_assert(sizeof(struct binder_buffer_object) == 40, "binder_buffer_object");
+_Static_assert(sizeof(struct binder_fd_array_object) == 32, "binder_fd_array_object");
 #else
 _Static_assert(sizeof(struct binder_write_read) == 24, "binder_write_read");
 _Static_assert(sizeof(struct binder_transaction_data) == 40, "binder_transaction_data");
 _Static_assert(sizeof(struct flat_binder_object) == 16, "flat_binder_object");
 _Static_assert(sizeof(struct binder_ptr_cookie) == 8, "binder_ptr_cookie");
 _Static_assert(sizeof(struct binder_handle_cookie) == 8, "binder_handle_cookie");
+_Static_assert(sizeof(struct binder_transaction_data_sg) == 44, "binder_transaction_data_sg");
+_Static_assert(sizeof(struct binder_buffer_object) == 24, "binder_buffer_object");
+_Static_assert(sizeof(struct binder_fd_array_object) == 20, "binder_fd_array_object");
 #endif
 
 // --------------------------------------------- наш протокол «шим ↔ binderd»

@@ -4471,6 +4471,13 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             res = 0;
         else if (ag && !strcmp(ag, "/dev/pmsg0"))
             res = 0;
+        else if (ag && (!strcmp(ag, "/dev/binder") ||
+                        !strcmp(ag, "/dev/hwbinder") ||
+                        !strcmp(ag, "/dev/vndbinder")))
+            /* binder 節點在 tree 不存在（open 由 rb_binder_try_open 假造）：
+             * libhwbinder 等先用 faccessat 探存在性，ENOENT 會被誤判成
+             * 沒有 hwbinder（diag8new3 反覆 faccessat /dev/hwbinder -> -2）。*/
+            res = 0;
         else if (rb_is_host_random(ag))
             res = HOST_CALL(nr, AT_FDCWD, (long)rb_host_random_path(ag), r[2], r[3], 0, 0);
         else if (rb_is_props_path(ag)) {

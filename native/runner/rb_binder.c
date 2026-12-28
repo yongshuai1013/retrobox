@@ -1616,7 +1616,16 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
         // ★ Гостю кладём смещения 4-байтными: [данные][смещения по 4].
         size_t noff = (size_t)m->offsets_size / 8;
         size_t osz_g = noff * sizeof(binder_size_t);
-        size_t total = (size_t)m->data_size + osz_g;
+        size_t total = (size_t)m->data_size + osz_g + (size_t)m->extra_size;
+        /* ★ SG: тело обязано нести ещё и extra (payload'ы PTR). */
+        if (sizeof *h + sizeof *m + (size_t)m->data_size +
+            (size_t)m->offsets_size + (size_t)m->extra_size > h->len) {
+            bwarn("binder: приём — тело короче данных (len=%u data=%llu off=%llu extra=%llu)",
+                  h->len, (unsigned long long)m->data_size,
+                  (unsigned long long)m->offsets_size, (unsigned long long)m->extra_size);
+            for (int i = 0; i < nfds; i++) close(fds[i]);
+            return out_put(o, BR_FAILED_REPLY, NULL, 0);
+        }
         void *buf = buf_alloc(s, total);
         if (!buf) {
             bwarn("binder: приёмный буфер кончился (%zu байт)", total);
@@ -1713,6 +1722,9 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
             binder_size_t *go = (binder_size_t *)((uint8_t *)buf + m->data_size);
             for (size_t i = 0; i < noff; i++) go[i] = (binder_size_t)wo[i];
         }
+        if (m->extra_size)
+            memcpy((uint8_t *)buf + m->data_size + osz_g,
+                   data + m->data_size + m->offsets_size, (size_t)m->extra_size);
         buf_note(s, buf, (uint32_t)m->data_size, (uint32_t)osz_g);
         /*
          * Описатели: демон записал в объекты их НОМЕРА в посылке, ставим свои.
@@ -1739,6 +1751,13 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
          */
         if (noff) {
             binder_size_t *offs = (binder_size_t *)((uint8_t *)buf + m->data_size);
+            /* ★ SG на приёме (kernel binder_defer_copy): payload'ы PTR
+             * лежат хвостом за смещениями — переназначаем buffer/parent
+             * в адреса нашего пула и ставим fd-массивы FDA на место.
+             * poff[i] — extra-смещение payload'а объекта i (только PTR). */
+            uint64_t *poff = (uint64_t *)calloc(noff, sizeof(uint64_t));
+            uint64_t ecur = 0, fdcursor = 0;
+            uint8_t *xbase = (uint8_t *)buf + m->data_size + osz_g;
             for (uint64_t i = 0; i < noff; i++) {
                 // Та же проверка, что и на отправке: без неё битое смещение
                 // не только читает, но и ПИШЕТ мимо буфера (fo->handle).
@@ -1752,7 +1771,46 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
                 }
                 struct flat_binder_object *fo =
                     (struct flat_binder_object *)((uint8_t *)buf + offs[i]);
+                if (fo->type == BINDER_TYPE_PTR && poff) {
+                    if (offs[i] + sizeof(struct binder_buffer_object) > m->data_size) break;
+                    struct binder_buffer_object *po = (struct binder_buffer_object *)fo;
+                    uint64_t alen = (po->length + 7) & ~(uint64_t)7;
+                    if (ecur + alen > m->extra_size) {
+                        bwarn("binder: приём — PTR payload выходит за extra (объект №%llu len=%llu extra=%llu код=%u)",
+                              (unsigned long long)i, (unsigned long long)po->length,
+                              (unsigned long long)m->extra_size, (unsigned)m->code);
+                        break;
+                    }
+                    poff[i] = ecur;
+                    po->buffer = h2g(xbase + ecur);
+                    if ((po->flags & BINDER_BUFFER_FLAG_HAS_PARENT) && po->parent < noff)
+                        po->parent = h2g((uint8_t *)buf + offs[po->parent]);
+                    ecur += alen;
+                    continue;
+                }
+                if (fo->type == BINDER_TYPE_FDA && poff) {
+                    if (offs[i] + sizeof(struct binder_fd_array_object) > m->data_size) break;
+                    struct binder_fd_array_object *fa = (struct binder_fd_array_object *)fo;
+                    uint64_t par = fa->parent;
+                    if (par < i && obj_off_ok(offs[par], (size_t)m->data_size)) {
+                        const struct binder_buffer_object *po =
+                            (const struct binder_buffer_object *)((uint8_t *)buf + offs[par]);
+                        if (po->type == BINDER_TYPE_PTR) {
+                            uint8_t *arr = xbase + poff[par] + fa->parent_offset;
+                            int32_t *dst = (int32_t *)arr;
+                            if (fa->parent_offset + fa->num_fds * 4 <= po->length &&
+                                (uint64_t)(arr - xbase) + fa->num_fds * 4 <= m->extra_size) {
+                                for (binder_size_t k = 0; k < fa->num_fds; k++)
+                                    dst[k] = (fdcursor + k < (uint64_t)nfds) ? fds[fdcursor + k] : -1;
+                            }
+                            fa->parent = h2g((uint8_t *)buf + offs[par]);
+                        }
+                    }
+                    fdcursor += fa->num_fds;
+                    continue;
+                }
                 if (fo->type != BINDER_TYPE_FD) continue;
+                fdcursor++;
                 /*
                  * ⚠️ Сравнение БЕЗ знака и с двух сторон. Прежняя проверка
                  * `(int)fo->handle < nfds` пропускала любое большое значение:
@@ -1773,6 +1831,7 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
                     fo->handle = (uint32_t)-1;
                 }
             }
+            free(poff);
         }
         struct binder_transaction_data tr;
         memset(&tr, 0, sizeof tr);
@@ -1891,11 +1950,26 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
         off += 4;
         switch (cmd) {
         case BC_TRANSACTION:
-        case BC_REPLY: {
-            if (off + sizeof(struct binder_transaction_data) > wlen) return off - 4;
+        case BC_REPLY:
+        case BC_TRANSACTION_SG:
+        case BC_REPLY_SG: {
+            /* ★ SG (libhwbinder, /dev/hwbinder): та же transaction_data с
+             * хвостом buffers_size. Раньше SG не знали вовсе — каждая
+             * транзакция к hwservicemanager умирала здесь EINVAL, HIDL в
+             * Android 8 не мог подняться в принципе: gralloc выходил с
+             * «defaultServiceManager() is null», а его onrestart в rc
+             * сносил surfaceflinger и зиготу по цепочке (diag8new3). */
+            int is_sg = (cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG);
+            size_t tds = is_sg ? sizeof(struct binder_transaction_data_sg)
+                               : sizeof(struct binder_transaction_data);
+            if (off + tds > wlen) return off - 4;
             const struct binder_transaction_data *tr =
                 (const struct binder_transaction_data *)(w + off);
-            off += sizeof *tr;
+            binder_size_t buffers_size = is_sg
+                ? ((const struct binder_transaction_data_sg *)(w + off))->buffers_size
+                : 0;
+            off += tds;
+            if (is_sg) cmd = (cmd == BC_TRANSACTION_SG) ? BC_TRANSACTION : BC_REPLY;
             size_t dsz = (size_t)tr->data_size;
             // ★ У 32-битного гостя элемент массива смещений 4 байта, а протокол
             // демона несёт 8-байтные: пересчитываем на границе.
@@ -1957,6 +2031,67 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
                 uint64_t *wo = (uint64_t *)(b + sizeof *m + dsz);
                 for (size_t i = 0; i < noff; i++) wo[i] = rawoff[i];
                 free(rawoff);
+            }
+            /*
+             * ★ SG: payload'ы BINDER_TYPE_PTR уезжают хвостом посылки
+             * (extra_size в sb_txn, раскладка: данные|смещения|payload'ы,
+             * каждый pad8 — ровно ту сумму демон сверяет отчётом по
+             * length'ам и прокидывает получателю как есть). Поле buffer
+             * объекта не трогаем: это адрес отправителя, демон по нему
+             * только логирует, переназначает приёмная сторона по порядку.
+             */
+            uint64_t esz = 0;
+            if (is_sg && buffers_size && noff) {
+                uint64_t *offs0 = (uint64_t *)(b + sizeof *m + dsz);
+                for (size_t i = 0; i < noff; i++) {
+                    if (!obj_off_ok(offs0[i], dsz)) break;
+                    const struct flat_binder_object *fo =
+                        (const struct flat_binder_object *)(b + sizeof *m + offs0[i]);
+                    if (fo->type != BINDER_TYPE_PTR) continue;
+                    if (offs0[i] + sizeof(struct binder_buffer_object) > dsz) { esz = (uint64_t)-1; break; }
+                    const struct binder_buffer_object *po =
+                        (const struct binder_buffer_object *)fo;
+                    if (po->length > SB_MAXMSG) { esz = (uint64_t)-1; break; }
+                    esz += (po->length + 7) & ~(uint64_t)7;
+                    if (esz > SB_MAXMSG) { esz = (uint64_t)-1; break; }
+                }
+            }
+            if (esz == (uint64_t)-1) {
+                bwarn("binder: SG посылка с битым BINDER_TYPE_PTR (цель=%u код=%u) — отказ",
+                      (unsigned)tr->target.handle, (unsigned)tr->code);
+                free(b);
+                t->failed++;
+                break;
+            }
+            if (esz) {
+                uint8_t *nb = (uint8_t *)realloc(b, (size_t)blen + (size_t)esz);
+                if (!nb) { free(b); t->failed++; break; }
+                b = nb;
+                m = (struct sb_txn *)b;
+                uint8_t *extra = b + blen;
+                memset(extra, 0, (size_t)esz);
+                uint64_t *offs0 = (uint64_t *)(b + sizeof *m + dsz);
+                uint64_t cur = 0;
+                int bad_payload = 0;
+                for (size_t i = 0; i < noff; i++) {
+                    if (!obj_off_ok(offs0[i], dsz)) { bad_payload = 1; break; }
+                    struct binder_buffer_object *po =
+                        (struct binder_buffer_object *)(b + sizeof *m + offs0[i]);
+                    if (po->type != BINDER_TYPE_PTR) continue;
+                    if (offs0[i] + sizeof(struct binder_buffer_object) > dsz) { bad_payload = 1; break; }
+                    if (po->length && !guest_read(extra + cur, (abi_ulong)po->buffer,
+                                                  (size_t)po->length)) { bad_payload = 1; break; }
+                    cur += (po->length + 7) & ~(uint64_t)7;
+                }
+                if (bad_payload) {
+                    bwarn("binder: SG payload BINDER_TYPE_PTR недоступен (цель=%u код=%u) — отказ",
+                          (unsigned)tr->target.handle, (unsigned)tr->code);
+                    free(b);
+                    t->failed++;
+                    break;
+                }
+                m->extra_size = esz;
+                blen += (uint32_t)esz;
             }
             /*
              * ★★★★★ ПРОБА «ОТВЕТ-УКАЗАТЕЛЬ» НА СТОРОНЕ ОТПРАВИТЕЛЯ.
@@ -2025,9 +2160,41 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
                     }
                     struct flat_binder_object *fo =
                         (struct flat_binder_object *)(b + sizeof *m + offs[i]);
-                    if (fo->type != BINDER_TYPE_FD) continue;
-                    nfdobj++;
-                    if (nfds < SB_MAXFDS) fds[nfds++] = (int)fo->handle;
+                    if (fo->type == BINDER_TYPE_FD) {
+                        nfdobj++;
+                        if (nfds < SB_MAXFDS) fds[nfds++] = (int)fo->handle;
+                        continue;
+                    }
+                    if (fo->type != BINDER_TYPE_FDA) continue;
+                    /* ★ SG: fd-массив лежит в payload'е родителя (PTR):
+                     * parent — индекс в массиве смещений, parent_offset —
+                     * смещение внутри payload'а. Читаем массив из памяти
+                     * гостя и кладём описатели в общий SCM-порядок. */
+                    if (offs[i] + sizeof(struct binder_fd_array_object) > dsz) continue;
+                    const struct binder_fd_array_object *fa =
+                        (const struct binder_fd_array_object *)fo;
+                    if (fa->parent >= noff || !obj_off_ok(offs[fa->parent], dsz)) continue;
+                    const struct binder_buffer_object *po =
+                        (const struct binder_buffer_object *)(b + sizeof *m + offs[fa->parent]);
+                    if (po->type != BINDER_TYPE_PTR) continue;
+                    if (!fa->num_fds || fa->num_fds > SB_MAXFDS) continue;
+                    {
+                        binder_uintptr_t arr = po->buffer + fa->parent_offset;
+                        int32_t *tmp = (int32_t *)malloc(fa->num_fds * sizeof(int32_t));
+                        int ok = tmp && guest_read(tmp, (abi_ulong)arr,
+                                                   fa->num_fds * sizeof(int32_t));
+                        if (!ok) {
+                            bwarn("binder: SG FDA массив недоступен (arr=0x%llx n=%llu) — описатели пропущены, демон откажет посылке",
+                                  (unsigned long long)arr, (unsigned long long)fa->num_fds);
+                            free(tmp);
+                            continue;
+                        }
+                        for (binder_size_t k = 0; k < fa->num_fds; k++) {
+                            nfdobj++;
+                            if (nfds < SB_MAXFDS) fds[nfds++] = (int)tmp[k];
+                        }
+                        free(tmp);
+                    }
                 }
             }
             if (nfdobj > nfds)

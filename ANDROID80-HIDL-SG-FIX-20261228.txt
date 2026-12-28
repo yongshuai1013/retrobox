@@ -1,0 +1,94 @@
+Android 8.0 HIDL (hwbinder) SG transactions — fix on top of 19cd3f6
+====================================================================
+
+SYMPTOM (diag8new3, after the ashmem stat fix 19cd3f6)
+------------------------------------------------------
+Ashmem ENOTTY is gone (create_region failures 2075 -> 0, ashmem ioctl
+watch fires). But 8.0 still does not boot:
+
+  * zygote is killed by signal 9 over and over (13x). NOT watchdog/lmkd:
+    init log shows the chain — Service 'gralloc-2-0' exited status 1 ->
+    (allocator rc: onrestart restart surfaceflinger) -> SF group-killed
+    -> (surfaceflinger rc: onrestart restart zygote) -> zygote
+    group-killed mid-startup. 29 group-kills in the capture.
+  * allocator@2.0 child dies with:
+        getService: defaultServiceManager() is null
+        Could not get passthrough implementation for
+          android.hardware.graphics.allocator@2.0::IAllocator/default
+    exit 1  <-- this exit is the cascade trigger.
+  * allocator@1.0-service dies with "Unable to register allocator
+    service: -38" (SIGABRT loop). wifi@1.0-service similar.
+  * hwservicemanager itself IS running and registered as context
+    manager on channel 1 (binderd.log: ch1 = its pid). /dev/binder
+    (channel 0) traffic works fine (servicemanager transactions flow).
+  * The 3 zygotes that survive long enough to reach ZygoteInit die
+    with SIGSEGV addr 0 after "fall back to imageless running"
+    (patchoat relocate of boot.art fails) — separate issue, next round.
+
+ROOT CAUSE
+----------
+libhwbinder (Android 8.0) NEVER sends plain BC_TRANSACTION/BC_REPLY.
+IPCThreadState::transact() hard-codes BC_TRANSACTION_SG and sendReply()
+uses BC_REPLY_SG (binder_transaction_data_sg = transaction_data +
+buffers_size). Our shim (rb_binder.c bc_process) only handled
+BC_TRANSACTION/BC_REPLY; SG commands fell into bc_unsupported() -> the
+ioctl returned EINVAL with write_consumed=0. So no HIDL transaction —
+registerService, getService, listServices — could ever reach
+hwservicemanager. /dev/binder worked because libbinder uses the plain
+commands.
+
+The daemon (native/binderd) was already prepared for this: sb_txn has
+extra_size, translate() validates BINDER_TYPE_PTR payload accounting
+(extra_checked == extra_size, pad8) and BINDER_TYPE_FDA fd accounting,
+and forwards the extra blob. Only the shim side was missing.
+
+FIX (shim only, daemon unchanged)
+---------------------------------
+binder_proto.h:
+  * struct binder_transaction_data_sg; BC_TRANSACTION_SG (17) /
+    BC_REPLY_SG (18) — numbers and layouts verified against kernel
+    v5.10 include/uapi/linux/android/binder.h (SG never went into
+    upstream 4.9; android-common/Android 8 kernels have it).
+  * struct binder_buffer_object / binder_fd_array_object +
+    BINDER_BUFFER_FLAG_HAS_PARENT; static asserts for 64-bit
+    (72/40/32) and 32-bit (44/24/20). Host-verified with gcc.
+
+rb_binder.c, send path (bc_process):
+  * SG cases share the BC_TRANSACTION/BC_REPLY body: read the sg
+    struct, take buffers_size, cmd normalized to plain afterwards.
+  * BINDER_TYPE_PTR payloads are copied from guest memory into the
+    transport tail (data|offsets|extra, each pad8) and extra_size is
+    set — exactly what binderd reconciles.
+  * BINDER_TYPE_FDA: the fd array is read from the parent PTR payload
+    (parent = index into the offsets array, parent_offset = byte
+    offset inside the payload) and appended to the SCM_RIGHTS fd list
+    in offsets order. Unreadable guest memory -> transaction fails
+    with BR_FAILED_REPLY, like the kernel's copy_from_user failure.
+
+rb_binder.c, receive path (msg_to_br):
+  * Pool buffer grows by extra_size; extra copied after the offsets.
+  * kernel binder_defer_copy semantics: each PTR's buffer is rewritten
+    to h2g(extra_base + cumulative_offset); parent (index) is rewritten
+    to h2g(parent object address) when BINDER_BUFFER_FLAG_HAS_PARENT;
+    each FDA's fd array is installed at parent_payload + parent_offset
+    with the received fds (in offsets order, -1 when short) and its
+    parent rewritten likewise. This is what the guest Parcel code
+    (readObject fixups) expects.
+
+rbself.c:
+  * faccessat(/dev/binder|hwbinder|vndbinder) now answers "exists"
+    (res=0) like /dev/pmsg0: the tree has no device nodes and open is
+    faked by rb_binder_try_open; diag8new3 showed repeated
+    "faccessat /dev/hwbinder mode=6 -> -2" probes.
+
+WHAT TO WATCH IN THE NEXT DIAG
+------------------------------
+  * shim bwarn "SG ..." lines — failures here are loud by design.
+  * binderd.log: PID/PTR/FDA validation lines, "extra 對帳失敗" /
+    "fd 對帳失敗" if shim/daemon accounting ever disagrees.
+  * allocator@2.0 / allocator@1.0 should register and stay up; the
+    gralloc -> surfaceflinger -> zygote onrestart cascade should stop
+    (group-kill count -> 0).
+  * Remaining known blocker after this: zygote SIGSEGV addr 0 after
+    the imageless fallback (patchoat relocate fails, then crash in
+    main) — investigate next round.
