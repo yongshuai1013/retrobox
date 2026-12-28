@@ -56,8 +56,15 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -161,6 +168,409 @@ public abstract class IosGuestHost extends Activity {
             if (staged.exists() && !staged.delete()) {
                 Log.w(TAG, "Unable to remove the temporary IPSW");
             }
+        }
+    }
+
+    private static final String BACKUP_MARKER = "retrobox-ios-backup.txt";
+    private static final String BACKUP_SYSTEM = "system.tar.gz";
+    private static final String BACKUP_DATA = "data.tar.gz";
+
+    /** Backs the guest up to a folder, same shape as an Android guest:
+     *  plain files in the folder (system.tar.gz, plus data.tar.gz with
+     *  records and imported apps when includeData). Guest must be stopped. */
+    public static int backupToFolder(Context context, Uri tree, boolean includeData,
+                                     TransferProgress progress) throws IOException {
+        if (guestRunning) throw new IOException("guest is running");
+        File files = context.getFilesDir();
+        String name = context.getSharedPreferences("portquarry", MODE_PRIVATE)
+            .getString(FIRMWARE_KEY, "");
+        File system = new File(files, name);
+        if (!name.matches("firmware-[0-9a-f-]{36}") || !system.isDirectory())
+            throw new IOException("no iOS firmware is installed");
+        List<File[]> dataRoots = new ArrayList<>();
+        if (includeData) {
+            for (String dir : new String[] {"ios6-data", "Documents"}) {
+                File root = new File(files, dir);
+                if (root.isDirectory()) dataRoots.add(new File[] {root, root});
+            }
+        }
+        long total = Math.max(1, treeBytes(system) +
+            dataRoots.stream().mapToLong(r -> treeBytes(r[0])).sum());
+        long[] done = {0};
+        int count = 0;
+        writeTreeFile(context, tree, BACKUP_SYSTEM, out -> {
+            try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+                tarWrite(gz, system, "", total, done, progress, "備份到資料夾…");
+                gz.write(new byte[1024]);
+            }
+        });
+        count++;
+        if (includeData) {
+            writeTreeFile(context, tree, BACKUP_DATA, out -> {
+                try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+                    for (File[] root : dataRoots)
+                        tarWrite(gz, root[0], root[0].getName(), total, done,
+                            progress, "備份到資料夾…");
+                    gz.write(new byte[1024]);
+                }
+            });
+            count++;
+        }
+        String marker = "RetroBox iOS guest backup\nformat=1\nincludeData="
+            + includeData + "\n";
+        writeTreeFile(context, tree, BACKUP_MARKER,
+            out -> out.write(marker.getBytes(StandardCharsets.UTF_8)));
+        return count + 1;
+    }
+
+    /** Restores a folder backup. Everything is staged and checked first;
+     *  a bad folder leaves the current guest untouched. */
+    public static void restoreFromFolder(Context context, Uri tree,
+                                         TransferProgress progress) throws IOException {
+        if (guestRunning) throw new IOException("guest is running");
+        Map<String, Uri> entries = treeChildren(context, tree);
+        if (!entries.containsKey(BACKUP_MARKER) || !entries.containsKey(BACKUP_SYSTEM))
+            throw new IOException("所選資料夾不是 iOS 客體備份");
+        File files = context.getFilesDir();
+        String stamp = UUID.randomUUID().toString();
+        File stagedSystem = new File(files, ".ios-restore-system-" + stamp);
+        File stagedData = new File(files, ".ios-restore-data-" + stamp);
+        try {
+            if (progress != null) progress.update("從資料夾還原…", null);
+            extractTreeFile(context, entries.get(BACKUP_SYSTEM), stagedSystem,
+                progress, "從資料夾還原…");
+            if (!new File(stagedSystem, "System/Library").isDirectory())
+                throw new IOException("備份裡沒有 iOS 系統");
+            boolean hasData = entries.containsKey(BACKUP_DATA);
+            if (hasData) {
+                extractTreeFile(context, entries.get(BACKUP_DATA), stagedData,
+                    progress, "從資料夾還原…");
+                if (!new File(stagedData, "ios6-data").isDirectory()
+                        && !new File(stagedData, "Documents").isDirectory())
+                    throw new IOException("備份裡沒有客體資料");
+            }
+            // Checked: swap in. Old trees are removed only after the new
+            // system is registered.
+            String generation = "firmware-" + UUID.randomUUID();
+            File destination = new File(files, generation);
+            if (!stagedSystem.renameTo(destination))
+                throw new IOException("無法還原 iOS 系統");
+            SharedPreferences prefs =
+                context.getSharedPreferences("portquarry", MODE_PRIVATE);
+            String previous = prefs.getString(FIRMWARE_KEY, "");
+            if (!prefs.edit().putString(FIRMWARE_KEY, generation).commit()) {
+                deleteTree(destination);
+                throw new IOException("無法選用還原的系統");
+            }
+            if (previous.matches("firmware-[0-9a-f-]{36}"))
+                deleteTree(new File(files, previous));
+            if (hasData) {
+                for (String dir : new String[] {"ios6-data", "Documents"}) {
+                    File fresh = new File(stagedData, dir);
+                    if (!fresh.isDirectory()) continue;
+                    File current = new File(files, dir);
+                    File trash = new File(files, ".ios-restore-old-" + dir + "-" + stamp);
+                    if (current.exists() && !current.renameTo(trash))
+                        throw new IOException("無法還原客體資料");
+                    if (!fresh.renameTo(current)) {
+                        if (trash.exists()) trash.renameTo(current);
+                        throw new IOException("無法還原客體資料");
+                    }
+                    deleteTree(trash);
+                }
+            }
+        } finally {
+            if (stagedSystem.exists()) deleteTree(stagedSystem);
+            if (stagedData.exists()) deleteTree(stagedData);
+        }
+    }
+
+    private interface TreeWriter { void write(OutputStream out) throws IOException; }
+
+    private static Map<String, Uri> treeChildren(Context context, Uri tree)
+            throws IOException {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree));
+        Map<String, Uri> out = new HashMap<>();
+        try (Cursor cursor = context.getContentResolver().query(children,
+                new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                null, null, null)) {
+            if (cursor == null) throw new IOException("無法讀取所選資料夾");
+            while (cursor.moveToNext()) {
+                out.put(cursor.getString(1), DocumentsContract
+                    .buildDocumentUriUsingTree(tree, cursor.getString(0)));
+            }
+        }
+        return out;
+    }
+
+    private static void writeTreeFile(Context context, Uri tree, String name,
+                                      TreeWriter writer) throws IOException {
+        Uri old = treeChildren(context, tree).get(name);
+        if (old != null) DocumentsContract.deleteDocument(
+            context.getContentResolver(), old);
+        Uri parent = DocumentsContract.buildDocumentUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree));
+        Uri doc = DocumentsContract.createDocument(context.getContentResolver(),
+            parent, "application/octet-stream", name);
+        if (doc == null) throw new IOException("無法建立 " + name);
+        try (OutputStream out = context.getContentResolver().openOutputStream(doc, "wt")) {
+            if (out == null) throw new IOException("無法寫入 " + name);
+            writer.write(out);
+        } catch (IOException | RuntimeException error) {
+            try {
+                DocumentsContract.deleteDocument(context.getContentResolver(), doc);
+            } catch (Exception ignored) { }
+            throw error;
+        }
+    }
+
+    private static void extractTreeFile(Context context, Uri doc, File dest,
+                                        TransferProgress progress, String label)
+            throws IOException {
+        long total = -1;
+        try (Cursor cursor = context.getContentResolver().query(doc,
+                new String[] {OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0))
+                total = cursor.getLong(0);
+        }
+        try (InputStream raw = context.getContentResolver().openInputStream(doc)) {
+            if (raw == null) throw new IOException("無法讀取備份檔案");
+            long[] read = {0};
+            int[] lastPct = {-1};
+            InputStream counting = new java.io.FilterInputStream(raw) {
+                @Override public int read(byte[] b, int off, int len) throws IOException {
+                    int n = super.read(b, off, len);
+                    if (n > 0) {
+                        read[0] += n;
+                        if (progress != null && total > 0) {
+                            int pct = (int) Math.min(100, read[0] * 100 / total);
+                            if (pct != lastPct[0]) {
+                                lastPct[0] = pct;
+                                progress.update(label + " " + pct + "%", pct);
+                            }
+                        }
+                    }
+                    return n;
+                }
+            };
+            try (GZIPInputStream gz = new GZIPInputStream(counting)) {
+                tarExtract(gz, dest);
+            }
+        }
+    }
+
+    private static long treeBytes(File root) {
+        try {
+            android.system.StructStat info =
+                android.system.Os.lstat(root.getAbsolutePath());
+            if (android.system.OsConstants.S_ISREG(info.st_mode)) return info.st_size;
+            if (!android.system.OsConstants.S_ISDIR(info.st_mode)) return 0;
+        } catch (Exception e) {
+            return 0;
+        }
+        long total = 0;
+        File[] children = root.listFiles();
+        if (children != null) for (File child : children) total += treeBytes(child);
+        return total;
+    }
+
+    /** ustar writer: keeps symlinks and modes, no private format. */
+    private static void tarWrite(OutputStream out, File file, String path, long total,
+                                 long[] done, TransferProgress progress, String label)
+            throws IOException {
+        android.system.StructStat info;
+        try {
+            info = android.system.Os.lstat(file.getAbsolutePath());
+        } catch (Exception e) {
+            throw new IOException("無法讀取 " + file.getName(), e);
+        }
+        boolean dir = android.system.OsConstants.S_ISDIR(info.st_mode);
+        boolean link = android.system.OsConstants.S_ISLNK(info.st_mode);
+        if (!path.isEmpty()) {
+            String linkName = "";
+            if (link) {
+                try {
+                    linkName = android.system.Os.readlink(file.getAbsolutePath());
+                } catch (Exception e) {
+                    throw new IOException("無法讀取連結 " + path, e);
+                }
+            }
+            long size = dir || link ? 0 : info.st_size;
+            tarHeader(out, dir ? path + "/" : path, info.st_mode & 07777, size,
+                dir ? '5' : link ? '2' : '0', linkName, info.st_mtime);
+            if (!dir && !link) {
+                try (InputStream in = new FileInputStream(file)) {
+                    byte[] buffer = new byte[65536];
+                    long copied = 0;
+                    for (int n; (n = in.read(buffer)) != -1; ) {
+                        out.write(buffer, 0, n);
+                        copied += n;
+                        done[0] += n;
+                        if (progress != null) {
+                            int pct = (int) Math.min(100, done[0] * 100 / total);
+                            progress.update(label + " " + pct + "%", pct);
+                        }
+                    }
+                    if (copied != size) throw new IOException("備份時檔案變了：" + path);
+                }
+                long pad = (512 - size % 512) % 512;
+                if (pad > 0) out.write(new byte[(int) pad]);
+            }
+        }
+        if (dir) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                java.util.Arrays.sort(children,
+                    java.util.Comparator.comparing(File::getName));
+                for (File child : children) {
+                    tarWrite(out, child,
+                        path.isEmpty() ? child.getName() : path + "/" + child.getName(),
+                        total, done, progress, label);
+                }
+            }
+        }
+    }
+
+    private static void tarHeader(OutputStream out, String path, int mode, long size,
+                                  char type, String linkName, long mtime)
+            throws IOException {
+        byte[] name = path.getBytes(StandardCharsets.UTF_8);
+        byte[] link = linkName.getBytes(StandardCharsets.UTF_8);
+        if (link.length > 100) throw new IOException("連結路徑太長：" + path);
+        String prefix = "";
+        if (name.length > 100) {
+            int split = -1;
+            for (int i = 0; i < path.length(); i++) {
+                if (path.charAt(i) != '/') continue;
+                String head = path.substring(0, i);
+                String tail = path.substring(i + 1);
+                if (head.getBytes(StandardCharsets.UTF_8).length <= 155
+                        && tail.getBytes(StandardCharsets.UTF_8).length <= 100)
+                    split = i;
+            }
+            if (split < 0) throw new IOException("路徑太長：" + path);
+            prefix = path.substring(0, split);
+            name = path.substring(split + 1).getBytes(StandardCharsets.UTF_8);
+        }
+        byte[] header = new byte[512];
+        System.arraycopy(name, 0, header, 0, name.length);
+        tarOctal(header, 100, 8, mode);
+        tarOctal(header, 108, 8, 0);
+        tarOctal(header, 116, 8, 0);
+        tarOctal(header, 124, 12, size);
+        tarOctal(header, 136, 12, mtime);
+        java.util.Arrays.fill(header, 148, 156, (byte) ' ');
+        header[156] = (byte) type;
+        System.arraycopy(link, 0, header, 157, link.length);
+        System.arraycopy("ustar\0".getBytes(StandardCharsets.UTF_8), 0, header, 257, 6);
+        System.arraycopy("00".getBytes(StandardCharsets.UTF_8), 0, header, 263, 2);
+        byte[] pre = prefix.getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(pre, 0, header, 345, pre.length);
+        long sum = 0;
+        for (byte b : header) sum += b & 0xff;
+        String check = String.format(Locale.US, "%06o\0 ", sum);
+        System.arraycopy(check.getBytes(StandardCharsets.UTF_8), 0, header, 148, 8);
+        out.write(header);
+    }
+
+    private static void tarOctal(byte[] header, int offset, int length, long value) {
+        String text = String.format(Locale.US, "%0" + (length - 1) + "o", value);
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(bytes, 0, header, offset, Math.min(bytes.length, length - 1));
+    }
+
+    private static void tarExtract(InputStream in, File dest) throws IOException {
+        dest.mkdirs();
+        String destPath = dest.getCanonicalPath();
+        byte[] header = new byte[512];
+        while (true) {
+            int got = readFully(in, header);
+            if (got == 0) return;
+            if (got < 512) throw new IOException("備份檔案損壞");
+            boolean empty = true;
+            for (byte b : header) if (b != 0) { empty = false; break; }
+            if (empty) return;
+            String name = tarText(header, 0, 100);
+            String prefix = tarText(header, 345, 155);
+            if (!prefix.isEmpty()) name = prefix + "/" + name;
+            long size = tarNumber(header, 124, 12);
+            int mode = (int) tarNumber(header, 100, 8);
+            char type = (char) header[156];
+            String linkName = tarText(header, 157, 100);
+            File target = new File(dest, name);
+            if (!target.getCanonicalPath().startsWith(destPath + File.separator))
+                throw new IOException("備份路徑不安全：" + name);
+            if (type == '5') {
+                target.mkdirs();
+            } else if (type == '2') {
+                if (target.getParentFile() != null) target.getParentFile().mkdirs();
+                if (target.exists()) deleteTree(target);
+                try {
+                    android.system.Os.symlink(linkName, target.getAbsolutePath());
+                } catch (Exception e) {
+                    throw new IOException("無法還原連結 " + name, e);
+                }
+            } else if (type == '0' || type == 0) {
+                if (target.getParentFile() != null) target.getParentFile().mkdirs();
+                try (OutputStream out = new FileOutputStream(target)) {
+                    byte[] buffer = new byte[65536];
+                    long left = size;
+                    while (left > 0) {
+                        int n = in.read(buffer, 0, (int) Math.min(buffer.length, left));
+                        if (n < 0) throw new IOException("備份檔案損壞");
+                        out.write(buffer, 0, n);
+                        left -= n;
+                    }
+                }
+                try {
+                    android.system.Os.chmod(target.getAbsolutePath(),
+                        mode == 0 ? 0644 : mode);
+                } catch (Exception ignored) { }
+            } else {
+                throw new IOException("備份含不支援的檔案類型：" + name);
+            }
+            long pad = (512 - size % 512) % 512;
+            if (type != '0' && type != 0) pad = (512 - size % 512) % 512;
+            skipFully(in, (type == '0' || type == 0) ? pad : size + pad);
+        }
+    }
+
+    private static String tarText(byte[] header, int offset, int length) {
+        int end = offset;
+        while (end < offset + length && header[end] != 0) end++;
+        return new String(header, offset, end - offset, StandardCharsets.UTF_8);
+    }
+
+    private static long tarNumber(byte[] header, int offset, int length)
+            throws IOException {
+        String text = new String(header, offset, length, StandardCharsets.UTF_8)
+            .trim().replace("\0", "");
+        if (text.isEmpty()) return 0;
+        try {
+            return Long.parseLong(text, 8);
+        } catch (NumberFormatException e) {
+            throw new IOException("備份檔案損壞", e);
+        }
+    }
+
+    private static int readFully(InputStream in, byte[] buffer) throws IOException {
+        int done = 0;
+        while (done < buffer.length) {
+            int n = in.read(buffer, done, buffer.length - done);
+            if (n < 0) break;
+            done += n;
+        }
+        return done;
+    }
+
+    private static void skipFully(InputStream in, long count) throws IOException {
+        byte[] buffer = new byte[65536];
+        while (count > 0) {
+            int n = in.read(buffer, 0, (int) Math.min(buffer.length, count));
+            if (n < 0) throw new IOException("備份檔案損壞");
+            count -= n;
         }
     }
 

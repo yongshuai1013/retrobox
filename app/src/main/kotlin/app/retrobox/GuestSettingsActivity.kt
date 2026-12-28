@@ -31,6 +31,9 @@ class GuestSettingsActivity : Activity() {
     private lateinit var uploadRecoveryButton: Button
     private lateinit var recoveryStatus: TextView
     private lateinit var status: TextView
+    private var iosIncludeData: Switch? = null
+    private var iosBackupButton: Button? = null
+    private var iosRestoreButton: Button? = null
     private var iosIpswButton: Button? = null
     private var iosStatus: TextView? = null
     private var progressBar: InstallProgressBar? = null
@@ -113,7 +116,7 @@ class GuestSettingsActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
 
-    /** iOS 客體設定：照 Android 客體形狀，只壓回 IPSW 原生映像。
+    /** iOS 客體設定：照 Android 客體形狀，備份與還原加壓回 IPSW。
      *  網路／藍牙／行動／飛航跟客體內部 Settings 的開關走，宿主不另設總開關。 */
     private fun iosSettings() {
         val column = LinearLayout(this).apply {
@@ -122,9 +125,30 @@ class GuestSettingsActivity : Activity() {
             setPadding(p, p, p, p)
         }
         column.addView(TextView(this).apply {
-            setText(R.string.ios_ipsw_section)
+            setText(R.string.backup_section)
             textSize = 16f
         }, row(0))
+        column.addView(note(R.string.ios_backup_note), row(4))
+        iosIncludeData = Switch(this).apply {
+            setText(R.string.backup_include_data)
+            textSize = 16f
+            isChecked = true
+        }
+        column.addView(iosIncludeData, row(12))
+        iosBackupButton = Button(this).apply {
+            setText(R.string.backup_guest)
+            setOnClickListener { pickIosTree(REQUEST_IOS_BACKUP) }
+        }
+        column.addView(iosBackupButton, row(12))
+        iosRestoreButton = Button(this).apply {
+            setText(R.string.restore_guest)
+            setOnClickListener { pickIosTree(REQUEST_IOS_RESTORE) }
+        }
+        column.addView(iosRestoreButton, row(8))
+        column.addView(TextView(this).apply {
+            setText(R.string.ios_ipsw_section)
+            textSize = 16f
+        }, row(24))
         column.addView(note(R.string.ios_ipsw_note), row(4))
         iosIpswButton = Button(this).apply {
             setText(R.string.ios_ipsw_guest)
@@ -148,12 +172,71 @@ class GuestSettingsActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
 
+    private fun pickIosTree(request: Int) {
+        if (IosGuestHost.guestRunning || busy) { refreshIosEnabled(); return }
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), request)
+    }
+
     private fun refreshIosEnabled() {
         val enabled = !IosGuestHost.guestRunning && !busy
+        iosIncludeData?.isEnabled = enabled
+        iosBackupButton?.isEnabled = enabled
+        iosRestoreButton?.isEnabled = enabled
         iosIpswButton?.isEnabled = enabled
         val note = getString(R.string.backup_running_note)
         if (IosGuestHost.guestRunning && !busy) iosStatus?.text = note
         else if (!busy && iosStatus?.text == note) iosStatus?.text = ""
+    }
+
+    private fun runIosBackup(tree: Uri) {
+        val withData = iosIncludeData?.isChecked ?: true
+        busy = true
+        refreshIosEnabled()
+        iosStatus?.text = getString(R.string.backup_guest)
+        progressBar?.show(getString(R.string.backup_guest), 0)
+        thread(name = "ios-guest-backup") {
+            var ok = false
+            val message = try {
+                val count = IosGuestHost.backupToFolder(this, tree, withData)
+                { label, pct -> progressBar?.show(label, pct) }
+                ok = true
+                getString(R.string.backup_done, count)
+            } catch (e: Exception) {
+                getString(R.string.backup_failed, e.message ?: e.javaClass.simpleName)
+            }
+            progressBar?.finish(ok, message)
+            runOnUiThread {
+                busy = false
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                refreshIosEnabled()
+                iosStatus?.text = message
+            }
+        }
+    }
+
+    private fun runIosRestore(tree: Uri) {
+        busy = true
+        refreshIosEnabled()
+        iosStatus?.text = getString(R.string.restore_guest)
+        progressBar?.show(getString(R.string.restore_guest), null)
+        thread(name = "ios-guest-restore") {
+            var ok = false
+            val message = try {
+                IosGuestHost.restoreFromFolder(this, tree)
+                { label, pct -> progressBar?.show(label, pct) }
+                ok = true
+                getString(R.string.restore_done)
+            } catch (e: Exception) {
+                getString(R.string.restore_failed, e.message ?: e.javaClass.simpleName)
+            }
+            progressBar?.finish(ok, message)
+            runOnUiThread {
+                busy = false
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                refreshIosEnabled()
+                iosStatus?.text = message
+            }
+        }
     }
 
     private fun runIosIpswExport(uri: Uri) {
@@ -216,6 +299,12 @@ class GuestSettingsActivity : Activity() {
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
             REQUEST_IOS_IPSW -> runIosIpswExport(uri)
+            REQUEST_IOS_BACKUP -> runIosBackup(uri)
+            REQUEST_IOS_RESTORE -> AlertDialog.Builder(this)
+                .setMessage(R.string.restore_warning)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.restore_guest) { _, _ -> runIosRestore(uri) }
+                .show()
             REQUEST_RECOVERY -> runUploadRecovery(uri)
             REQUEST_BACKUP -> runBackup(uri)
             REQUEST_RESTORE -> AlertDialog.Builder(this)
@@ -462,5 +551,7 @@ class GuestSettingsActivity : Activity() {
         private const val REQUEST_RESTORE = 2
         private const val REQUEST_RECOVERY = 3
         private const val REQUEST_IOS_IPSW = 6
+        private const val REQUEST_IOS_BACKUP = 7
+        private const val REQUEST_IOS_RESTORE = 8
     }
 }

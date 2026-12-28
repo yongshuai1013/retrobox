@@ -46,7 +46,7 @@
     <string name="backup_running_note">客體執行中，先關機才能備份或還原。</string>
     <string name="backup_progress">備份 %1$s… %2$d%%</string>
     <string name="backup_copying">寫入 %1$s（%2$d/%3$d）…</string>
-    <string name="backup_done">備份完成，共 %1$d 個映像檔。</string>
+    <string name="backup_done">備份完成，共 %1$d 個檔案。</string>
     <string name="backup_failed">備份失敗：%1$s</string>
     <string name="restore_copying">讀取 %1$s…</string>
     <string name="restore_progress">還原 %1$s…</string>
@@ -54,7 +54,8 @@
     <string name="restore_failed">還原失敗：%1$s</string>
     <string name="restore_no_images">所選資料夾裡沒有 .img 映像檔</string>
     <string name="ios_ipsw_section">原生映像</string>
-    <string name="ios_ipsw_note">把已安裝的 iOS 系統壓回 IPSW 形狀（zip＋加密 rootfs.dmg），可再匯入回來重建客體；不是蘋果簽名，刷不回真機。不含紀錄與匯入的 App。客體必須關機，壓縮需要幾分鐘與數 GB 暫存空間。</string>
+    <string name="ios_backup_note">把客體存到你選的資料夾，可還原回這套客體。客體必須關機。</string>
+    <string name="ios_ipsw_note">把已安裝的 iOS 系統壓回 IPSW，可再匯入回來。客體必須關機。</string>
     <string name="ios_ipsw_guest">壓回 IPSW 檔案…</string>
     <string name="ios_ipsw_done">壓回 IPSW 完成：%1$s</string>
     <string name="network_note">客體的 WiFi 與行動數據走手機的網路；立即生效。</string>
