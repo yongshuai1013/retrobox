@@ -64,6 +64,10 @@ object Archives {
     }
 
     private fun entry(name: String, data: InputStream, depth: Int, handler: (String, InputStream) -> Boolean): Boolean {
+        // macOS 打包附的 AppleDouble metadata（__MACOSX/… 與 ._ 開頭）不是韌體，
+        // 副檔名卻常冒充 .tar.md5／.zip，遞迴進去會把整包匯入打死；直接跳過。
+        val parts = name.split('/')
+        if (parts.any { it == "__MACOSX" } || parts.lastOrNull()?.startsWith("._") == true) return true
         val keepOpen = object : FilterInputStream(data) {
             override fun close() {}
         }
