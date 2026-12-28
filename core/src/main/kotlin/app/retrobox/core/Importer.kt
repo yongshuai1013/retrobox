@@ -33,6 +33,10 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             var gotVendor = false
             var gotSystem = false
             var gotFactoryFs = false
+            // 早停前先判 recovery 那格有沒有著落（見走訪尾巴）：判過
+            // 一次就記住，不每筆重解 ramdisk。
+            var recoveryChecked = false
+            var recoverySynthesizable = false
             progress(Stage.UNPACK, 0)
             Archives.walk(source) { name, data ->
                 when (name.substringAfterLast('/').lowercase()) {
@@ -99,10 +103,23 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
                         }
                     }
                 }
-                // Odin 包沒有 vendor.img：factoryfs+zImage 齊了就停，
-                // 不掃完整包（cache/modem 只是 skip，重複項目也不會覆寫）。
-                !((gotSystem && (boot != null || ramdisk != null) && gotVendor) ||
-                    (gotFactoryFs && zImage != null))
+                // 早停條件除了 system／boot／vendor（或 Odin 的
+                // factoryfs+zImage）齊全，還要 recovery 有著落：
+                // recovery.img 已收到，或客體 ramdisk 能合成原廠
+                // recovery（老三星形狀）。兩者都沒有就繼續掃——
+                // recovery.img 排在後面的包以前會被早停漏收；
+                // 真的沒有的包掃到結尾為止，代價只是多掃一段。
+                val baseReady = (gotSystem && (boot != null || ramdisk != null) && gotVendor) ||
+                    (gotFactoryFs && zImage != null)
+                if (baseReady && recovery == null && !recoveryChecked) {
+                    recoveryChecked = true
+                    recoverySynthesizable = runCatching {
+                        val rd = boot?.let { Ramdisk.fromBootImage(it) } ?: ramdisk
+                            ?: zImage?.let { Ramdisk.fromZImage(it) }
+                        rd != null && Recovery.synthesizable(rd)
+                    }.getOrDefault(false)
+                }
+                !(baseReady && (recovery != null || recoverySynthesizable))
             }
             val bootRamdisk = boot?.let { Ramdisk.fromBootImage(it) } ?: ramdisk
                 ?: zImage?.let { Ramdisk.fromZImage(it) }
@@ -160,15 +177,24 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
 
             if (paths.tree.exists()) sys.deleteTree(paths.tree)
             if (!tree.renameTo(paths.tree)) throw IOException("無法啟用新系統")
-            // recovery：新韌體有就換上（驗位元數）；沒有就保留用戶上載的那份，
-            // 但位元數跟新客體不符時清掉，免得拿錯位元數的 recovery 開機。
+            // recovery：新韌體有 recovery.img 就換上（驗位元數）；沒有
+            // 但客體 ramdisk 能合成原廠 recovery（老三星 Odin 形狀：
+            // recovery 住 zImage initramfs）就合成一份預設帶上；
+            // 用戶自己上載的那份不被合成蓋掉。都沒有才保留舊映像，
+            // 位元數跟新客體不符時清掉，免得拿錯位元數的 recovery 開機。
             val recoveryImage = recovery
+            val keepUpload = recoveryImage == null && paths.recoveryImage.isFile &&
+                Recovery.classify(paths).second == Recovery.Source.UPLOAD
             if (recoveryImage != null) {
                 runCatching { Recovery.install(paths, sys, recoveryImage, info.is64Bit, Recovery.Source.FIRMWARE) }
                     .onFailure {
                         if (paths.recovery.exists()) sys.deleteTree(paths.recovery)
                         paths.recoveryImage.delete()
                     }
+            } else if (!keepUpload && runCatching {
+                    Recovery.installFromRamdisk(paths, sys, bootRamdisk, info.is64Bit)
+                }.getOrDefault(false)) {
+                // 已合成原廠 recovery 樹（來源標 firmware）。
             } else if (paths.recoveryImage.isFile) {
                 runCatching {
                     Recovery.install(paths, sys, paths.recoveryImage.readBytes(), info.is64Bit)

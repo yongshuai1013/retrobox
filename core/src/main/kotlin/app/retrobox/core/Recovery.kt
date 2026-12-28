@@ -6,7 +6,8 @@ import java.io.IOException
 /**
  * 恢復模式（段 0）：recovery ramdisk 解到獨立的 recovery 樹，開機時換樹拉它的
  * /init（QEMU 路）。App 不內建 recovery／TWRP 映像（省體積）：來源是匯入韌體時
- * 保留的 recovery.img，或用戶在客體設定頁自己上載的 recovery.img（存客體目錄）。
+ * 保留的 recovery.img、老三星那種從客體 ramdisk 合成的原廠 recovery，
+ * 或用戶在客體設定頁自己上載的 recovery.img（存客體目錄）。
  * 掛載映射（/system、/data 落回客體樹）是段 1，這裡只保證畫面與觸控通道。
  */
 object Recovery {
@@ -108,6 +109,59 @@ object Recovery {
                 File(paths.root, "recovery.source").writeText(
                     if (source == Source.FIRMWARE) "firmware" else "upload")
             }
+        } finally {
+            if (tmp.exists()) sys.deleteTree(tmp)
+        }
+    }
+
+    /**
+     * 這份 ramdisk 能不能合成原廠 recovery：老三星 Odin 包沒有
+     * recovery.img，原廠 recovery 住在 zImage initramfs 裡（同一份
+     * ramdisk 含 recovery.rc 與 sbin/recovery，init 依開機模式選
+     * rc）。兩件都在才算，缺一不合成、不假裝有。
+     */
+    fun synthesizable(ramdisk: ByteArray): Boolean {
+        val names = Ramdisk.entryNames(ramdisk)
+        return "recovery.rc" in names && "sbin/recovery" in names
+    }
+
+    /**
+     * 從客體自己的 ramdisk 合成 recovery 樹：整份解到 recovery.new，
+     * init.rc 換成 recovery.rc 的內容（客體 init 在我們這邊不保證
+     * 會依 bootmode 自己選 rc，換內容讓它必走 recovery 腳本；
+     * recovery.rc 本體保留不動）。成功才取代舊樹並標來源；
+     * 沒有 recovery.img 本體可存，舊的 recovery.img 一併清掉，
+     * 免得日後被當成這套客體的映像重建回來。
+     * 不適用（缺 recovery.rc／sbin/recovery／init）回 false、
+     * 不動舊樹；位元數不符丟例外、同樣不動舊樹。
+     */
+    fun installFromRamdisk(paths: GuestPaths, sys: Sys, ramdisk: ByteArray,
+                           guest64Bit: Boolean? = null,
+                           source: Source = Source.FIRMWARE): Boolean {
+        if (!synthesizable(ramdisk)) return false
+        val tmp = File(paths.root, "recovery.new")
+        if (tmp.exists()) sys.deleteTree(tmp)
+        tmp.mkdirs()
+        try {
+            Ramdisk.extract(ramdisk, tmp, sys)
+            val init = File(tmp, "init")
+            val recoveryRc = File(tmp, "recovery.rc")
+            if (!init.isFile || !recoveryRc.isFile ||
+                !resolveGuest(tmp, "sbin/recovery", sys).isFile) return false
+            if (guest64Bit != null) checkInitAbi(init, guest64Bit)
+            val initRc = File(tmp, "init.rc")
+            if (sys.isSymlink(initRc) || initRc.isDirectory) sys.deleteTree(initRc)
+            initRc.writeText(
+                "# RetroBox: synthesized stock recovery; init.rc := recovery.rc\n" +
+                    recoveryRc.readText())
+            if (paths.recovery.exists()) sys.deleteTree(paths.recovery)
+            if (!tmp.renameTo(paths.recovery)) throw IOException("無法啟用 recovery 樹")
+            paths.recoveryImage.delete()
+            if (source != Source.UNKNOWN) {
+                File(paths.root, "recovery.source").writeText(
+                    if (source == Source.FIRMWARE) "firmware" else "upload")
+            }
+            return true
         } finally {
             if (tmp.exists()) sys.deleteTree(tmp)
         }

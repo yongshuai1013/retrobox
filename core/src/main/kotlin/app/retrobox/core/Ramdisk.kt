@@ -162,6 +162,42 @@ object Ramdisk {
         return false
     }
 
+    /**
+     * ramdisk（gzip+cpio 或裸 cpio）裡的條目名集合，不解資料本體。
+     * 給「這份 ramdisk 能不能合成 recovery」這類先判用；格式不對
+     * 回空集合，不丟例外（判不出就當沒有）。
+     */
+    fun entryNames(ramdisk: ByteArray): Set<String> {
+        val names = HashSet<String>()
+        runCatching {
+            val input: InputStream = if (ramdisk.size >= 2 &&
+                ramdisk[0] == 0x1f.toByte() && ramdisk[1] == 0x8b.toByte()
+            ) {
+                GZIPInputStream(ByteArrayInputStream(ramdisk))
+            } else {
+                ByteArrayInputStream(ramdisk)
+            }
+            val header = ByteArray(110)
+            while (true) {
+                input.readFully(header)
+                val magic = String(header, 0, 6, Charsets.ISO_8859_1)
+                if (magic != "070701" && magic != "070702") break
+                fun field(i: Int) = String(header, 6 + i * 8, 8, Charsets.ISO_8859_1).toLong(16)
+                val size = field(6)
+                val nameSize = field(11).toInt()
+                if (nameSize !in 1..4096 || size < 0 || size > 64L shl 20) break
+                val nameBytes = ByteArray(nameSize)
+                input.readFully(nameBytes)
+                input.skipFully(((4 - (110 + nameSize) % 4) % 4).toLong())
+                val name = String(nameBytes, 0, nameSize - 1, Charsets.UTF_8)
+                if (name == "TRAILER!!!") break
+                names += name.trimStart('/').removePrefix("./")
+                input.skipFully(size + (4 - size % 4) % 4)
+            }
+        }
+        return names
+    }
+
     fun extract(ramdisk: ByteArray, dest: File, sys: Sys) {
         // boot.img 的 ramdisk 是 gzip+cpio；zImage 抽出的是裸 cpio。
         val input: InputStream = if (ramdisk.size >= 2 &&
