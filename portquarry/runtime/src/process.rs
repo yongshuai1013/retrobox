@@ -870,11 +870,6 @@ impl Process {
         }
     }
 
-    pub fn set_radios(&self, bluetooth: bool, cellular: bool) {
-        if let Some(firmware) = &self.firmware {
-            firmware.set_radios(bluetooth, cellular);
-        }
-    }
 
     /// The host's battery, for the status bar and for SpringBoard.
     pub fn set_battery(&mut self, battery: crate::battery::HostBattery) {
@@ -3645,8 +3640,9 @@ impl Process {
             self.mach
                 .follow_network(
                     firmware.network_enabled(),
-                    firmware.radios().0,
-                    firmware.radios().1,
+                    firmware.radios().bluetooth,
+                    firmware.radios().cellular,
+                    firmware.radios().airplane,
                     &mut self.cpu.mem,
                     &mut self.vm,
                 );

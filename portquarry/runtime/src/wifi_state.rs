@@ -1,13 +1,34 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// The guest's own radio switches, as its Settings app leaves them in the
+/// data volume's preference plists. The host sets no master switch: what
+/// the guest turns on shows, what it turns off disappears.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct GuestRadios {
+    pub(crate) airplane: bool,
+    pub(crate) bluetooth: bool,
+    /// The cellular bearer. The guest's Cellular Data toggle talks to
+    /// CommCenter, which this runtime does not fake yet, so the bearer
+    /// follows airplane mode alone until that daemon shape lands.
+    pub(crate) cellular: bool,
+}
+
+impl Default for GuestRadios {
+    fn default() -> Self {
+        Self { airplane: false, bluetooth: true, cellular: true }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WifiState {
     path: Option<PathBuf>,
     powered: Cell<Option<bool>>,
+    preferences: Option<PathBuf>,
+    radios: RefCell<Option<(std::time::Instant, GuestRadios)>>,
 }
 
 impl WifiState {
@@ -39,11 +60,35 @@ impl WifiState {
         Ok(Self {
             path: Some(path),
             powered: Cell::new(powered),
+            preferences: Some(volume.join("preferences")),
+            radios: RefCell::new(None),
         })
     }
 
     pub(crate) fn powered(&self, default: bool) -> bool {
         self.powered.get().unwrap_or(default)
+    }
+
+    /// The guest's radio switches right now, re-read from its preference
+    /// plists at most four times a second: airplane mode from
+    /// com.apple.radios.plist (where RadiosPreferences stores it) and
+    /// Bluetooth from com.apple.Bluetooth.plist's ControllerPowerState.
+    pub(crate) fn radios(&self) -> GuestRadios {
+        let Some(preferences) = &self.preferences else {
+            return GuestRadios::default();
+        };
+        if let Some((checked, radios)) = *self.radios.borrow() {
+            if checked.elapsed() < std::time::Duration::from_millis(250) {
+                return radios;
+            }
+        }
+        let airplane = plist_flag(&preferences.join("com.apple.radios.plist"),
+            &["AirplaneMode", "airplaneMode"]).unwrap_or(false);
+        let bluetooth = plist_flag(&preferences.join("com.apple.Bluetooth.plist"),
+            &["ControllerPowerState"]).unwrap_or(true);
+        let radios = GuestRadios { airplane, bluetooth, cellular: !airplane };
+        *self.radios.borrow_mut() = Some((std::time::Instant::now(), radios));
+        radios
     }
 
     pub(crate) fn set_power(&self, powered: bool) -> io::Result<()> {
@@ -58,6 +103,16 @@ impl WifiState {
         self.powered.set(Some(powered));
         Ok(())
     }
+}
+
+fn plist_flag(path: &Path, keys: &[&str]) -> Option<bool> {
+    let value = plist::Value::from_file(path).ok()?;
+    let dictionary = value.as_dictionary()?;
+    keys.iter().find_map(|key| match dictionary.get(*key)? {
+        plist::Value::Boolean(flag) => Some(*flag),
+        plist::Value::Integer(number) => number.as_signed().map(|n| n != 0),
+        _ => None,
+    })
 }
 
 /// Seeds the network preferences of a new guest data volume with the one Wi-Fi service on `en0`,
@@ -121,6 +176,25 @@ fn network_service() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn radios_follow_the_guest_preference_plists() {
+        let volume = tempfile::tempdir().unwrap();
+        let preferences = volume.path().join("preferences");
+        std::fs::create_dir(&preferences).unwrap();
+        let write = |name: &str, key: &str, value: plist::Value| {
+            let dictionary: plist::Dictionary =
+                [(key.to_owned(), value)].into_iter().collect();
+            plist::Value::Dictionary(dictionary)
+                .to_file_binary(preferences.join(name)).unwrap();
+        };
+        write("com.apple.radios.plist", "AirplaneMode", plist::Value::Boolean(true));
+        write("com.apple.Bluetooth.plist", "ControllerPowerState",
+            plist::Value::Integer(0.into()));
+        let state = super::WifiState::mount(volume.path()).unwrap();
+        let radios = state.radios();
+        assert!(radios.airplane && !radios.bluetooth && !radios.cellular);
+    }
+
+    #[test]
     fn network_service_is_seeded_once() {
         let volume = tempfile::tempdir().unwrap();
         super::seed_network_service(volume.path()).unwrap();
@@ -135,7 +209,7 @@ mod tests {
 }
 
 /// Seeds the Bluetooth preferences with the controller powered on, matching the
-/// fake Bluetooth toggle's default. A guest's own preferences are left as they are.
+/// guest Bluetooth switch's default. A guest's own preferences are left as they are.
 pub(crate) fn seed_bluetooth(volume: &Path) -> io::Result<()> {
     let directory = volume.join("preferences");
     match std::fs::create_dir(&directory) {

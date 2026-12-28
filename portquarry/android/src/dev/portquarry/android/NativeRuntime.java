@@ -83,7 +83,6 @@ final class NativeRuntime {
     /** Turns Guest network access on or off while the guest runs. */
     static native void nativeSetNetwork(boolean enabled);
     /** Fake Bluetooth / cellular toggles; cellular is a second network bearer. */
-    static native void nativeSetRadios(boolean bluetooth, boolean cellular);
     /** Any thread. How many times iOS 6 tried to use the network while Guest network access was off. */
     static native long nativeBlockedNetworkAttempts();
     /** Any thread. Selects the original window server or bitmaps for system apps. */

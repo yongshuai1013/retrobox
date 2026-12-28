@@ -115,18 +115,6 @@ public abstract class IosGuestHost extends Activity {
         });
     }
 
-    /** Apply guest-settings toggles (network/radios/window server) to the running guest. */
-    public static void applyGuestSettings() {
-        IosGuestHost host = activeInstance;
-        if (host == null) return;
-        NativeRuntime.nativeSetWindowServer(
-            host.preferences.getBoolean(WINDOW_SERVER_KEY, true));
-        host.worker.post(() -> {
-            NativeRuntime.nativeSetNetwork(host.preferences.getBoolean(NETWORK_KEY, true));
-            host.applyRadios();
-        });
-    }
-
     /**
      * Whole-guest backup for the guest settings page (same shape as Android
      * guests there): one .pqbackup file with every record and imported app,
@@ -266,10 +254,6 @@ public abstract class IosGuestHost extends Activity {
     private static final int EXPORT_ALL = 9;
     private static final int IMPORT_ALL = 10;
     private static final String FIRMWARE_KEY = "firmware";
-    private static final String NETWORK_KEY = "guestNetwork";
-    private static final String BLUETOOTH_KEY = "fakeBluetooth";
-    private static final String CELLULAR_KEY = "fakeCellular";
-    private static final String WINDOW_SERVER_KEY = "uikitWindowServer";
     private static final String SAFARI_ADDRESS = "safariAddress";
     private static final String APPEARANCE_KEY = "appearance";
     private static final String APPEARANCE_SYSTEM = "system";
@@ -375,7 +359,7 @@ public abstract class IosGuestHost extends Activity {
         applyPalette(dark);
         setTheme(themeFor(dark));
         super.onCreate(state);
-        NativeRuntime.nativeSetWindowServer(preferences.getBoolean(WINDOW_SERVER_KEY, true));
+        NativeRuntime.nativeSetWindowServer(true);
         File crashReport = DiagnosticLog.startCrashRecord(this, diagnosticDetails());
         if (preferences.getBoolean(DiagnosticLog.ENABLED_KEY, false)) DiagnosticLog.start(this, diagnosticDetails());
         if (crashReport != null) offerCrashReport();
@@ -798,42 +782,6 @@ public abstract class IosGuestHost extends Activity {
                 dialog.dismiss();
                 openSystemApp("Photos", "com.apple.mobileslideshow", null);
             });
-            android.widget.Switch network = new android.widget.Switch(themedContext());
-            network.setText("Guest network access");
-            network.setTextColor(TEXT);
-            network.setMinHeight(dp(48));
-            network.setChecked(preferences.getBoolean(NETWORK_KEY, true));
-            network.setOnCheckedChangeListener((button, checked) -> {
-                preferences.edit().putBoolean(NETWORK_KEY, checked).apply();
-                // The running guest follows at once; the guest lives on the worker thread.
-                worker.post(() -> NativeRuntime.nativeSetNetwork(checked));
-            });
-            panel.addView(network, new LinearLayout.LayoutParams(-1, -2));
-            // Fake radios: Bluetooth shape and a cellular bearer. Traffic flows
-            // while Wi-Fi (guest switch) or cellular is on, under the master above.
-            for (String[] radio : new String[][] {
-                    {BLUETOOTH_KEY, "Bluetooth"}, {CELLULAR_KEY, "Cellular data (3G)"}}) {
-                android.widget.Switch toggle = new android.widget.Switch(themedContext());
-                toggle.setText(radio[1]);
-                toggle.setTextColor(TEXT);
-                toggle.setMinHeight(dp(48));
-                toggle.setChecked(preferences.getBoolean(radio[0], true));
-                toggle.setOnCheckedChangeListener((button, checked) -> {
-                    preferences.edit().putBoolean(radio[0], checked).apply();
-                    worker.post(this::applyRadios);
-                });
-                panel.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
-            }
-            android.widget.Switch windowServer = new android.widget.Switch(themedContext());
-            windowServer.setText("Window server rendering");
-            windowServer.setTextColor(TEXT);
-            windowServer.setMinHeight(dp(48));
-            windowServer.setChecked(preferences.getBoolean(WINDOW_SERVER_KEY, true));
-            windowServer.setOnCheckedChangeListener((button, checked) -> {
-                preferences.edit().putBoolean(WINDOW_SERVER_KEY, checked).apply();
-                NativeRuntime.nativeSetWindowServer(checked);
-            });
-            panel.addView(windowServer, new LinearLayout.LayoutParams(-1, -2));
         }
         if (firmwareRoot() != null) {
             addHeading(panel, "Guest files");
@@ -1427,14 +1375,10 @@ public abstract class IosGuestHost extends Activity {
     private void openHome() {
         File root = firmwareRoot();
         if (root == null || busy) return;
-        boolean network = preferences.getBoolean(NETWORK_KEY, true);
+        boolean network = true;
         startGuest("iOS 6", () -> openHomeGuest(root, network));
     }
 
-    private void applyRadios() {
-        NativeRuntime.nativeSetRadios(preferences.getBoolean(BLUETOOTH_KEY, true),
-            preferences.getBoolean(CELLULAR_KEY, true));
-    }
 
     private void openHomeGuest(File root, boolean network) throws IOException {
         File archive = copyBuzzBee();
@@ -1446,7 +1390,6 @@ public abstract class IosGuestHost extends Activity {
                 getCacheDir().getAbsolutePath(), deviceDataPath(), documentsDirectory().getAbsolutePath(),
                 network);
             homeRunning = true;
-            applyRadios();
         } finally {
             if (archive != null && !archive.delete()) Log.w(TAG, "Unable to remove the temporary BuzzBee archive");
         }
@@ -1470,8 +1413,7 @@ public abstract class IosGuestHost extends Activity {
             apps.append(application.getName());
         }
         return "Firmware: " + (root == null ? "not installed" : "iOS 6.0 (10A403) " + root.getName())
-            + "\nOptions: guestNetwork=" + preferences.getBoolean(NETWORK_KEY, true)
-            + ", uikitWindowServer=" + preferences.getBoolean(WINDOW_SERVER_KEY, true)
+            + "\nOptions: guest radios follow the guest Settings switches"
             + "\nApps: " + (apps.length() == 0 ? "none" : apps);
     }
 
@@ -2081,7 +2023,7 @@ public abstract class IosGuestHost extends Activity {
             };
             File root = firmwareRoot();
             if (writing && running && root != null) {
-                boolean network = preferences.getBoolean(NETWORK_KEY, true);
+                boolean network = true;
                 startGuest("iOS 6", () -> { task.run(); openHomeGuest(root, network); });
             } else worker.post(() -> { if (writing) closeGuest(); task.run(); });
         }
@@ -2218,7 +2160,7 @@ public abstract class IosGuestHost extends Activity {
         };
         File root = firmwareRoot();
         if (action != EXPORT_DATA && root != null && running) {
-            boolean network = preferences.getBoolean(NETWORK_KEY, true);
+            boolean network = true;
             // startGuest closes the guest and suspended apps on the worker before changing data.
             startGuest("iOS 6", () -> {
                 change.run();
@@ -2235,7 +2177,7 @@ public abstract class IosGuestHost extends Activity {
     private void openBundledApplication() {
         File root = firmwareRoot();
         if (root == null || busy) return;
-        boolean network = preferences.getBoolean(NETWORK_KEY, true);
+        boolean network = true;
         startGuest("BuzzBee", () -> {
             File archive = copyBuzzBee();
             if (archive == null) throw new IOException("BuzzBee is not bundled in this build.");
@@ -2290,7 +2232,7 @@ public abstract class IosGuestHost extends Activity {
     private void openApplication(Uri uri) {
         File root = firmwareRoot();
         if (root == null || busy) return;
-        boolean network = preferences.getBoolean(NETWORK_KEY, true);
+        boolean network = true;
         startGuest("IPA", () -> {
             try {
                 // Local document providers can give Rust direct, seekable access to the ZIP.
@@ -2350,7 +2292,7 @@ public abstract class IosGuestHost extends Activity {
     private void openSystemApp(String title, String identifier, String url) {
         File root = firmwareRoot();
         if (root == null || busy) return;
-        boolean network = url != null || preferences.getBoolean(NETWORK_KEY, true);
+        boolean network = url != null || true;
         worker.post(() -> {
             try {
                 if (guestOpen && NativeRuntime.nativeOpenShortcut(identifier, network, url)) return;
@@ -2477,9 +2419,9 @@ public abstract class IosGuestHost extends Activity {
         blockedNetworkAttempts = blocked;
         if (toldAboutNetwork) return;
         toldAboutNetwork = true;
-        DiagnosticLog.write("iOS 6 tried to use the network while Guest network access was off");
+        DiagnosticLog.write("iOS 6 tried to use the network while its radios were off");
         onUi(() -> Toast.makeText(this,
-            "iOS 6 tried to use the network. Turn on Guest network access in Settings to allow it.",
+            "iOS 6 tried to use the network. Turn on Wi-Fi or cellular data in Settings to allow it.",
             Toast.LENGTH_LONG).show());
     }
 

@@ -31,11 +31,8 @@ pub struct Firmware {
     /// Whether the host lets the guest use its network. The host can change it while the guest
     /// runs; every process of a session shares it.
     network: Rc<Cell<bool>>,
-    /// Fake radios (RetroBox): Bluetooth and cellular toggles, on by default.
-    /// Cellular is a second bearer: guest traffic flows while either Wi-Fi
-    /// (guest switch) or cellular is on, under the host network master switch.
-    bluetooth: Rc<Cell<bool>>,
-    cellular: Rc<Cell<bool>>,
+    /// The guest's radio switches live in its own preference plists (see
+    /// WifiState::radios); the host sets no master switch over them.
     pub(crate) wifi: Rc<crate::wifi_state::WifiState>,
     pub(crate) brightness: Rc<crate::brightness::Brightness>,
     pub(crate) wall_clock: Rc<crate::wall_clock::WallClock>,
@@ -164,8 +161,6 @@ impl Firmware {
             launch_observer: None,
             verified_window_server_cache: Rc::default(),
             network: Rc::default(),
-            bluetooth: Rc::new(Cell::new(true)),
-            cellular: Rc::new(Cell::new(true)),
             wifi: Rc::default(),
             brightness: Rc::default(),
             wall_clock: Rc::default(),
@@ -256,17 +251,16 @@ impl Firmware {
         }
     }
 
+    /// Traffic flows while a guest bearer is on: its Wi-Fi switch joined
+    /// to the virtual network, or the cellular bearer (off in airplane
+    /// mode). The host network cell only says the bearer exists.
     pub(crate) fn network_online(&self) -> bool {
-        self.network_enabled() && (self.wifi.powered(true) || self.cellular.get())
+        self.network_enabled()
+            && (self.wifi.powered(true) || self.wifi.radios().cellular)
     }
 
-    pub fn set_radios(&self, bluetooth: bool, cellular: bool) {
-        self.bluetooth.set(bluetooth);
-        self.cellular.set(cellular);
-    }
-
-    pub(crate) fn radios(&self) -> (bool, bool) {
-        (self.bluetooth.get(), self.cellular.get())
+    pub(crate) fn radios(&self) -> crate::wifi_state::GuestRadios {
+        self.wifi.radios()
     }
 
     /// Seeds a new device data directory from the firmware, or reopens a previously created one.

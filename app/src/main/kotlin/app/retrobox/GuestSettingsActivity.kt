@@ -115,33 +115,18 @@ class GuestSettingsActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
 
-    /** iOS 客體設定：與 Android 客體同一頁形狀，開關寫 portquarry 偏好並即時套到執行中客體。 */
+    /** iOS 客體設定：照 Android 客體形狀，只備份／還原／壓回 IPSW。
+     *  網路／藍牙／行動／飛航跟客體內部 Settings 的開關走，宿主不另設總開關。 */
     private fun iosSettings() {
-        val prefs = getSharedPreferences("portquarry", MODE_PRIVATE)
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val p = dp(20)
             setPadding(p, p, p, p)
         }
-        fun toggle(label: String, key: String, top: Int) {
-            column.addView(Switch(this).apply {
-                text = label
-                textSize = 16f
-                isChecked = prefs.getBoolean(key, true)
-                setOnCheckedChangeListener { _, on ->
-                    prefs.edit().putBoolean(key, on).apply()
-                    IosGuestHost.applyGuestSettings()
-                }
-            }, row(top))
-        }
-        toggle("Guest network access", "guestNetwork", 0)
-        toggle("Bluetooth", "fakeBluetooth", 16)
-        toggle("Cellular data (3G)", "fakeCellular", 16)
-        toggle("Window server rendering", "uikitWindowServer", 16)
         column.addView(TextView(this).apply {
             setText(R.string.backup_section)
             textSize = 16f
-        }, row(24))
+        }, row(0))
         column.addView(note(R.string.ios_backup_note), row(4))
         iosBackupButton = Button(this).apply {
             setText(R.string.ios_backup_guest)

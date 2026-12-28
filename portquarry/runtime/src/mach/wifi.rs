@@ -45,9 +45,11 @@ pub(super) struct Wifi {
     state: Rc<WifiState>,
     /// Whether the host lets the guest use its network.
     network: bool,
-    /// Fake Bluetooth / cellular toggles for the status bar shape.
+    /// The guest's own Bluetooth / cellular / airplane switches, mirrored
+    /// for the status bar shape.
     pub(super) bluetooth: bool,
     pub(super) cellular: bool,
+    pub(super) airplane: bool,
     /// Whether the clients were last told the virtual network is joined.
     online: bool,
     scans: HashMap<u32, Instant>,
@@ -91,6 +93,7 @@ impl Mach {
         self.wifi.network = network;
         self.wifi.bluetooth = true;
         self.wifi.cellular = true;
+        self.wifi.airplane = false;
         self.wifi.online = self.wifi.online();
         self.services.insert(SERVICE.to_vec(), name);
         Some(())
@@ -105,12 +108,17 @@ impl Mach {
         network: bool,
         bluetooth: bool,
         cellular: bool,
+        airplane: bool,
         memory: &mut Memory,
         vm: &mut Vm,
     ) {
-        if self.wifi.bluetooth != bluetooth || self.wifi.cellular != cellular {
+        if self.wifi.bluetooth != bluetooth
+            || self.wifi.cellular != cellular
+            || self.wifi.airplane != airplane
+        {
             self.wifi.bluetooth = bluetooth;
             self.wifi.cellular = cellular;
+            self.wifi.airplane = airplane;
             self.status_bar_changed();
         }
         if self.wifi.manager.is_none() {

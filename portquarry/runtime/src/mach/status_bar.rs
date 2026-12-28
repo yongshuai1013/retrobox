@@ -92,8 +92,8 @@ impl Mach {
     /// apps. SpringBoard has no CommCenter to ask, so its own record says
     /// "Searching..." with no bars; forwarded as-is it overwrites the fake
     /// record on the desktop, while apps show RetroBox. Patching the carrier,
-    /// signal, Bluetooth and data-network fields in transit keeps both bars
-    /// in agreement, and the host toggles still gate what shows.
+    /// signal, Bluetooth, airplane and data-network fields in transit keeps
+    /// both bars in agreement with the guest's own radio switches.
     pub(super) fn rewrite_status_bar_post(&mut self, bytes: &mut [u8]) {
         self.note_status_bar_post(bytes);
         let Some((clock_offset, battery_offset)) = layout(bytes.len()) else {
@@ -115,6 +115,7 @@ impl Mach {
             bytes[CARRIER_ITEM] = 0;
         }
         bytes[BLUETOOTH_ITEM] = u8::from(self.wifi.bluetooth);
+        bytes[AIRPLANE_ITEM] = u8::from(self.wifi.airplane);
         if self.wifi_online() || self.wifi.cellular {
             bytes[DATA_NETWORK_ITEM] = 1;
             let (bars, network) = if self.wifi_online() {
@@ -185,6 +186,7 @@ impl Mach {
             self.wifi_online(),
             self.wifi.bluetooth,
             self.wifi.cellular,
+            self.wifi.airplane,
         );
         let length = record.len() as u32;
         let Ok(address) = vm.allocate(memory, length, 3) else {
@@ -244,6 +246,7 @@ const WIFI_NETWORK: u32 = 5;
 const WIFI_BARS: u32 = 3;
 /// Fake cellular: signal bars item, carrier item, Bluetooth item (iOS 6 order),
 /// the 3G data-network type, and the carrier name shown.
+const AIRPLANE_ITEM: usize = 2;
 const SIGNAL_ITEM: usize = 3;
 const CARRIER_ITEM: usize = 4;
 const BLUETOOTH_ITEM: usize = 9;
@@ -267,6 +270,7 @@ fn record(
     wifi: bool,
     bluetooth: bool,
     cellular: bool,
+    airplane: bool,
 ) -> Vec<u8> {
     let (size, clock_offset, battery_offset) = if wide {
         (1964, 0x18, 0x600)
@@ -293,6 +297,9 @@ fn record(
     }
     if bluetooth {
         data[BLUETOOTH_ITEM] = 1;
+    }
+    if airplane {
+        data[AIRPLANE_ITEM] = 1;
     }
     if wifi || cellular {
         // The Wi-Fi signal's bars and the data network type come right before the battery.
@@ -334,7 +341,7 @@ mod tests {
         assert_eq!(clock, "下午1:52".as_bytes());
         // Until SpringBoard's own minute timer posts the next minute.
         assert_eq!(clock_text(&app.clock, now + 60), clock);
-        let record = record(false, &clock, HostBattery::default(), false, false, false);
+        let record = record(false, &clock, HostBattery::default(), false, false, false, false);
         assert_eq!(&record[0x17..0x17 + 11], "下午1:52\0".as_bytes());
     }
 
@@ -362,10 +369,12 @@ mod tests {
 
         springboard.wifi.cellular = false;
         springboard.wifi.bluetooth = false;
+        springboard.wifi.airplane = true;
         springboard.rewrite_status_bar_post(&mut posted);
         assert_eq!(posted[SIGNAL_ITEM], 0);
         assert_eq!(posted[CARRIER_ITEM], 0);
         assert_eq!(posted[BLUETOOTH_ITEM], 0);
+        assert_eq!(posted[AIRPLANE_ITEM], 1);
     }
 
     #[test]

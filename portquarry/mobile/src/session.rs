@@ -588,9 +588,6 @@ impl GuestSession {
         self.process.set_network(enabled);
     }
 
-    pub fn set_radios(&mut self, bluetooth: bool, cellular: bool) {
-        self.process.set_radios(bluetooth, cellular);
-    }
 
     pub fn render(&mut self, timeout: Duration) -> io::Result<Option<ScreenFrame>> {
         self.render_with_output(timeout, &mut io::sink(), &mut io::sink())
