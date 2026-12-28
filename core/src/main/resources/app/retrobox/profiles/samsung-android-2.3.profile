@@ -138,3 +138,18 @@ fi
 setprop wlan.driver.status ok
 exec /system/bin/sleep 2
 END
+system/etc/rb-supplicant.sh <<END
+#!/system/bin/sh
+# S II（GT-I9100）sh 跑共用版 trap+while+子殼形狀 34ms SIGSEGV
+# （diag 1849，wpa_supplicant 秒死→Wi-Fi Error）；trap 已多餘：
+# 引擎把 ctl.stop=wpa_supplicant 改寫成不存在的服務名，stop 送
+# 不到 stub。改一行 exec toolbox sleep 保 running 形狀。
+exec /system/bin/toolbox sleep 3600
+END
+system/etc/rb-bt-stub.sh <<END
+#!/system/bin/sh
+# 同 rb-supplicant.sh：共用版 trap+子殼形狀在 S II sh 秒崩
+# （diag 1849 btld signal 11）。exec sleep 後 soft_onoff=0 的
+# stop 以 TERM 殺掉 sleep→stopped→寫 /dev/rb/bt 0，正是原廠形狀。
+exec /system/bin/toolbox sleep 3600
+END
