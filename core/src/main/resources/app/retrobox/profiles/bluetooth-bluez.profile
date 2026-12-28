@@ -34,6 +34,9 @@ system/etc/rb-bt-stub.sh <<END
 # sh 迴圈保持 running，radiod 註冊 org.bluez。
 trap '' TERM
 while true; do
-    sleep 3600
+    # 子殼隔離：sleep exec 失敗（Samsung 腳本形狀）時只有子殼死、
+    # 父殼繼續迴圈；服務恆 running，radiod 的 org.bluez 不會被放掉
+    # （diag1005 btld stub 秒死→bluedroid 逾時＋D-Bus fallback 撲空）。
+    ( sleep 3600 )
 done
 END

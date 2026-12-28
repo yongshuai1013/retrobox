@@ -46,7 +46,11 @@ system/etc/rb-supplicant.sh <<END
 # running 成功，radiod socket 本來就常駐，形狀一致。
 trap '' TERM
 while true; do
-    sleep 3600
+    # 子殼隔離：Samsung 的 /system/bin/sleep 是腳本形狀，exec 會失敗；
+    # 非互動 sh 遇 simple command exec 失敗會直接退出（diag1005：
+    # stub 一被判死 init.svc 就 stopped，radiod 跟著收攤）。父殼留在
+    # 迴圈裡重試，服務形狀恆 running。
+    ( sleep 3600 )
 done
 END
 system/etc/rb-dhcp.sh <<END

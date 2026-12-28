@@ -196,8 +196,15 @@ Wpa::Network* Wpa::target() {
 }
 
 void Wpa::evaluate(int delayMs) {
+    if (!running_ || !driver_ || userDisconnected_) {
+        r_.loop.cancel(timer_);
+        return;
+    }
+    /* 主機 net 訊息一波波進來時（hostChanged 每次都 evaluate(800)），
+     * 已經排程的評估不要一直往後推；只有 ≤200ms 的緊急評估
+     * （SELECT/RECONNECT/ENABLE）才重排提前。 */
+    if (timer_ > 0 && delayMs > 200) return;
     r_.loop.cancel(timer_);
-    if (!running_ || !driver_ || userDisconnected_) return;
     timer_ = r_.loop.after(delayMs, [this]() {
         timer_ = 0;
         Network* t = target();
@@ -248,9 +255,13 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
     std::string cmd = stripIfname(raw);
     if (cmd.empty()) return "FAIL\n";
     std::string verb = word(cmd, 0);
+    /* 框架還在送命令（STATUS/SCAN 照送）就是 supplicant 還活著：
+     * init.svc 的暫態 stopped（stub 被判死、ctl.stop 競態）不該把
+     * running_ 關掉。任何命令都先 revive 取消待決定的停止；
+     * 真正的關 Wi-Fi 框架會停送命令，寬限期到才會真的收攤。 */
+    if (verb != "TERMINATE") revive();
     if (verb == "ATTACH") {
         if (std::find(monitors_.begin(), monitors_.end(), from) == monitors_.end()) monitors_.push_back(from);
-        if (!running_) serviceState(true);
         return "OK\n";
     }
     if (verb == "DETACH") {
@@ -460,14 +471,14 @@ std::string Wpa::command(const std::string& raw, const std::string& from) {
     return "OK\n";
 }
 
-void Wpa::serviceState(bool running) {
-    if (running) {
-        if (running_) return;
-        running_ = true;
-        driver_ = true;
-        userDisconnected_ = false;
-        state_ = DISCONNECTED;
-        current_ = -1;
+void Wpa::revive() {
+    r_.loop.cancel(stopTimer_);
+    if (running_) return;
+    running_ = true;
+    driver_ = true;
+    /* 冷啟動才讀存檔；暫態 stop 後復活不能重讀，網路 id 會被重編號，
+     * 客體框架記著的 id 就對不上了（沿用記憶中的網路清單）。 */
+    if (networks_.empty()) {
         load();
         // 第一次使用：預先記住手機目前的網路，開啟 WiFi 就直接連上。
         if (networks_.empty()) {
@@ -479,15 +490,33 @@ void Wpa::serviceState(bool running) {
             networks_.push_back(n);
             save();
         }
-        evaluate(1500);
+    }
+    evaluate(300);
+}
+
+void Wpa::serviceState(bool running) {
+    if (running) {
+        revive();
         return;
     }
     if (!running_) return;
-    disconnect(true);
-    event("CTRL-EVENT-TERMINATING - signal 15 received");
-    monitors_.clear();
-    r_.loop.cancel(scanTimer_);
-    running_ = false;
+    /* diag1005（Samsung 2.3.3）：init.svc.wpa_supplicant 會在 stub
+     * 佔位程序死亡時變 stopped，但框架的 ctrl 連線從頭到尾沒斷
+     * （STATUS 照送、也照常 SELECT_NETWORK）。舊行為在這裡把
+     * running_ 關掉就再也沒起來：evaluate 全被 gate 擋死，
+     * STATUS 永遠 DISCONNECTED、連線事件永遠不發。
+     * 改成寬限制：stop 後 3 秒內有任何命令或再次 start 就取消；
+     * 真正關 Wi-Fi 框架會停送命令，逾時才真的收攤。 */
+    r_.loop.cancel(stopTimer_);
+    stopTimer_ = r_.loop.after(3000, [this]() {
+        stopTimer_ = 0;
+        if (!running_) return;
+        disconnect(true);
+        event("CTRL-EVENT-TERMINATING - signal 15 received");
+        monitors_.clear();
+        r_.loop.cancel(scanTimer_);
+        running_ = false;
+    });
 }
 
 void Wpa::hostChanged() {

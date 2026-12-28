@@ -138,6 +138,8 @@ private:
     Network* find(int id);
     Network* target();
     void evaluate(int delayMs);
+    /** 客體還在用 ctrl socket 就代表 supplicant 活著：取消待決定的停止。 */
+    void revive();
     void associate(int id);
     void disconnect(bool announce);
     std::string quotedSsid() const;
@@ -152,6 +154,7 @@ private:
     int current_ = -1;    // 已連線的網路
     int timer_ = 0;
     int scanTimer_ = 0;
+    int stopTimer_ = 0;
     bool running_ = false;
     bool driver_ = true;
     bool userDisconnected_ = false;
@@ -247,6 +250,7 @@ private:
     uint32_t serial_ = 0;
     int retry_ = 0;
     bool running_ = false;
+    bool everStarted_ = false;  /* 註冊過 org.bluez 後就不再放掉（sticky） */
     bool owned_ = false;
 
     std::string name_ = "RetroBox";

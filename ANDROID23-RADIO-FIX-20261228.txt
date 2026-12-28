@@ -1,0 +1,85 @@
+Android 2.3.3（Samsung GT-I9000, sdk10, native=false）Wi-Fi 連不上、
+藍牙卡「Turning on…」修復（diag1005，2026-12-28）
+
+症狀
+----
+Wi-Fi 開啟、掃描得到「RetroBox」，點下去永遠連不上（設定頁一直
+Scanning / Remembered）；藍牙設定停在「Turning on…」。
+
+Wi-Fi 根因（radiod）
+--------------------
+radiod.log：服務 wpa 在開機初期啟動→停止→啟動→停止→啟動，第三次
+ATTACH 成功、STATUS 正常回 DISCONNECTED，但隨後一記「服務 wpa：
+停止」之後，客體框架的 ctrl 連線從未中斷（STATUS/SCAN/SELECT_NETWORK
+照送），radiod 卻再也沒有任何 STATE-CHANGE 事件，STATUS 永遠
+DISCONNECTED。
+
+原因：init.svc.wpa_supplicant 在佔位 stub 程序死亡時變 stopped →
+init.retrobox.rc 觸發器寫 /dev/rb/wpa 0 → radiod serviceState(false)
+直接把 running_ 關掉並清掉 monitors_。框架後續不再 ATTACH（它的
+socket 還活著），running_ 永遠 false → evaluate() 每次都被 gate
+（!running_）擋下 → 永不 associate → 永不發 CONNECTED 事件。
+
+stub 為何會死：rb-supplicant.sh 是 `trap '' TERM; while true; do
+sleep 3600; done`。Samsung 的 /system/bin/sleep 是腳本形狀，exec
+失敗時非互動 sh 會直接退出（simple command exec 失敗），佔位程序
+跟著死掉。AOSP 客體的 sleep 可正常 exec，所以只有 Samsung 型中招。
+
+藍牙根因（radiod）
+------------------
+radiod.log：服務 bt 啟動 → 連上客體 D-Bus 並 RequestName org.bluez
+成功 → 緊接著服務 bt 停止 → ReleaseName 放掉名字。客體端
+bluedroid 先 ctl.start=btld（stub 確實有 exec），輪詢 init.svc.btld
+卻永遠等不到 running（translated 客體的 init.svc.* prop 走不到
+system_server 的 property 讀取面，prop.log 全程無 init.svc.*），
+20 次重試逾時後改走 AOSP fallback BluetoothEventLoop 用 D-Bus 找
+org.bluez——名字卻已被 radiod 放掉，ServiceUnknown 刷屏，藍牙
+永遠 TURNING_ON。
+
+修法
+----
+1. radiod WPA（native/radiod/wifi/wpa_supplicant.cpp, radiod.h）
+   - serviceState(false) 改寬限：stop 後 3 秒才真的收攤（disconnect +
+     TERMINATING + 清 monitors + running_=false）。
+   - 新增 revive()：任何 ctrl 命令（STATUS/SCAN/ATTACH/SELECT…，
+     TERMINATE 除外）進來就先取消待決定的停止；running_ 若已 false
+     則復活（冷啟動才 load 存檔+種子網路，暫態復活沿用記憶中的
+     網路清單，避免 id 被重編號讓客體框架的 SELECT_NETWORK 對不上）。
+   - ATTACH 不再依賴 serviceState(true) 才復活（revive 已在命令入口）。
+   - evaluate() 防飢餓：主機 net 訊息波波進來（hostChanged 每次都
+     evaluate(800)）時，已排程的評估不再被一直往後推；只有
+     ≤200ms 緊急評估（SELECT/RECONNECT/ENABLE）能提前重排。
+
+2. radiod Bluez（native/radiod/bluetooth/bluez.cpp, radiod.h）
+   - org.bluez 註冊改 sticky：serviceState(true) 後 everStarted_=true，
+     之後的 bt=0 暫態寫入只回報 host 狀態，不再 ReleaseName、retry
+     也不取消；D-Bus 連線中斷只要 everStarted_ 就自動重連重註冊。
+   - guest 真的關藍牙由框架狀態機負責（adapter Powered 形狀不變），
+     fake bluez 的 Manager/Adapter 介面（DefaultAdapter、GetProperties、
+     SetProperty…）足以接住 Samsung bluedroid 逾時後的 D-Bus fallback。
+
+3. 佔位 stub 子殼隔離（profiles）
+   - wifi-wpa-eth0.profile 的 rb-supplicant.sh 與
+     bluetooth-bluez.profile 的 rb-bt-stub.sh：迴圈內改
+     `( sleep 3600 )` 子殼執行。sleep exec 失敗時只有子殼退出，
+     父殼繼續迴圈，服務形狀恆 running。
+   - HTC 1.6 的真 stop 語意 stub 不動（GUEST_SUPPLICANT_STOP_REAL）。
+
+未驗證 / 風險
+-------------
+- 未在真機重測；sandbox 無 NDK，僅以主機 g++ -fsyntax-only -Wall
+  對 radiod 三個 cpp 做語法檢查（通過）。
+- Wi-Fi 連線後 DHCP 走既有 rb-dhcp.sh（dhcpcd_eth0 服務直接填
+  dhcp.<iface>.* prop 並 result=ok），本次未改動。
+- 藍牙走 fallback D-Bus 路徑後的完整狀態機（STATE_CHANGED 廣播、
+  設定頁顯示 ON）需真機確認；若 bluedroid 逾時後不再嘗試，
+  下一步才是引擎 prop 面鏡射 init.svc.*（本次未做，先以 sticky
+  註冊繞過）。
+
+重測要點（GT-I9000 / 2.3.3）
+---------------------------
+1. 開 Wi-Fi：掃描到 RetroBox 後點選，應在數秒內連上（radiod.log
+   應出現 wpa 事件 CTRL-EVENT-STATE-CHANGE …COMPLETED 與
+   「WiFi 已連線」）。
+2. 藍牙開啟：Settings 不再卡 Turning on…（D-Bus fallback 找到
+   org.bluez 後 BluetoothEventLoop 不再刷 ServiceUnknown）。

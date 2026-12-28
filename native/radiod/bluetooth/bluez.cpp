@@ -245,41 +245,45 @@ void Bluez::disconnectBus() {
 }
 
 void Bluez::serviceState(bool running) {
-    running_ = running;
-    r_.loop.cancel(retry_);
-    if (!running) {
-        setDiscovering(false);
-        pendingPairs_.clear();
-        discoverable_ = false;
+    if (running) {
+        running_ = true;
+        everStarted_ = true;
+        r_.loop.cancel(retry_);
+        updateName();
+        r_.toHost("state bt=1");
+        return;
     }
-    updateName();
-    r_.toHost(std::string("state bt=") + (running ? "1" : "0"));
+    /* diag1005（Samsung 2.3.3）：btld stub 一啟動就被判 stopped，
+     * /dev/rb/bt 立刻寫回 0。客體 bluedroid 輪詢不到 init.svc.btld
+     * （走不到 translated prop service）逾時後改走 D-Bus fallback，
+     * 但 org.bluez 已被放掉，BluetoothEventLoop 永遠 ServiceUnknown。
+     * org.bluez 註冊過一次就持有不放（sticky）：guest 真的關藍牙由
+     * 框架狀態機負責，使用者再開機時廣告名稱還在直接可用。 */
+    running_ = false;
+    setDiscovering(false);
+    pendingPairs_.clear();
+    discoverable_ = false;
+    r_.toHost("state bt=0");
 }
 
-/** bluetoothd「執行中」時持有 org.bluez，停止時放掉。 */
+/** bluetoothd/btld 啟動過後就持有 org.bluez，不再放掉（見 serviceState）。 */
 void Bluez::updateName() {
-    if (running_) {
-        if (!connectBus()) {
-            r_.loop.cancel(retry_);
-            retry_ = r_.loop.after(500, [this]() {
-                retry_ = 0;
-                updateName();
-            });
-            return;
-        }
-        if (!owned_) {
-            Writer w;
-            w.str(kBusName);
-            w.u32(4);  // DBUS_NAME_FLAG_DO_NOT_QUEUE
-            callBus("RequestName", "su", w.b);
-            owned_ = true;
-            logf("已在客體 D-Bus 註冊 org.bluez");
-        }
-    } else if (fd_ >= 0 && owned_) {
+    if (!everStarted_) return;
+    if (!connectBus()) {
+        r_.loop.cancel(retry_);
+        retry_ = r_.loop.after(500, [this]() {
+            retry_ = 0;
+            updateName();
+        });
+        return;
+    }
+    if (!owned_) {
         Writer w;
         w.str(kBusName);
-        callBus("ReleaseName", "s", w.b);
-        owned_ = false;
+        w.u32(4);  // DBUS_NAME_FLAG_DO_NOT_QUEUE
+        callBus("RequestName", "su", w.b);
+        owned_ = true;
+        logf("已在客體 D-Bus 註冊 org.bluez");
     }
 }
 
@@ -289,7 +293,7 @@ void Bluez::onData() {
     if (n <= 0) {
         logf("D-Bus 連線中斷");
         disconnectBus();
-        if (running_) retry_ = r_.loop.after(1000, [this]() {
+        if (everStarted_) retry_ = r_.loop.after(1000, [this]() {
             retry_ = 0;
             updateName();
         });
