@@ -126,3 +126,30 @@ vold aborts with "stack corruption detected (-fstack-protector)"
 killed by signal 7 with no logdw (supervisor pid inside the kill
 churn). Zygote imageless-fallback SIGSEGV x4 unchanged — next round
 after HIDL registration goes through.
+
+ROUND 3 (diag8new5, 20261228-1305 — with 5483aa1)
+-------------------------------------------------
+Progress: PTR rejections -> 0, extra/fd accounting failures -> 0,
+hwservicemanager receives every HIDL transaction. But registration
+still failed, now with status -2147483648 (INT_MIN =
+EX_TRANSACTION_FAILED / UNKNOWN_ERROR) x10, cascade still firing.
+
+Smoking gun in hwservicemanager's logdw, on EVERY transaction:
+    hw-Parcel: Buffer parent 137739423788 does not match expected parent 0
+137739423788 = 0x2011e8d02c — a pool VA written by OUR receive-side
+shim. We had rewritten PTR.parent (and FDA.parent) from the offsets
+index to h2g(parent object), guessing kernel behavior.
+
+Kernel truth (v5.10 drivers/android/binder.c, fetched):
+binder_fixup_parent() writes the child's NEW receiver buffer address
+into the parent payload at parent_offset — and NEVER modifies the
+parent field itself. There is no "->parent =" assignment anywhere in
+binder.c. The receiver's Parcel compares the parent field against
+the index it tracks while walking objects; our VA rewrite made every
+comparison fail, the stub returned EX_TRANSACTION_FAILED, and
+registerService surfaced INT_MIN.
+
+Fix (shim receive): leave parent (PTR and FDA) as the offsets index;
+on HAS_PARENT, memcpy the child's pool VA into
+xbase + poff[parent] + parent_offset (bounds-checked against the
+parent length). buffer rewrite and FDA fd installation unchanged.

@@ -1751,10 +1751,11 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
          */
         if (noff) {
             binder_size_t *offs = (binder_size_t *)((uint8_t *)buf + m->data_size);
-            /* ★ SG на приёме (kernel binder_defer_copy): payload'ы PTR
-             * лежат хвостом за смещениями — переназначаем buffer/parent
-             * в адреса нашего пула и ставим fd-массивы FDA на место.
-             * poff[i] — extra-смещение payload'а объекта i (только PTR). */
+            /* ★ SG на приёме (kernel binder_defer_copy + binder_fixup_parent):
+             * payload'ы PTR лежат хвостом за смещениями — buffer каждого
+             * переназначаем в адрес нашего пула, parent 欄位保持索引不動,
+             * 子位址寫進 parent 槽位,fd 陣列 FDA 裝進 parent payload。
+             * poff[i] — extra-смещение payload'а объекта i (только PTR)。 */
             uint64_t *poff = (uint64_t *)calloc(noff, sizeof(uint64_t));
             uint64_t ecur = 0, fdcursor = 0;
             uint8_t *xbase = (uint8_t *)buf + m->data_size + osz_g;
@@ -1783,8 +1784,23 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
                     }
                     poff[i] = ecur;
                     po->buffer = h2g(xbase + ecur);
-                    if ((po->flags & BINDER_BUFFER_FLAG_HAS_PARENT) && po->parent < noff)
-                        po->parent = h2g((uint8_t *)buf + offs[po->parent]);
+                    /* ★ kernel binder_fixup_parent: parent 欄位原樣保留
+                     * (offs 索引;接收端 Parcel 拿它跟自己的索引比對,改成
+                     * VA 會觸發 "Buffer parent %p does not match expected
+                     * parent" — diag8new5 hwservicemanager 每筆交易都印,
+                     * 回 EX_TRANSACTION_FAILED 給寄件端)。該寫的是子緩衝的
+                     * 新位址,寫進 parent payload 的 parent_offset 槽位。*/
+                    if ((po->flags & BINDER_BUFFER_FLAG_HAS_PARENT) &&
+                        po->parent < i && obj_off_ok(offs[po->parent], (size_t)m->data_size)) {
+                        const struct binder_buffer_object *pp =
+                            (const struct binder_buffer_object *)((uint8_t *)buf + offs[po->parent]);
+                        if (pp->type == BINDER_TYPE_PTR &&
+                            po->parent_offset + sizeof(binder_uintptr_t) <= pp->length) {
+                            binder_uintptr_t nv = h2g(xbase + ecur);
+                            memcpy(xbase + poff[po->parent] + po->parent_offset,
+                                   &nv, sizeof nv);
+                        }
+                    }
                     ecur += alen;
                     continue;
                 }
@@ -1803,7 +1819,7 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
                                 for (binder_size_t k = 0; k < fa->num_fds; k++)
                                     dst[k] = (fdcursor + k < (uint64_t)nfds) ? fds[fdcursor + k] : -1;
                             }
-                            fa->parent = h2g((uint8_t *)buf + offs[par]);
+                            /* parent 欄位同樣不改:kernel 維持 offs 索引。 */
                         }
                     }
                     fdcursor += fa->num_fds;
