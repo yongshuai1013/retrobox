@@ -253,3 +253,34 @@ the VM-option region. Same gates. Next diag: option list should
 show -Xnorelocate (likely option[0], shifting -Xzygote to [1]),
 no patchoat exec, and either a loaded image or ART's exact
 mmap-failure error_msg.
+
+ROUND 7 (diag8new9, 20261228-1428 — with c634cc5)
+-------------------------------------------------
+-Xnorelocate WORKS: zero RelocateImage/patchoat/imageless.
+boot.art maps exact-low at 0x70000000 (len 2781184, fd file),
+then the PROT_NONE oat reservation right after it at 0x70d09000
+(len 8781824) also exact-low. Zygote now dies x14 (init restart
+loop, init.out truncated at 16MiB) with a NEW signature:
+SIGSEGV code 2 (SEGV_ACCERR) fault addr 0x71568070 in zygote64.
+
+Mechanism, visible in the mmap instrumentation (refused x70,
+slid x70 = 14 attempts x 5 segments): the ELF linker maps
+boot.oat segments with MAP_FIXED at their compiled vaddrs
+(0x70d09000 prot=1 len=1945600, 0x70ee4000 prot=5 RX, bss anon at
+0x71565000, ...). Those addresses are OUR PROT_NONE reservation,
+so the exact-low NOREPLACE attempt fails EEXIST (-17) and the
+fallthrough MAP_FIXED branch slides the segment into the arena
+(0x2017xxxxxx). The oat header still points at 0x70d09000+, so
+the first call into oat text touches the PROT_NONE reservation
+at 0x71568000 -> ACCERR. Kernel semantics we broke: MAP_FIXED is
+supposed to replace the reservation pages; the owner made the
+reservation precisely so its segments can land there.
+
+Fix (this commit): bookkeep exact-low ranges granted by the trap
+(rb_exact_res table, reset on exec, entries dropped on
+overlapping guest munmap). A guest MAP_FIXED fully contained in
+a recorded range is honored verbatim at the exact address —
+safe because the range is ours by construction. MAP_FIXED
+elsewhere keeps NOREPLACE-then-slide. Next diag should show
+"exact low MAP_FIXED-in-reservation" x5 per attempt, no slid for
+oat segments, and zygote proceeding past oat load into preload.

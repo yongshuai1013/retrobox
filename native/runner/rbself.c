@@ -174,6 +174,52 @@ static uintptr_t rb_arena_next = ARENA_START;
 static uintptr_t rb_heap_cur;
 static uintptr_t rb_stack_next = STACK_START;
 
+/* Exact-low ranges granted by the mmap trap (ART boot image at
+ * 0x70000000, the PROT_NONE oat reservation after it, heap spaces).
+ * A later guest MAP_FIXED fully inside one of these is the owner
+ * replacing its own reservation — the ELF linker mapping boot.oat
+ * segments into the oat reservation — and must be honored verbatim
+ * at the exact address.  diag8new9: NOREPLACE failed EEXIST on our
+ * own reservation, the segment slid into the arena while the oat
+ * header points at 0x70d09000+, and zygote died SIGSEGV_ACCERR
+ * executing the PROT_NONE reservation (0x71568070) x14.  MAP_FIXED
+ * anywhere else keeps the NOREPLACE-then-slide behavior. */
+#define RB_EXACT_RES_MAX 128
+static struct { uintptr_t addr; size_t len; } rb_exact_res[RB_EXACT_RES_MAX];
+static int rb_exact_res_n;
+static void rb_exact_res_add(uintptr_t addr, size_t len)
+{
+    if (rb_exact_res_n < RB_EXACT_RES_MAX) {
+        rb_exact_res[rb_exact_res_n].addr = addr;
+        rb_exact_res[rb_exact_res_n].len = len;
+        rb_exact_res_n++;
+    }
+}
+static int rb_exact_res_contains(uintptr_t addr, size_t len)
+{
+    int i;
+    for (i = 0; i < rb_exact_res_n; i++) {
+        uintptr_t base = rb_exact_res[i].addr;
+        size_t rlen = rb_exact_res[i].len;
+        if (addr >= base && len <= rlen && addr - base <= rlen - len)
+            return 1;
+    }
+    return 0;
+}
+static void rb_exact_res_forget(uintptr_t addr, size_t len)
+{
+    int i;
+    for (i = 0; i < rb_exact_res_n; i++) {
+        uintptr_t base = rb_exact_res[i].addr;
+        size_t rlen = rb_exact_res[i].len;
+        if (addr < base + rlen && base < addr + len) {
+            rb_exact_res[i] = rb_exact_res[--rb_exact_res_n];
+            i--;
+        }
+    }
+}
+static void rb_exact_res_reset(void) { rb_exact_res_n = 0; }
+
 enum { FD_NONE = 0, FD_BINDER = 1, FD_ASHMEM = 2, FD_SOCKET = 3, FD_PROPS = 4, FD_SELINUX_NL = 5, FD_LOGDW = 6, FD_TOMBSTONED = 7, FD_TUN = 8, FD_NETLINK = 9 };
 static int rb_fd_peer[4096]; /* sink peer fd+1, 0=none */
 static unsigned char rb_fd_kind[4096];
@@ -5037,6 +5083,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             HOST_CALL(__NR_munmap, (long)RB_EXEC_LO, (long)(RB_EXEC_HI - RB_EXEC_LO), 0, 0, 0, 0);
             rb_arena_next = ARENA_START;
             rb_stack_next = STACK_START;
+            rb_exact_res_reset(); /* parent's low reservations are not the child's */
             if (!rb_load_program(hpath, &img)) {
                 rb_log("execve %s: child load failed -> exit_group(127)", ag);
                 HOST_CALL(__NR_exit_group, 127, 0, 0, 0, 0, 0);
@@ -5093,6 +5140,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
          * threads and clear altstack/tid_addr; reset the records
          * to match (surviving threads re-register on next use). */
         rb_vthreads_reset();
+        rb_exact_res_reset();
         stack_top = rb_new_stack();
         sp = rb_setup_stack(stack_top, &img, argc, hargv, henvp, envc, ag);
         /* rewrite the trapped context into a fresh program entry */
@@ -5197,13 +5245,30 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
              * host PIE/libs are high), and munmap outside the
              * arena is verbatim passthrough, so the result stays
              * consistent afterwards. */
-            void *p = (void *)HOST_CALL(__NR_mmap, (long)addr, len, prot,
-                                        (flags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE,
-                                        fd, off);
+            /* Guest MAP_FIXED fully inside a reservation we granted
+             * (boot.oat segments into the PROT_NONE oat reservation,
+             * diag8new9): the owner replaces its own pages, so honor
+             * it verbatim — bookkeeping makes the clobber safe.
+             * NOREPLACE here would fail EEXIST on our reservation
+             * and the fallthrough slide would map oat code into the
+             * arena while the header points at the reservation. */
+            bool fixed_in_res = (flags & MAP_FIXED) &&
+                                rb_exact_res_contains(addr, len);
+            void *p;
+            if (fixed_in_res) {
+                p = (void *)HOST_CALL(__NR_mmap, (long)addr, len, prot,
+                                      flags, fd, off);
+            } else {
+                p = (void *)HOST_CALL(__NR_mmap, (long)addr, len, prot,
+                                      (flags & ~MAP_FIXED) | MAP_FIXED_NOREPLACE,
+                                      fd, off);
+            }
             if ((uintptr_t)p == addr) {
                 res = (long)p;
                 exact_low = true;
-                rb_log("mmap: exact low addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %lx",
+                if (!fixed_in_res) rb_exact_res_add(addr, len);
+                rb_log("mmap: exact low%s addr=%lx len=%zu prot=%lx flags=%lx fd=%d -> %lx",
+                       fixed_in_res ? " MAP_FIXED-in-reservation" : "",
                        (unsigned long)addr, len, (unsigned long)prot,
                        (unsigned long)flags, fd, (unsigned long)p);
             } else {
@@ -6771,6 +6836,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
             path = in_arena ? "arena-unaligned-passthrough"
                             : "passthrough";
         }
+        rb_exact_res_forget(addr, len); /* conservative: drop any reservation this unmaps */
         rb_log("munmap %lx+%lx -> %ld errno=%ld path=%s pc=%lx "
                "lr=%lx arena_next=%lx",
                (unsigned long)addr, len, res,
