@@ -159,7 +159,7 @@ static unsigned int rb_securebits; /* PR_SET_SECUREBITS record; SECBIT_KEEP_CAPS
 static int rb_no_new_privs;    /* PR_SET_NO_NEW_PRIVS model (opt 39 reads it back); survives exec */
 static int rb_seccomp_mode;    /* PR_GET_SECCOMP model: 0 none, 1 strict, 2 filter; survives exec */
 static int rb_trace_on;
-struct rb_trace_ent { int32_t nr; int32_t pid; long a0, a1, a2, a3, res; uintptr_t pc, lr; char path[96]; };
+struct rb_trace_ent { int32_t nr; int32_t pid; int32_t tid; long a0, a1, a2, a3, res; uintptr_t pc, lr; char path[96]; };
 /* Main image extent as loaded (for the fake /proc/self/maps: parsers
  * that locate the stack or the exe mapping must see ranges that
  * actually contain sp / the entry point). */
@@ -4096,6 +4096,7 @@ static void __attribute__((used)) rb_sigsys_work(int sig, siginfo_t *info, void 
     int trace_slot = __sync_fetch_and_add(&rb_trace_pos, 1) & 1023;
     rb_trace[trace_slot].nr = (int32_t)nr;
     rb_trace[trace_slot].pid = (int32_t)HOST_CALL(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    rb_trace[trace_slot].tid = (int32_t)HOST_CALL(__NR_gettid, 0, 0, 0, 0, 0, 0);
     rb_trace[trace_slot].a0 = r[0];
     rb_trace[trace_slot].a1 = r[1];
     rb_trace[trace_slot].a2 = r[2];
@@ -7774,6 +7775,27 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
         rb_puts2("\n");
     }
     {
+        /* Return-address scan: saved lr words in spilled frames
+         * above sp name the call chain into the faulting indirect
+         * call (diag8new15's pc=0 newborn-thread fault has x29=0,
+         * so the fp-chain below is empty; code-like words in the
+         * stack window are the only chain left). */
+        uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+        int shown = 0;
+        uintptr_t off;
+        for (off = 0; off < 0x3000 && shown < 48; off += 8) {
+            uintptr_t w;
+            if (rb_peek(sp + off, &w, sizeof(w)) != (long)sizeof(w)) break;
+            if ((w >= GUEST_BASE && w < GUEST_END) ||
+                (w >= RB_EXEC_LO && w < RB_EXEC_HI)) {
+                rb_puts2("rbself: stack-code sp+");
+                rb_puthex(off);
+                rb_puts2("=0x"); rb_puthex(w); rb_puts2("\n");
+                shown++;
+            }
+        }
+    }
+    {
         /* x1 as a would-be C string: the 8.0 cmdline-era 139 had
          * x0=0/x1=stack and no way to tell which call it was from
          * regs alone.  Printable bytes verbatim, rest as '.'. */
@@ -7838,15 +7860,21 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
                 }
             rb_puts2("]\n");
             if (n == (long)sizeof(words)) {
-                uintptr_t arg = words[38];   /* tpidr-0x30 guess */
+                /* bionic 8.0 layout (verified diag8new15): struct =
+                 * tpidr-0x98 (tls[] at +0x98), tid/cached_pid packed
+                 * at +0x10, attr +0x18..+0x50, join_state +0x50=3,
+                 * cleanup +0x58, start_routine +0x60 (tpidr-0x38,
+                 * words[41]), start_routine_arg +0x68 (tpidr-0x30,
+                 * words[42]), mmap_size +0x88. */
+                uintptr_t arg = words[42];
                 rb_puts2("rbself: pthread start_routine@-0x38=0x");
-                rb_puthex(words[37]);
+                rb_puthex(words[41]);
                 rb_puts2(" arg@-0x30=0x"); rb_puthex(arg); rb_puts2("\n");
                 if (arg > 0x10000 && arg < (uintptr_t)1 << 48) {
-                    uintptr_t aw[8];
+                    uintptr_t aw[32];
                     if (rb_peek(arg, aw, sizeof(aw)) == (long)sizeof(aw)) {
-                        rb_puts2("rbself: start-arg-obj[0..8):");
-                        for (i = 0; i < 8; i++) {
+                        rb_puts2("rbself: start-arg-obj[0..32):");
+                        for (i = 0; i < 32; i++) {
                             rb_puts2(" 0x"); rb_puthex(aw[i]);
                         }
                         rb_puts2("\n");
@@ -7911,6 +7939,7 @@ static void rb_fault(int sig, siginfo_t *info, void *ctxv)
             struct rb_trace_ent *e = &rb_trace[ti & 1023];
             rb_puts2("  nr="); rb_puthex((uintptr_t)(unsigned)e->nr);
             rb_puts2(" pid="); rb_puthex((uintptr_t)(unsigned)e->pid);
+            rb_puts2(" tid="); rb_puthex((uintptr_t)(unsigned)e->tid);
             rb_puts2(" a0="); rb_puthex((uintptr_t)e->a0);
             rb_puts2(" a1="); rb_puthex((uintptr_t)e->a1);
             rb_puts2(" a2="); rb_puthex((uintptr_t)e->a2);

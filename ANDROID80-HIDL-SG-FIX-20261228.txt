@@ -400,3 +400,57 @@ start_routine/arg + ashmem names -> exact thread and the null
 pointer to fix (candidates: ART method entrypoint null from
 image/oat linking under -Xnorelocate, or a null callback in
 the daemon thread's Attach path).
+
+ROUND 12 (diag8new14, 20261228-1701 — with 4080be4)
+--------------------------------------------------
+Capture too short to judge: init.out 4.5MB/55k lines, zygote
+never started (only "computing context for service 'zygote'"
++ "could not get context" at line 15554, then init stayed in
+early-service/32-bit restart loops). No guest thread fault;
+the single FAULT is storaged (pid 15510) dying of a HOST-pc
+fault (addr 0xf, host pc/lr, last trap nr=163 getrlimit
+incomplete) — the same recurring rbself host-side fault seen
+in diag8new12 (netd, addr 0xe6) and diag8new13 (logd), still
+unlocalized; storaged restarts under init.
+Instrumentation verified working: thread-name log captured
+usb/allocator/fingerprint/wifi main names and Binder/
+HwBinder thread names. ashmem-name never triggered (zero
+SET_NAME traps in this window). pthread-win dump ran (zeros
+for the host-TPIDR storaged fault, as expected).
+Action: re-capture with a longer wait (several minutes, past
+multiple zygote attempts) so the capture includes the zygote
+daemon-thread fault plus its thread-name/pthread-win lines.
+
+ROUND 13 (diag8new15, 20261228-1708 — with 4080be4)
+---------------------------------------------------
+Long capture (13MB/151k lines): thread-name and ashmem-name
+logging both work (555 names; the per-thread 8KB ashmems are
+"dalvik-thread local mark stack"). Zygote still dies (2-3
+attempts) in the same newborn thread: pc=0, and — key new
+fact — NO thread-name line for the faulting tid: it never
+reached ART's SetThreadName, so the fault is inside
+Thread::CreateCallback before that point (Init /
+ScopedObjectAccess / InitStringEntryPoints / peer decode),
+not in the run() invoke.
+
+pthread-win decoded with the exact bionic 8.0 layout
+(struct = tpidr-0x98, tls[] at +0x98 — verified by the packed
+tid/cached_pid at +0x10 and join_state=3 at +0x50): the
+faulting thread's start_routine is a VALID libart function
+(libart+0x437ca8 in both attempts, most likely
+Thread::CreateCallback) and start_routine_arg is a
+deterministic heap/global pointer (0x20166bf400) — so bionic
+thread creation itself is fine; something inside the entry
+path branches through a null pointer before naming. (The
+previous commit's "@-0x38/@-0x30" labels misindexed words[];
+the window data itself was complete.)
+
+This commit (diagnostic): fix the start_routine/arg indices
+(words[41]/words[42]), dump 32 words of the start-arg object,
+add a stack return-address scan (code-like words above sp —
+x29=0 makes the fp-chain useless here), and record tid in
+the last-traps ring so the faulting thread's own recent
+syscalls are distinguishable from the main thread's.
+Next diag: arg object fields (ART Thread* tlsPtr_/entrypoint
+table?) + stack-code chain + child-tid traps -> the exact
+null call site inside CreateCallback/Init.
