@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.PushbackInputStream
 
 /**
  * 從韌體壓縮檔建立客體根目錄。接受原廠映像（boot.img ＋ system.img，可巢狀）、
@@ -64,6 +65,39 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
                         SparseImage.writeRaw(data, vendorRaw)
                         gotVendor = true
                     }
+                    // 不認得的檔名不直接丟：內容長得像檔案系統（ext4／RFS／
+                    // YAFFS2／Android sparse／GPT）就當 system 候選，解出來
+                    // 根目錄有 build.prop 才認。factoryfs.img、system.img.ext4
+                    // 這類各家命名都走這條，不必逐個加名字；cache／userdata／
+                    // vendor 等已知非 system 分區先排除，免得白解或認錯。
+                    else -> if (!gotSystem && !isNonSystemPartition(name)) {
+                        val src = PushbackInputStream(data, 2112)
+                        val head = ByteArray(2112)
+                        val n = src.readUpTo(head)
+                        if (n > 0) src.unread(head, 0, n)
+                        if (looksLikeFilesystem(head, n)) {
+                            val candidate = File(tmp, "candidate.raw")
+                            val probe = File(tmp, "probe")
+                            var last = 0L
+                            SparseImage.writeRaw(src, candidate) {
+                                if (it - last >= 8L shl 20) {
+                                    last = it
+                                    progress(Stage.UNPACK, it)
+                                }
+                            }
+                            val isSystem = runCatching {
+                                extractSystem(candidate, probe, {})
+                                File(probe, "build.prop").isFile
+                            }.getOrDefault(false)
+                            if (probe.exists()) sys.deleteTree(probe)
+                            if (isSystem) {
+                                candidate.renameTo(raw)
+                                gotSystem = true
+                            } else {
+                                candidate.delete()
+                            }
+                        }
+                    }
                 }
                 // Odin 包沒有 vendor.img：factoryfs+zImage 齊了就停，
                 // 不掃完整包（cache/modem 只是 skip，重複項目也不會覆寫）。
@@ -73,7 +107,7 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             val bootRamdisk = boot?.let { Ramdisk.fromBootImage(it) } ?: ramdisk
                 ?: zImage?.let { Ramdisk.fromZImage(it) }
                 ?: throw IOException("壓縮檔裡找不到 boot.img、ramdisk.img 或 zImage")
-            if (!gotSystem) throw IOException("壓縮檔裡找不到 system.img、factoryfs.rfs 或 factoryfs.img")
+            if (!gotSystem) throw IOException("壓縮檔裡找不到 system 映像（認得的檔名或含 build.prop 的檔案系統映像）")
             // Odin 的 zImage 就是原廠 kernel，保留給分區備份組 boot.img；
             // 只有真的用它當 ramdisk 來源時才保留，混合包不配錯對。
             if (boot == null && ramdisk == null) {
@@ -158,6 +192,28 @@ class Importer(private val sys: Sys, private val paths: GuestPaths) {
             return info
         } finally {
             clean(tmp, tree)
+        }
+    }
+
+    /** 檔頭嗅探：我們解得開的檔案系統形狀（ext2/3/4、RFS、YAFFS2、sparse、GPT）。 */
+    private fun looksLikeFilesystem(head: ByteArray, n: Int): Boolean =
+        (n >= 4 && head.u32(0) == 0xed26ff3aL) || // Android sparse，內層解開再驗
+            (n >= 1082 && head.u16(1080) == 0xEF53) || // ext2/3/4 超級區塊標記
+            (n >= 520 && String(head, 512, 8, Charsets.US_ASCII) == "EFI PART") ||
+            Rfs.matches(head.copyOf(minOf(n, head.size))) ||
+            Yaffs2.matches(head.copyOf(minOf(n, head.size)))
+
+    /** 已知非 system 的分區名（vendor/cache/userdata…）：內容再像也不當 system。 */
+    private fun isNonSystemPartition(name: String): Boolean {
+        val base = name.substringAfterLast('/').lowercase()
+        if (base.startsWith("system_ext")) return true
+        val tokens = base.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.toSet()
+        return tokens.any {
+            it in setOf(
+                "vendor", "product", "odm", "cache", "userdata", "data", "modem",
+                "radio", "hidden", "preload", "efs", "persist", "metadata", "misc",
+                "oem", "cust", "dtbo", "vbmeta", "super", "boot", "recovery",
+            )
         }
     }
 
