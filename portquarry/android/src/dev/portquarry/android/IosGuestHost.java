@@ -76,7 +76,6 @@ public abstract class IosGuestHost extends Activity {
     public interface IosKeyActions {
         void back();
         void home();
-        void menu();
         void search();
         void power();
         void hostMenu();
@@ -371,7 +370,6 @@ public abstract class IosGuestHost extends Activity {
         layout.addView(createGuestKeyBar(new IosKeyActions() {
             @Override public void back() { returnHome(); }
             @Override public void home() { returnHome(); }
-            @Override public void menu() { showHostMenu(); }
             @Override public void search() { openSpotlight(); }
             @Override public void power() { toggleSleep(); }
             @Override public void hostMenu() { showHostMenu(); }
