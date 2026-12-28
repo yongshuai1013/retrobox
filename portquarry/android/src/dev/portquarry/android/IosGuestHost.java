@@ -61,6 +61,8 @@ import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+import app.retrobox.InstallProgressBar;
+
 /**
  * The iOS 6 guest engine host (vendored PortQuarry Android host), hosted
  * inside RetroBox's own guest window: ScreenActivity extends this class,
@@ -132,8 +134,18 @@ public abstract class IosGuestHost extends Activity {
      * guests there): one .pqbackup file with every record and imported app,
      * no firmware. The guest must be stopped first.
      */
+    /** Progress for whole-guest transfers on the settings page; pct null = indeterminate. */
+    public interface TransferProgress {
+        void update(String label, Integer pct);
+    }
+
     public static String exportBackup(android.content.Context context, Uri destination)
             throws IOException {
+        return exportBackup(context, destination, null);
+    }
+
+    public static String exportBackup(android.content.Context context, Uri destination,
+                                      TransferProgress progress) throws IOException {
         if (guestRunning) throw new IOException("guest is running");
         File staged = File.createTempFile("portquarry-backup-", ".pqbackup", context.getCacheDir());
         try {
@@ -142,6 +154,7 @@ public abstract class IosGuestHost extends Activity {
                 version = context.getPackageManager()
                     .getPackageInfo(context.getPackageName(), 0).versionName;
             } catch (Exception ignored) { }
+            if (progress != null) progress.update("備份中…", null);
             String summary = NativeRuntime.nativeExportAll(
                 new File(context.getFilesDir(), "ios6-data").getAbsolutePath(),
                 new File(context.getFilesDir(), "Documents").getAbsolutePath(),
@@ -150,7 +163,7 @@ public abstract class IosGuestHost extends Activity {
                  OutputStream output = context.getContentResolver()
                      .openOutputStream(destination, "wt")) {
                 if (output == null) throw new IOException("Cannot write the selected file");
-                copyStream(input, output);
+                copyStream(input, output, staged.length(), progress, "寫入備份檔…");
             }
             return summary;
         } catch (IOException | RuntimeException error) {
@@ -169,13 +182,25 @@ public abstract class IosGuestHost extends Activity {
     /** Restore counterpart of {@link #exportBackup}; replaces all records and imported apps. */
     public static String importBackup(android.content.Context context, Uri source)
             throws IOException {
+        return importBackup(context, source, null);
+    }
+
+    public static String importBackup(android.content.Context context, Uri source,
+                                      TransferProgress progress) throws IOException {
         if (guestRunning) throw new IOException("guest is running");
         File staged = File.createTempFile("portquarry-import-", ".pqbackup", context.getCacheDir());
         try {
+            long total = -1;
+            try (Cursor cursor = context.getContentResolver().query(source,
+                    new String[] {OpenableColumns.SIZE}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0))
+                    total = cursor.getLong(0);
+            } catch (RuntimeException ignored) { }
             try (InputStream input = context.getContentResolver().openInputStream(source);
                  FileOutputStream output = new FileOutputStream(staged)) {
-                copyStream(input, output);
+                copyStream(input, output, total, progress, "讀取備份檔…");
             }
+            if (progress != null) progress.update("還原中…", null);
             return NativeRuntime.nativeImportAll(
                 new File(context.getFilesDir(), "ios6-data").getAbsolutePath(),
                 new File(context.getFilesDir(), "Documents").getAbsolutePath(),
@@ -195,6 +220,11 @@ public abstract class IosGuestHost extends Activity {
      */
     public static String exportIpsw(android.content.Context context, Uri destination)
             throws IOException {
+        return exportIpsw(context, destination, null);
+    }
+
+    public static String exportIpsw(android.content.Context context, Uri destination,
+                                    TransferProgress progress) throws IOException {
         if (guestRunning) throw new IOException("guest is running");
         String name = context.getSharedPreferences("portquarry", MODE_PRIVATE)
             .getString(FIRMWARE_KEY, "");
@@ -203,6 +233,7 @@ public abstract class IosGuestHost extends Activity {
             throw new IOException("no iOS firmware is installed");
         File staged = File.createTempFile("portquarry-ipsw-", ".ipsw", context.getCacheDir());
         try {
+            if (progress != null) progress.update("打包映像…", null);
             String summary = NativeRuntime.nativeExportIpsw(
                 root.getAbsolutePath(), staged.getAbsolutePath(),
                 context.getCacheDir().getAbsolutePath());
@@ -210,7 +241,7 @@ public abstract class IosGuestHost extends Activity {
                  OutputStream output = context.getContentResolver()
                      .openOutputStream(destination, "wt")) {
                 if (output == null) throw new IOException("Cannot write the selected file");
-                copyStream(input, output);
+                copyStream(input, output, staged.length(), progress, "寫入映像檔…");
             }
             return summary;
         } catch (IOException | RuntimeException error) {
@@ -320,6 +351,10 @@ public abstract class IosGuestHost extends Activity {
     /** Whether the open guest is the Home screen; read and written on the guest thread. */
     private boolean homeRunning;
     private boolean busy;
+    /** Unified install/import progress bar above the chin bar (same as Android guests). */
+    private InstallProgressBar installBar;
+    private volatile boolean installCancelled;
+    private volatile boolean installingApp;
     private boolean waitingForDownload;
     private boolean destroyed;
     private boolean running;
@@ -407,6 +442,9 @@ public abstract class IosGuestHost extends Activity {
         sleepCover.setVisibility(View.GONE);
         stage.addView(sleepCover, new FrameLayout.LayoutParams(-1, -1));
         layout.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        installBar = new InstallProgressBar(this);
+        installBar.setBackgroundColor(Color.BLACK);
+        layout.addView(installBar, new LinearLayout.LayoutParams(-1, -2));
         layout.addView(createGuestKeyBar(new IosKeyActions() {
             @Override public void back() { returnHome(); }
             @Override public void home() { returnHome(); }
@@ -418,6 +456,51 @@ public abstract class IosGuestHost extends Activity {
         setContentView(layout);
         if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null) {
             getWindow().getInsetsController().hide(WindowInsets.Type.statusBars());
+        }
+    }
+
+    /** Unified progress: real percent when a total is known, indeterminate otherwise. */
+    private void showInstall(String text, Integer pct, boolean cancellable) {
+        if (installBar != null) installBar.show(text, pct, cancellable,
+            () -> installCancelled = true);
+    }
+
+    private void finishInstall(boolean ok, String message) {
+        if (installBar != null && installBar.getShowing()) installBar.finish(ok, message);
+    }
+
+    private long uriSize(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[] {OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0))
+                return cursor.getLong(0);
+        } catch (RuntimeException ignored) { }
+        return -1;
+    }
+
+    /** Copies with the unified bar advancing by real bytes, mapped into [fromPct, toPct]. */
+    private void copyWithProgress(InputStream source, File archive, String label,
+                                  long total, int fromPct, int toPct, boolean cancellable)
+            throws IOException {
+        if (source == null) throw new IOException("Cannot read the selected file");
+        long done = 0;
+        int lastPct = -1;
+        try (InputStream input = source; FileOutputStream output = new FileOutputStream(archive)) {
+            byte[] buffer = new byte[65536];
+            for (int length; (length = input.read(buffer)) != -1; ) {
+                if (cancellable && installCancelled)
+                    throw new IOException("已取消，沒有安裝");
+                output.write(buffer, 0, length);
+                done += length;
+                int pct = total > 0 ? (int) (done * 100 / total) : -1;
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    if (pct >= 0) showInstall(label + " " + pct + "%",
+                        fromPct + pct * (toPct - fromPct) / 100, cancellable);
+                    else showInstall(label + " " + (done / 1048576.0) + " MB",
+                        null, cancellable);
+                }
+            }
         }
     }
 
@@ -506,6 +589,7 @@ public abstract class IosGuestHost extends Activity {
         progressPosition.topMargin = dp(15);
         placeholder.addView(progress, progressPosition);
         cancelDownload = addAction(placeholder, "Cancel Download", null, view -> {
+            if (installBar != null) installBar.hide();
             main.removeCallbacks(checkDownload);
             keepScreenOnForDownload(false);
             firmwareDownload.clear();
@@ -1111,6 +1195,8 @@ public abstract class IosGuestHost extends Activity {
                 ? "Waiting for the Apple download to continue"
                 : "Downloading from Apple";
             updateControls(message + " · " + status.bytes / 1_000_000 + " of 930 MB");
+            showInstall(message + " · " + status.bytes / 1_000_000 + " of 930 MB",
+                (int) Math.min(100, status.bytes * 100 / 930_000_000L), false);
             main.postDelayed(checkDownload, 750);
         } catch (IOException | SecurityException error) {
             keepScreenOnForDownload(false);
@@ -1193,6 +1279,7 @@ public abstract class IosGuestHost extends Activity {
     private void lookUpRootKey(Uri uri, boolean downloaded) {
         busy = true;
         updateControls("Looking up the firmware key…");
+        showInstall("Looking up the firmware key…", null, false);
         new Thread(() -> {
             try {
                 String[] keys = FirmwareDownload.keys();
@@ -1216,6 +1303,7 @@ public abstract class IosGuestHost extends Activity {
             .create();
         dialog.setOnDismissListener(ignored -> {
             busy = false;
+            if (installBar != null) installBar.hide();
             updateControls("");
         });
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
@@ -1234,6 +1322,7 @@ public abstract class IosGuestHost extends Activity {
     private void importArchive(Uri uri, String[] keys, boolean downloaded) {
         busy = true;
         updateControls("Importing and verifying firmware…");
+        showInstall("Importing and verifying firmware…", null, false);
         worker.post(() -> {
             String generation = "firmware-" + UUID.randomUUID();
             File destination = new File(getFilesDir(), generation);
@@ -1247,7 +1336,15 @@ public abstract class IosGuestHost extends Activity {
                         destination.getAbsolutePath(),
                         getCacheDir().getAbsolutePath(), (stage, fraction) -> {
                             String label = stage == 0 ? "Verifying the IPSW" : stage == 1 ? "Decrypting the disk image" : "Unpacking iOS 6";
-                            onUi(() -> updateControls(label + " " + (int) (fraction * 100) + "%"));
+                            // Stage fractions mapped onto one advancing bar.
+                            int base = stage == 0 ? 0 : stage == 1 ? 20 : 50;
+                            int span = stage == 0 ? 20 : stage == 1 ? 30 : 50;
+                            int pct = base + (int) (fraction * span);
+                            onUi(() -> {
+                                updateControls(label + " " + (int) (fraction * 100) + "%");
+                                showInstall(label + " " + (int) (fraction * 100) + "%",
+                                    Math.min(100, pct), false);
+                            });
                         });
                 }
                 if (!preferences.edit().putString(FIRMWARE_KEY, generation).commit()) {
@@ -1258,6 +1355,7 @@ public abstract class IosGuestHost extends Activity {
                 if (downloaded || firmwareDownload.active()) firmwareDownload.clear();
                 if (previous != null) deleteTree(previous);
                 onUi(() -> {
+                    finishInstall(true, "");
                     screen.clear();
                     running = false;
                     busy = false;
@@ -1447,6 +1545,7 @@ public abstract class IosGuestHost extends Activity {
 
     /** Marks the UI busy while a whole-guest transfer runs on the worker thread. */
     private void beginTransfer(String message) {
+        showInstall(message, null, false);
         busy = true;
         running = false;
         booting = false;
@@ -1472,9 +1571,26 @@ public abstract class IosGuestHost extends Activity {
     }
 
     private static void copyStream(InputStream input, OutputStream output) throws IOException {
+        copyStream(input, output, -1, null, null);
+    }
+
+    private static void copyStream(InputStream input, OutputStream output, long total,
+                                   TransferProgress progress, String label) throws IOException {
         if (input == null) throw new IOException("Cannot read the selected file");
         byte[] buffer = new byte[65536];
-        for (int length; (length = input.read(buffer)) != -1; ) output.write(buffer, 0, length);
+        long done = 0;
+        int lastPct = -1;
+        for (int length; (length = input.read(buffer)) != -1; ) {
+            output.write(buffer, 0, length);
+            done += length;
+            if (progress != null && total > 0) {
+                int pct = (int) (done * 100 / total);
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    progress.update(label + " " + pct + "%", pct);
+                }
+            }
+        }
     }
 
     /**
@@ -1497,7 +1613,8 @@ public abstract class IosGuestHost extends Activity {
                 try (InputStream input = new FileInputStream(staged);
                      OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
                     if (output == null) throw new IOException("Cannot write the selected file");
-                    copyStream(input, output);
+                    copyStream(input, output, staged.length(),
+                        (label, pct) -> showInstall(label, pct, false), "寫入備份檔…");
                 }
                 message = "Backup exported: " + summary;
             } catch (Exception error) {
@@ -1514,6 +1631,7 @@ public abstract class IosGuestHost extends Activity {
             String result = message;
             Exception problem = failure;
             onUi(() -> {
+                finishInstall(problem == null, problem == null ? "" : problem.getMessage());
                 screenOnForTransfer = false;
                 updateKeepScreenOn();
                 busy = false;
@@ -1541,8 +1659,10 @@ public abstract class IosGuestHost extends Activity {
                 staged = File.createTempFile("portquarry-import-", ".pqbackup", getCacheDir());
                 try (InputStream input = getContentResolver().openInputStream(source);
                      FileOutputStream output = new FileOutputStream(staged)) {
-                    copyStream(input, output);
+                    copyStream(input, output, uriSize(source),
+                        (label, pct) -> showInstall(label, pct, false), "讀取備份檔…");
                 }
+                showInstall("Importing all records…", null, false);
                 String summary = NativeRuntime.nativeImportAll(deviceDataPath(),
                     documentsDirectory().getAbsolutePath(), staged.getAbsolutePath());
                 message = "Backup imported: " + summary;
@@ -1558,6 +1678,7 @@ public abstract class IosGuestHost extends Activity {
             String result = message;
             Exception problem = failure;
             onUi(() -> {
+                finishInstall(problem == null, problem == null ? "" : problem.getMessage());
                 screenOnForTransfer = false;
                 updateKeepScreenOn();
                 busy = false;
@@ -1580,12 +1701,22 @@ public abstract class IosGuestHost extends Activity {
         return applications;
     }
 
-    /** Copies a picked IPA into the app's folder and shows it on the running Home screen at once. */
+    /** Copies a picked IPA into the app's folder and shows it on the running Home screen at once.
+     *  The unified bar above the chin bar advances with the copy bytes, then the
+     *  validate/install stages; the guest stays usable while it runs. */
     private void addApplication(Uri uri) {
+        if (installingApp) {
+            Toast.makeText(this, "已有安裝進行中，等它完成再裝下一個", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String name = null;
-        try (Cursor details = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME},
-                null, null, null)) {
-            if (details != null && details.moveToFirst()) name = details.getString(0);
+        long total = -1;
+        try (Cursor details = getContentResolver().query(uri,
+                new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (details != null && details.moveToFirst()) {
+                name = details.getString(0);
+                if (!details.isNull(1)) total = details.getLong(1);
+            }
         } catch (SecurityException ignored) {
             // The name only labels the copy.
         }
@@ -1594,6 +1725,10 @@ public abstract class IosGuestHost extends Activity {
             name = "App-" + System.currentTimeMillis() + ".ipa";
         }
         File target = new File(applicationsDirectory(), name);
+        long size = total;
+        installingApp = true;
+        installCancelled = false;
+        showInstall("複製到客體… 0%", 0, true);
         worker.post(() -> {
             try {
                 File directory = applicationsDirectory();
@@ -1602,26 +1737,34 @@ public abstract class IosGuestHost extends Activity {
                 }
                 File staging = new File(directory, ".adding-" + System.nanoTime());
                 try {
-                    copyArchive(getContentResolver().openInputStream(uri), staging);
+                    copyWithProgress(getContentResolver().openInputStream(uri), staging,
+                        "複製到客體…", size, 0, 70, true);
+                    showInstall("驗證 APP…", 75, false);
                     NativeRuntime.nativeValidateIpa(staging.getAbsolutePath());
                     if (!staging.renameTo(target)) throw new IOException("Cannot save the imported app");
                 } finally {
                     if (staging.exists() && !staging.delete()) Log.w(TAG, "Unable to remove a partial import");
                 }
             } catch (IOException | SecurityException error) {
+                installingApp = false;
                 fail("Add App", false, error instanceof IOException ? (IOException) error : new IOException(error));
                 return;
             }
             if (guestOpen && homeRunning) {
                 try {
+                    showInstall("安裝 APP…", 90, false);
                     NativeRuntime.nativeInstallApplication(target.getAbsolutePath(),
                         getCacheDir().getAbsolutePath(), documentsDirectory().getAbsolutePath());
+                    installingApp = false;
+                    finishInstall(true, "");
                     return;
                 } catch (IOException error) {
                     // An app with the same identifier is already there, for example: start Home again.
                     Log.w(TAG, "Live install failed; restarting the Home screen", error);
                 }
             }
+            installingApp = false;
+            finishInstall(true, "");
             onUi(() -> {
                 if (guestOpen && !homeRunning) {
                     Toast.makeText(this, "Added to the Home screen", Toast.LENGTH_SHORT).show();
@@ -1648,6 +1791,7 @@ public abstract class IosGuestHost extends Activity {
         private final String id;
         private final boolean snapshots;
         private final LinearLayout panel = new LinearLayout(IosGuestHost.this);
+        private final InstallProgressBar fileBar = new InstallProgressBar(IosGuestHost.this);
         private final AlertDialog dialog;
         private String path = "", source, operation, exportPath;
 
@@ -1879,6 +2023,8 @@ public abstract class IosGuestHost extends Activity {
             boolean writing = !op.equals("settings") && !op.equals("list") && !op.equals("backups") && !op.equals("export");
             panel.removeAllViews();
             addAppDetail(panel, "Working…");
+            panel.addView(fileBar, new LinearLayout.LayoutParams(-1, -2));
+            if (uri != null) fileBar.show("匯入檔案…", null, false);
             Runnable task = () -> {
                 String error = null;
                 File temp = null;
@@ -1886,7 +2032,29 @@ public abstract class IosGuestHost extends Activity {
                     if (uri != null) {
                         temp = new File(getCacheDir(), UUID.randomUUID().toString());
                         if (other.equals("folder")) stageTree(uri, DocumentsContract.getTreeDocumentId(uri), temp, 0, new int[]{50000});
-                        else if (!op.equals("export")) copyArchive(getContentResolver().openInputStream(uri), temp);
+                        else if (!op.equals("export")) {
+                            long total = uriSize(uri);
+                            long[] done = {0};
+                            int[] lastPct = {-1};
+                            try (InputStream in = getContentResolver().openInputStream(uri);
+                                 FileOutputStream out = new FileOutputStream(temp)) {
+                                if (in == null) throw new IOException("Cannot read the selected file");
+                                byte[] buffer = new byte[65536];
+                                for (int n; (n = in.read(buffer)) != -1; ) {
+                                    out.write(buffer, 0, n);
+                                    done[0] += n;
+                                    int pct = total > 0 ? (int) (done[0] * 100 / total) : -1;
+                                    if (pct != lastPct[0]) {
+                                        lastPct[0] = pct;
+                                        if (pct >= 0) fileBar.show("匯入檔案… " + pct + "%",
+                                            pct * 70 / 100, false);
+                                        else fileBar.show("匯入檔案… " + (done[0] / 1048576.0) + " MB",
+                                            null, false);
+                                    }
+                                }
+                            }
+                            fileBar.show("寫入客體…", 80, false);
+                        }
                     }
                     if (writing || uri != null) NativeRuntime.nativeAppFiles(op, deviceDataPath(), appDataStorage(), id,
                         item, temp == null ? other : temp.getAbsolutePath());
@@ -1894,8 +2062,8 @@ public abstract class IosGuestHost extends Activity {
                         try (InputStream in = new java.io.FileInputStream(temp);
                              OutputStream out = getContentResolver().openOutputStream(uri)) {
                             if (out == null) throw new IOException("Cannot write document");
-                            byte[] buffer = new byte[65536];
-                            for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
+                            copyStream(in, out, temp.length(),
+                                (label, pct) -> fileBar.show(label, pct, false), "匯出檔案…");
                         }
                     }
                 } catch (IOException | RuntimeException problem) { error = problem.toString(); }
@@ -2132,7 +2300,9 @@ public abstract class IosGuestHost extends Activity {
                 }
                 File archive = File.createTempFile("portquarry-import-", ".ipa", getCacheDir());
                 try {
-                    copyArchive(getContentResolver().openInputStream(uri), archive);
+                    copyWithProgress(getContentResolver().openInputStream(uri), archive,
+                        "複製到客體…", uriSize(uri), 0, 70, false);
+                    showInstall("開啟 APP…", 85, false);
                     try (ParcelFileDescriptor source = ParcelFileDescriptor.open(
                             archive, ParcelFileDescriptor.MODE_READ_ONLY)) {
                         if (!openApplication(root, source, network)) {
@@ -2369,6 +2539,7 @@ public abstract class IosGuestHost extends Activity {
             bootRevealing = false;
             bootView.hideBoot();
             String message = operation + " failed. " + error.getMessage();
+            finishInstall(false, message);
             if (guest) {
                 running = false;
                 guestRunning = false;

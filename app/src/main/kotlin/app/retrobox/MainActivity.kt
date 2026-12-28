@@ -21,7 +21,6 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.PopupMenu
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -36,7 +35,7 @@ import kotlin.concurrent.thread
 /** 系統清單：每套系統一張卡片；右上角選單有「設定」。 */
 class MainActivity : Activity() {
     private lateinit var status: TextView
-    private lateinit var progress: ProgressBar
+    private lateinit var progress: InstallProgressBar
     private lateinit var list: LinearLayout
     private lateinit var add: Button
     private lateinit var ios6: View
@@ -65,9 +64,8 @@ class MainActivity : Activity() {
             isFocusableInTouchMode = true // 否則可選取的說明文字會搶走焦點，畫面自己捲到底
         }
         status = column.addRow(TextView(this).apply { textSize = 15f }, 0)
-        progress = column.addRow(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-        })
+        // 與客體窗口同一支統一進度條；韌體匯入不知總量，細線不定進度＋階段文字。
+        progress = column.addRow(InstallProgressBar(this))
         list = column.addRow(vertical(), 0)
         ios6 = column.addRow(ios6Card(), 12)
         add = column.addRow(button(R.string.add_system) { chooseFirmware(Guests.newId(this), true) }, 16)
@@ -153,7 +151,8 @@ class MainActivity : Activity() {
         if (!importing) ImportJob.result?.let { lines.add(it) }
         status.text = lines.joinToString("\n\n")
         status.visibility = if (lines.isEmpty()) View.GONE else View.VISIBLE
-        progress.visibility = if (importing) View.VISIBLE else View.GONE
+        if (importing) progress.show(ImportJob.message, null)
+        else if (progress.showing) progress.hide()
         add.isEnabled = !importing
         add.text = getString(if (guests.isEmpty()) R.string.import_firmware else R.string.add_system)
         phantom.visibility = if (phantomKillerActive()) View.VISIBLE else View.GONE

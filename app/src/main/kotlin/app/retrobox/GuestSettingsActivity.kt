@@ -35,6 +35,7 @@ class GuestSettingsActivity : Activity() {
     private var iosRestoreButton: Button? = null
     private var iosIpswButton: Button? = null
     private var iosStatus: TextView? = null
+    private var progressBar: InstallProgressBar? = null
     private var busy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -108,6 +109,8 @@ class GuestSettingsActivity : Activity() {
         column.addView(restoreButton, row(8))
         status = TextView(this).apply { textSize = 13f }
         column.addView(status, row(8))
+        progressBar = InstallProgressBar(this)
+        column.addView(progressBar, row(4))
         refreshEnabled()
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
@@ -188,6 +191,8 @@ class GuestSettingsActivity : Activity() {
         column.addView(iosIpswButton, row(12))
         iosStatus = TextView(this).apply { textSize = 13f }
         column.addView(iosStatus, row(8))
+        progressBar = InstallProgressBar(this)
+        column.addView(progressBar, row(4))
         refreshIosEnabled()
         setContentView(ScrollView(this).apply { addView(column, MATCH_PARENT, WRAP_CONTENT) })
     }
@@ -207,16 +212,23 @@ class GuestSettingsActivity : Activity() {
         refreshIosEnabled()
         iosStatus?.text = getString(
             if (backup) R.string.ios_backup_guest else R.string.ios_restore_guest)
+        progressBar?.show(iosStatus?.text?.toString() ?: "", null)
         thread(name = if (backup) "ios-backup" else "ios-restore") {
+            val progress = IosGuestHost.TransferProgress { label, pct ->
+                progressBar?.show(label, pct)
+            }
+            var ok = false
             val message = try {
-                val summary = if (backup) IosGuestHost.exportBackup(this, uri)
-                    else IosGuestHost.importBackup(this, uri)
+                val summary = if (backup) IosGuestHost.exportBackup(this, uri, progress)
+                    else IosGuestHost.importBackup(this, uri, progress)
+                ok = true
                 getString(if (backup) R.string.ios_backup_done else R.string.ios_restore_done,
                     summary)
             } catch (e: Exception) {
                 getString(if (backup) R.string.backup_failed else R.string.restore_failed,
                     e.message ?: e.javaClass.simpleName)
             }
+            progressBar?.finish(ok, message)
             runOnUiThread {
                 busy = false
                 iosStatus?.text = message
@@ -231,12 +243,19 @@ class GuestSettingsActivity : Activity() {
         busy = true
         refreshIosEnabled()
         iosStatus?.text = getString(R.string.ios_ipsw_guest)
+        progressBar?.show(iosStatus?.text?.toString() ?: "", null)
         thread(name = "ios-ipsw-export") {
+            var ok = false
             val message = try {
-                getString(R.string.ios_ipsw_done, IosGuestHost.exportIpsw(this, uri))
+                val summary = IosGuestHost.exportIpsw(this, uri) { label, pct ->
+                    progressBar?.show(label, pct)
+                }
+                ok = true
+                getString(R.string.ios_ipsw_done, summary)
             } catch (e: Exception) {
                 getString(R.string.backup_failed, e.message ?: e.javaClass.simpleName)
             }
+            progressBar?.finish(ok, message)
             runOnUiThread {
                 busy = false
                 iosStatus?.text = message
@@ -295,15 +314,30 @@ class GuestSettingsActivity : Activity() {
     private fun runUploadRecovery(uri: Uri) {
         setBusy(true)
         setStatus(getString(R.string.recovery_uploading))
+        progressBar?.show(getString(R.string.recovery_uploading), 0)
+        val total = contentResolver.query(uri,
+            arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+            ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L } ?: -1L
         thread(name = "guest-recovery-upload") {
+            var ok = false
             val message = try {
                 val bytes = contentResolver.openInputStream(uri)?.use { input ->
                     val out = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(65536)
+                    var lastPct = -1
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)
+                        if (total > 0) {
+                            val pct = (out.size() * 100L / total).toInt()
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                progressBar?.show(
+                                    getString(R.string.recovery_uploading) + " " + pct + "%",
+                                    pct * 90 / 100)
+                            }
+                        }
                         if (out.size() > (64 shl 20)) {
                             throw IllegalStateException("recovery.img 過大（上限 64 MB）")
                         }
@@ -311,11 +345,14 @@ class GuestSettingsActivity : Activity() {
                     out.toByteArray()
                 } ?: throw IllegalStateException("cannot open recovery image")
                 val info = guest.info ?: throw IllegalStateException(getString(R.string.no_firmware))
+                progressBar?.show(getString(R.string.recovery_uploading), 95)
                 Recovery.install(guest.paths, AndroidSys, bytes, info.is64Bit, app.retrobox.core.Recovery.Source.UPLOAD)
+                ok = true
                 getString(R.string.recovery_uploaded)
             } catch (e: Exception) {
                 getString(R.string.recovery_upload_failed, e.message ?: e.javaClass.simpleName)
             }
+            progressBar?.finish(ok, message)
             finishJob(message)
         }
     }
@@ -323,34 +360,50 @@ class GuestSettingsActivity : Activity() {
     private fun runBackup(tree: Uri) {
         val withData = includeData.isChecked
         setBusy(true)
+        progressBar?.show(getString(R.string.backup_guest), 0)
         thread(name = "guest-backup") {
             val tmp = File(cacheDir, "backup-${guest.id}")
+            var ok = false
             val message = try {
                 if (tmp.exists()) AndroidSys.deleteTree(tmp)
                 tmp.mkdirs()
                 GuestBackup.backup(guest.paths, AndroidSys, tmp, withData) { label, pct ->
                     setStatus(getString(R.string.backup_progress, label, pct))
+                    progressBar?.show(getString(R.string.backup_progress, label, pct),
+                        pct * 70 / 100)
                 }
                 val files = tmp.listFiles()?.filter { it.isFile }?.sortedBy { it.name }
                     ?: throw IllegalStateException("no backup files")
+                val totalBytes = files.sumOf { it.length() }.coerceAtLeast(1)
+                var copied = 0L
                 files.forEachIndexed { i, file ->
                     setStatus(getString(R.string.backup_copying, file.name, i + 1, files.size))
-                    writeToTree(tree, file)
+                    writeToTree(tree, file) { done ->
+                        val pct = ((copied + done) * 100 / totalBytes).toInt()
+                        progressBar?.show(
+                            getString(R.string.backup_copying, file.name, i + 1, files.size) +
+                                " " + pct + "%", 70 + pct * 30 / 100)
+                    }
+                    copied += file.length()
                 }
+                ok = true
                 getString(R.string.backup_done, files.size)
             } catch (e: Exception) {
                 getString(R.string.backup_failed, e.message ?: e.javaClass.simpleName)
             } finally {
                 runCatching { if (tmp.exists()) AndroidSys.deleteTree(tmp) }
             }
+            progressBar?.finish(ok, message)
             finishJob(message)
         }
     }
 
     private fun runRestore(tree: Uri) {
         setBusy(true)
+        progressBar?.show(getString(R.string.restore_guest), null)
         thread(name = "guest-restore") {
             val tmp = File(cacheDir, "restore-${guest.id}")
+            var ok = false
             val message = try {
                 if (tmp.exists()) AndroidSys.deleteTree(tmp)
                 tmp.mkdirs()
@@ -359,19 +412,22 @@ class GuestSettingsActivity : Activity() {
                     getString(R.string.restore_no_images))
                 GuestBackup.restore(guest.paths, AndroidSys, tmp) { label ->
                     setStatus(getString(R.string.restore_progress, label))
+                    progressBar?.show(getString(R.string.restore_progress, label), null)
                 }
+                ok = true
                 getString(R.string.restore_done)
             } catch (e: Exception) {
                 getString(R.string.restore_failed, e.message ?: e.javaClass.simpleName)
             } finally {
                 runCatching { if (tmp.exists()) AndroidSys.deleteTree(tmp) }
             }
+            progressBar?.finish(ok, message)
             finishJob(message)
         }
     }
 
     /** 把一般檔案寫進 SAF 目錄；同名舊檔先刪，避免產生「(1)」副本。 */
-    private fun writeToTree(tree: Uri, file: File) {
+    private fun writeToTree(tree: Uri, file: File, onBytes: (Long) -> Unit = {}) {
         val parent = DocumentsContract.buildDocumentUriUsingTree(
             tree, DocumentsContract.getTreeDocumentId(tree))
         for ((docId, name) in children(tree)) {
@@ -385,7 +441,17 @@ class GuestSettingsActivity : Activity() {
             contentResolver, parent, "application/octet-stream", file.name)
             ?: throw IllegalStateException("cannot create ${file.name}")
         contentResolver.openOutputStream(doc)?.use { out ->
-            file.inputStream().use { it.copyTo(out, 1 shl 20) }
+            file.inputStream().use { input ->
+                val buf = ByteArray(1 shl 20)
+                var done = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    done += n
+                    onBytes(done)
+                }
+            }
         } ?: throw IllegalStateException("cannot open ${file.name}")
     }
 
@@ -396,8 +462,30 @@ class GuestSettingsActivity : Activity() {
             if (!name.endsWith(".img")) continue
             setStatus(getString(R.string.restore_copying, name))
             val doc = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+            val total = contentResolver.query(doc,
+                arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+                ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L } ?: -1L
             contentResolver.openInputStream(doc)?.use { input ->
-                File(dest, name).outputStream().use { input.copyTo(it, 1 shl 20) }
+                File(dest, name).outputStream().use { out ->
+                    val buf = ByteArray(1 shl 20)
+                    var done = 0L
+                    var lastPct = -1
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (total > 0) {
+                            val pct = (done * 100 / total).toInt()
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                progressBar?.show(
+                                    getString(R.string.restore_copying, name) + " " + pct + "%",
+                                    pct * 50 / 100)
+                            }
+                        }
+                    }
+                }
             } ?: throw IllegalStateException("cannot open $name")
             count++
         }

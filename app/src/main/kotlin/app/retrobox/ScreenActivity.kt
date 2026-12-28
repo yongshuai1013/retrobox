@@ -15,7 +15,6 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import app.retrobox.core.InputEvents
@@ -33,10 +32,7 @@ class ScreenActivity : IosGuestHost() {
     private var asking: HostLink? = null
     private lateinit var guest: Guest
     private var switchKey: View? = null
-    private var installBar: LinearLayout? = null
-    private var installStatus: TextView? = null
-    private var installProgress: ProgressBar? = null
-    private var installCancel: TextView? = null
+    private var installBar: InstallProgressBar? = null
     @Volatile private var installCancelled = false
     @Volatile private var installing = false
 
@@ -126,88 +122,22 @@ class ScreenActivity : IosGuestHost() {
         }
     }
 
-    /** 背景安裝進度條：貼在下巴列上方的小條，不擋客體畫面、
-     *  客體可繼續操作（舊形狀是不可取消的 modal 對話框，還會
-     *  擋住客體自己的驗證對話框）。複製階段顯示百分比＋可取消；
-     *  pm 階段不定進度＋已等秒數；完成/失敗留在條上講清原因。 */
-    private fun installBarView(): LinearLayout {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            visibility = View.GONE
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(2), dp(12), dp(2))
-        }
-        installStatus = TextView(this).apply {
-            setTextColor(Color.LTGRAY)
-            textSize = 12f
-            maxLines = 1
-        }
-        installCancel = TextView(this).apply {
-            text = "✕"
-            textSize = 14f
-            setTextColor(Color.LTGRAY)
-            gravity = Gravity.CENTER
-            contentDescription = getString(android.R.string.cancel)
-            setPadding(dp(10), dp(2), dp(4), dp(2))
-            setOnClickListener { installCancelled = true }
-        }
-        row.addView(installStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        row.addView(installCancel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        // 永帥定形狀：淺藍細線貼在最下面操作列上面，進度走線長。
-        installProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            val lightBlue = android.content.res.ColorStateList.valueOf(Color.rgb(100, 181, 246))
-            progressTintList = lightBlue
-            indeterminateTintList = lightBlue
-            progressBackgroundTintList =
-                android.content.res.ColorStateList.valueOf(Color.rgb(40, 40, 40))
-        }
-        bar.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        bar.addView(installProgress, LinearLayout.LayoutParams(MATCH_PARENT, dp(3)))
-        installBar = bar
-        return bar
-    }
+    /** 背景安裝進度條：全 App 統一的 InstallProgressBar，貼在下巴列
+     *  上方，不擋客體畫面、客體可繼續操作。複製階段真百分比＋可取消；
+     *  pm 階段不定進度＋已等秒數；完成消失、失敗紅線留原因。 */
+    private fun installBarView(): InstallProgressBar =
+        InstallProgressBar(this).also { installBar = it }
 
     private fun showInstall(text: String, pct: Int?, cancellable: Boolean) {
-        runOnUiThread {
-            installBar?.visibility = View.VISIBLE
-            installStatus?.text = text
-            val lightBlue = android.content.res.ColorStateList.valueOf(Color.rgb(100, 181, 246))
-            installProgress?.progressTintList = lightBlue
-            installProgress?.indeterminateTintList = lightBlue
-            if (pct == null) {
-                installProgress?.isIndeterminate = true
-            } else {
-                installProgress?.isIndeterminate = false
-                installProgress?.progress = pct
-            }
-            installCancel?.visibility = if (cancellable) View.VISIBLE else View.GONE
-        }
+        installBar?.show(text, pct, cancellable) { installCancelled = true }
     }
 
     private fun finishInstall(message: String) {
         installing = false
-        val ok = message.contains("已即時安裝完成") || message.contains("已放入客體") || message.contains("已匯入客體")
-        runOnUiThread {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            if (ok) {
-                // 完成線消失，不留花樣。
-                installBar?.visibility = View.GONE
-            } else {
-                installBar?.visibility = View.VISIBLE
-                installStatus?.text = message
-                installProgress?.isIndeterminate = false
-                installProgress?.progress = 100
-                installProgress?.progressTintList =
-                    android.content.res.ColorStateList.valueOf(Color.rgb(229, 115, 115))
-                installCancel?.visibility = View.GONE
-                installBar?.postDelayed({ if (!installing) installBar?.visibility = View.GONE }, 8000)
-            }
-        }
+        val ok = message.contains("已即時安裝完成") || message.contains("已放入客體") ||
+            message.contains("已匯入客體")
+        runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+        installBar?.finish(ok, message)
     }
 
     /** 下巴列按鍵（Android／iOS 共用同一形狀）：淺灰字、按壓變淡。 */
@@ -489,7 +419,8 @@ class ScreenActivity : IosGuestHost() {
                                 showInstall(
                                     if (pct >= 0) getString(R.string.host_apk_copying, pct)
                                     else getString(R.string.host_apk_copying_mb, done / 1048576.0),
-                                    if (pct >= 0) pct else null, true)
+                                    // 複製佔整體 0–70%，pm 階段接著走不定進度，線不倒退。
+                                    if (pct >= 0) pct * 70 / 100 else null, true)
                             }
                         }
                     }
