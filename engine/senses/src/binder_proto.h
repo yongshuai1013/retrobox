@@ -181,6 +181,7 @@ enum {
 
 #define FLAT_BINDER_FLAG_PRIORITY_MASK 0xff
 #define FLAT_BINDER_FLAG_ACCEPTS_FDS   0x100
+#define BINDER_BUFFER_FLAG_HAS_PARENT  0x01
 
 struct flat_binder_object {
     uint32_t type;
