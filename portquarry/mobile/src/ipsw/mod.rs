@@ -172,8 +172,7 @@ fn is_retrobox_ipsw(source: &File) -> bool {
     let mut manifest = String::new();
     archive
         .by_name("BuildManifest.plist")
-        .and_then(|mut entry| entry.read_to_string(&mut manifest).map_err(io::Error::other))
-        .is_ok()
+        .map(|mut entry| entry.read_to_string(&mut manifest).is_ok()).unwrap_or(false)
         && manifest.contains("<string>RetroBox</string>")
 }
 
@@ -188,8 +187,7 @@ fn backup_has_user_data(source: &File) -> bool {
     let mut restore = String::new();
     archive
         .by_name("Restore.plist")
-        .and_then(|mut entry| entry.read_to_string(&mut restore).map_err(io::Error::other))
-        .is_ok()
+        .map(|mut entry| entry.read_to_string(&mut restore).is_ok()).unwrap_or(false)
         && restore.contains("<key>RetroBoxUserData</key>")
         && restore.contains("<true/>")
 }
