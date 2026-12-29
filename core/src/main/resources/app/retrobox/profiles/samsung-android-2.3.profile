@@ -171,7 +171,7 @@ exec /system/bin/toolbox sleep 3600
 END
 system/etc/rb-mdwatch.sh <<END
 #!/system/bin/sh
-# Samsung 2.3 行動數據 watchdog（diag2145/2220/2239/2347/0134）：Wi-Fi
+# Samsung 2.3 行動數據 watchdog（diag2145/2220/2239/2347/0134/1025）：Wi-Fi
 # 成為預設網路後，Samsung 的 MDST 路徑把 default APN disable
 # 掉（[GsmMultiDCT] EVENT_APN_ENABLE_REQUEST 0, 0 → dataDisabled
 # teardown），之後 trySetupData 永遠 isDataAllowed=false。
@@ -180,6 +180,11 @@ system/etc/rb-mdwatch.sh <<END
 # 強制 MDST .reconnect() → enableApnType("default")。
 # 交易碼：connectivity 14=setMobileDataEnabled（AOSP 順序，
 # diag2145 shim 以 code 13/24 雙錨點驗證 Samsung 同序）。
+# v6 教訓（diag1025）：v5 的 while-read+case 解析在裝置上
+# 證實正確（mdw-<s>-<f> 與 SUCCESS/disable 週期對齊），但
+# [ "$s" = 0 ] 判斷從未觸發 toggle（s=0 事件當輪即寫出、
+# 下一行 if 卻不進）——Samsung sh 的 [ = ] 字串比較同樣
+# 不可信。v6 判斷全改 case（裝置已證實可用），不再使用 [ ]。
 # v5 教訓（diag0134）：v4 的純 shell 在 host dash/busybox 都
 # 正常，裝置上 loop 有跑（dumpsys 36 次）但 poll<=3 的事件與
 # toggle 從未觸發——Samsung sh 對 $()/$(( ))/${}/整數測試
@@ -239,40 +244,48 @@ while true; do
                 esac
                 ;;
             pdp0*)
-                if [ "$rmseen" = 0 ]; then
-                    case "$line" in
-                        *" UP "*"0.0.0.0"*) f=0 ;;
-                        *" UP "*) f=2 ;;
-                        *) f=0 ;;
-                    esac
-                fi
+                case "$rmseen" in
+                    0)
+                        case "$line" in
+                            *" UP "*"0.0.0.0"*) f=0 ;;
+                            *" UP "*) f=2 ;;
+                            *) f=0 ;;
+                        esac
+                        ;;
+                esac
                 ;;
             *)
-                if [ "$f" = 9 ]; then
-                    f=0
-                fi
+                case "$f" in
+                    9) f=0 ;;
+                esac
                 ;;
         esac
     done < "$NETF"
     echo 1 > "/dev/rb/mdw-$s-$f" 2>/dev/null
     echo "rbmdwatch: poll s=$s f=$f" >> "$LOGF" 2>/dev/null
-    if [ "$s" = 0 ]; then
-        echo 1 > "/dev/rb/mdw-tgl-$s-$f" 2>/dev/null
-        echo "rbmdwatch: toggle s=$s f=$f" >> "$LOGF" 2>/dev/null
-        setmobile 0
-        sl 2
-        setmobile 1
-        sl 10
-    fi
-    if [ "$s" = 9 ]; then
-        if [ "$f" = 0 ]; then
+    case "$s" in
+        0)
             echo 1 > "/dev/rb/mdw-tgl-$s-$f" 2>/dev/null
             echo "rbmdwatch: toggle s=$s f=$f" >> "$LOGF" 2>/dev/null
             setmobile 0
             sl 2
             setmobile 1
             sl 10
-        fi
-    fi
+            ;;
+    esac
+    case "$s" in
+        9)
+            case "$f" in
+                0)
+                    echo 1 > "/dev/rb/mdw-tgl-$s-$f" 2>/dev/null
+                    echo "rbmdwatch: toggle s=$s f=$f" >> "$LOGF" 2>/dev/null
+                    setmobile 0
+                    sl 2
+                    setmobile 1
+                    sl 10
+                    ;;
+            esac
+            ;;
+    esac
 done
 END

@@ -227,3 +227,21 @@ ROUND: diag0134——v4 在裝置上仍不 toggle（loop 跑、決策不觸發�
   全過（含 registry=0+介面殘留 UP 仍 toggle）。
 - 若 v5 的 mdw-<s>-<f> 顯示 s=2 恆定，代表 Samsung dump
   格式與 AOSP 不同，要依 radiod.log 事件反推再改解析。
+
+ROUND: diag1025——v5 解析正確但 [ = ] 判斷不觸發；框架 MDST 自我震盪
+- v5 證據：radiod.log 每輪 mdw-<s>-<f> 正確跟隨 radio 狀態
+  （s=2×10、s=0×16；f 恆 9——toolbox netcfg 在這支韌體無
+  輸出 exit 255，fallback 不可用，但 s 為權威不影響主路徑）。
+  s=0 的當輪事件寫出後，下一行 [ "$s" = 0 ] 仍不進 toggle
+  區塊（無 mdw-tgl、無 service exec、ICM code 14 ×0）。
+  case 在同腳本的解析段證實可用，故 [ = ] 字串比較列為
+  最後嫌疑（rb-dhcp 的同款測試在裝置上證據不足）。
+- v6：決策全改 case，不再使用 [ ]；其餘沿用 v5 已證實段落。
+  host dash/busybox 四案例全過。
+- 框架自身行為（diag1025）：MDST what=37 訊息 enable→
+  SUCCESS→MDST disable 的震盪週期後期收斂到約 5 秒
+  （notifyConnection 間隔 22.3→9.9→4.9→5.4→4.6s），
+  即使 watchdog 不動框架也會自己重連再拆。格子在震盪中
+  多數時間為灰是此週期決定的；v6 先讓 watchdog 真正
+  toggle 介入，實機看 mdw-tgl 後週期與格子表現再決定
+  是否直接處理 MDST 觸發源（CONNECTIVITY_ACTION 接收端）。
