@@ -702,88 +702,33 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeAppDataChange
     }
 }
 
-/// Writes every guest record and imported app archive to `output`. The caller has stopped
-/// the guest. Returns a short description of the backup.
-#[no_mangle]
-extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeExportAll<'local>(
-    mut env: JNIEnv<'local>,
-    _: JClass,
-    volume: JString,
-    documents: JString,
-    output: JString,
-    version: JString,
-) -> JString<'local> {
-    let result = (|| {
-        let volume = string(&mut env, &volume)?;
-        let documents = string(&mut env, &documents)?;
-        let output = string(&mut env, &output)?;
-        let version = string(&mut env, &version)?;
-        let summary = crate::guest_backup::export(
-            Path::new(&volume),
-            Path::new(&documents),
-            Path::new(&output),
-            &version,
-        )?;
-        env.new_string(summary).map_err(io::Error::other)
-    })();
-    match result {
-        Ok(output) => output,
-        Err(error) => {
-            report(&mut env, error);
-            JString::from(JObject::null())
-        }
-    }
-}
-
-/// Replaces every guest record and imported app archive with a backup. The caller has
-/// stopped the guest. Returns a short description of what was restored.
-#[no_mangle]
-extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeImportAll<'local>(
-    mut env: JNIEnv<'local>,
-    _: JClass,
-    volume: JString,
-    documents: JString,
-    archive: JString,
-) -> JString<'local> {
-    let result = (|| {
-        let volume = string(&mut env, &volume)?;
-        let documents = string(&mut env, &documents)?;
-        let archive = string(&mut env, &archive)?;
-        let summary = crate::guest_backup::import(
-            Path::new(&volume),
-            Path::new(&documents),
-            Path::new(&archive),
-        )?;
-        env.new_string(summary).map_err(io::Error::other)
-    })();
-    match result {
-        Ok(output) => output,
-        Err(error) => {
-            report(&mut env, error);
-            JString::from(JObject::null())
-        }
-    }
-}
-
-/// Packs the installed iOS root file system back into an IPSW-shaped
-/// archive at `output`. The caller has stopped the guest. Returns a
-/// short description of the archive.
+/// Packs the guest into one standard IPSW at `output`; with
+/// `include_data`, user data is written into the root image's
+/// /private/var. The caller has stopped the guest.
 #[no_mangle]
 extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeExportIpsw<'local>(
     mut env: JNIEnv<'local>,
-    _: JClass,
-    firmware_root: JString,
-    output: JString,
-    scratch: JString,
+    _: JClass<'local>,
+    firmware_root: JString<'local>,
+    data: JString<'local>,
+    documents: JString<'local>,
+    output: JString<'local>,
+    scratch: JString<'local>,
+    include_data: jboolean,
 ) -> JString<'local> {
     let result = (|| {
         let firmware_root = string(&mut env, &firmware_root)?;
+        let data = string(&mut env, &data)?;
+        let documents = string(&mut env, &documents)?;
         let output = string(&mut env, &output)?;
         let scratch = string(&mut env, &scratch)?;
         let summary = ipsw::export_ipsw(
             Path::new(&firmware_root),
+            Path::new(&data),
+            Path::new(&documents),
             Path::new(&output),
             Path::new(&scratch),
+            include_data != 0,
         )?;
         env.new_string(summary).map_err(io::Error::other)
     })();
@@ -792,6 +737,35 @@ extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeExportIpsw<'l
         Err(error) => {
             report(&mut env, error);
             JString::from(JObject::null())
+        }
+    }
+}
+
+/// Restores only user data from a backup IPSW into the existing guest;
+/// false when the backup carries none. The caller has stopped the guest.
+#[no_mangle]
+extern "system" fn Java_dev_portquarry_android_NativeRuntime_nativeRestoreUserData(
+    mut env: JNIEnv,
+    _: JClass,
+    descriptor: jint,
+    files_dir: JString,
+    scratch: JString,
+) -> jboolean {
+    let result = (|| {
+        let files_dir = string(&mut env, &files_dir)?;
+        let scratch = string(&mut env, &scratch)?;
+        ipsw::restore_user_data(
+            duplicate(descriptor)?,
+            Path::new(&files_dir),
+            Path::new(&scratch),
+            |_, _| {},
+        )
+    })();
+    match result {
+        Ok(restored) => jboolean::from(restored),
+        Err(error) => {
+            report(&mut env, error);
+            0
         }
     }
 }

@@ -88,9 +88,9 @@ pub(crate) fn install_file(
         copy.rewind()?;
         source = copy;
     }
-    // A RetroBox-packed IPSW (see export.rs) carries a marker entry and
-    // uses a fixed public key: no stock size/checksum to verify and no
-    // key lookup. Anything else must be the stock restore image.
+    // A RetroBox-packed IPSW (see export.rs) uses a fixed public key:
+    // no stock size/checksum to verify and no key lookup. Anything else
+    // must be the stock restore image.
     let retrobox = is_retrobox_ipsw(&source);
     let key = if retrobox {
         export::RETROBOX_KEY
@@ -161,9 +161,123 @@ fn is_retrobox_ipsw(source: &File) -> bool {
     let Ok(clone) = source.try_clone() else {
         return false;
     };
-    zip::ZipArchive::new(clone)
-        .map(|mut archive| archive.by_name(export::MARKER).is_ok())
-        .unwrap_or(false)
+    let Ok(mut archive) = zip::ZipArchive::new(clone) else {
+        return false;
+    };
+    if archive.by_name(export::MARKER).is_ok() {
+        return true;
+    }
+    // New backups carry no marker file: the BuildManifest variant and
+    // the Restore.plist user-data flag identify them.
+    let mut manifest = String::new();
+    archive
+        .by_name("BuildManifest.plist")
+        .and_then(|mut entry| entry.read_to_string(&mut manifest).map_err(io::Error::other))
+        .is_ok()
+        && manifest.contains("<string>RetroBox</string>")
+}
+
+/// Whether a RetroBox backup IPSW carries user data in /private/var.
+fn backup_has_user_data(source: &File) -> bool {
+    let Ok(clone) = source.try_clone() else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(clone) else {
+        return false;
+    };
+    let mut restore = String::new();
+    archive
+        .by_name("Restore.plist")
+        .and_then(|mut entry| entry.read_to_string(&mut restore).map_err(io::Error::other))
+        .is_ok()
+        && restore.contains("<key>RetroBoxUserData</key>")
+        && restore.contains("<true/>")
+}
+
+/// Restore only the user data (/private/var, including imported apps)
+/// from a RetroBox backup IPSW into the existing guest. The system is
+/// untouched. Returns false when the backup carries no user data, in
+/// which case nothing is overwritten. Everything is staged and checked
+/// first; a bad archive leaves the current data in place.
+pub fn restore_user_data(
+    source: File,
+    files_dir: &Path,
+    scratch: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> io::Result<bool> {
+    if !is_retrobox_ipsw(&source) {
+        return Err(invalid("所選檔案不是 RetroBox 備份 IPSW"));
+    }
+    if !backup_has_user_data(&source) {
+        return Ok(false);
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".retrobox-restore-")
+        .tempdir_in(scratch)?;
+    let mut image = tempfile::tempfile_in(scratch)?;
+    decrypt_zip(source, &export::RETROBOX_KEY, &mut image, &mut progress)?;
+    let rootfs = staging.path().join("rootfs");
+    let mut volume = hfs::Volume::read(disk::Image::read(image)?)?;
+    volume.extract(&rootfs, true, |_, _| {})?;
+    crate::archive::validate_firmware(&rootfs)?;
+    let var = rootfs.join("private/var");
+    if !var.is_dir() {
+        return Err(invalid("備份裡沒有用戶資料"));
+    }
+    // Split the staged user data from the imported app archives.
+    let staged_data = staging.path().join("ios6-data");
+    let staged_documents = staging.path().join("Documents");
+    export::copy_tree(&var, &staged_data)?;
+    let documents = staged_data.join(export::DOCUMENTS_DIR);
+    if documents.is_dir() {
+        fs::rename(&documents, &staged_documents)?;
+    } else {
+        fs::create_dir_all(&staged_documents)?;
+    }
+    swap_tree(files_dir, "ios6-data", &staged_data)?;
+    swap_tree(files_dir, "Documents", &staged_documents)?;
+    Ok(true)
+}
+
+/// Replace files_dir/name with the staged tree, keeping the old tree
+/// until the new one is in place.
+fn swap_tree(files_dir: &Path, name: &str, staged: &Path) -> io::Result<()> {
+    let current = files_dir.join(name);
+    let trash = files_dir.join(format!(".retrobox-old-{name}"));
+    if trash.symlink_metadata().is_ok() {
+        remove_tree(&trash)?;
+    }
+    let had_current = current.symlink_metadata().is_ok();
+    if had_current {
+        fs::rename(&current, &trash)?;
+    }
+    // Staging may live on another file system; copy when rename fails.
+    let placed = fs::rename(staged, &current).or_else(|_| {
+        export::copy_tree(staged, &current).and_then(|()| remove_tree(staged))
+    });
+    match placed {
+        Ok(()) => {
+            if had_current {
+                remove_tree(&trash)?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if had_current && current.symlink_metadata().is_err() {
+                let _ = fs::rename(&trash, &current);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn remove_tree(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn parse_key(text: &str) -> io::Result<[u8; 36]> {

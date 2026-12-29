@@ -1,14 +1,17 @@
-//! Pack the installed iOS 6 root file system back into an IPSW-shaped
-//! archive: a zip holding Restore.plist / BuildManifest.plist and one
-//! encrcdsa-encrypted UDZO root image, the same shape the importer reads.
+//! Pack the installed iOS 6 guest into one standard IPSW archive: a zip
+//! holding Restore.plist / BuildManifest.plist and one encrcdsa-encrypted
+//! UDZO root image (the rootfs dmg component), the same shape the
+//! importer reads. When user data is included it is written into that
+//! same root image under /private/var; imported app archives live under
+//! /private/var/RetroBoxDocuments. Restore.plist records whether user
+//! data is present. No marker file, no second archive.
 //!
 //! The HFS+ volume and the UDIF container are written by fstool
 //! (KarpelesLab/fstool, MIT); the encrcdsa wrapper uses the fixed,
 //! public RetroBox key below — it is format compatibility, not
 //! protection. This is not an Apple-signed restore image and cannot be
 //! restored onto real hardware; RetroBox's own importer recognises the
-//! RetroBoxIPSW.plist marker and skips the stock size/checksum/key
-//! lookup for it.
+//! BuildManifest variant and skips the stock size/checksum/key lookup.
 
 use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
@@ -17,12 +20,15 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
-/// Marker entry that tells the importer this is a RetroBox-packed IPSW.
-/// It is written first so the host can spot it without scanning the
-/// whole archive.
+/// Marker entry older RetroBox-packed IPSWs carry. New backups do not
+/// write it; the importer still recognises it for those archives.
 pub(crate) const MARKER: &str = "RetroBoxIPSW.plist";
+
+/// Imported app archives inside the root image's user data area.
+pub(crate) const DOCUMENTS_DIR: &str = "RetroBoxDocuments";
 
 /// Fixed encrcdsa key (16-byte AES key + 20-byte HMAC key) for
 /// RetroBox-packed root images. Public by design; see module docs.
@@ -31,23 +37,88 @@ pub(crate) const RETROBOX_KEY: [u8; 36] = *b"RetroBoxIPSW-rootfs-key-v1-00000000
 const BLOCK: u64 = 4096;
 const HEADER: u64 = 76;
 
-pub fn export_ipsw(root: &Path, output: &Path, scratch: &Path) -> io::Result<String> {
+pub fn export_ipsw(
+    root: &Path,
+    data: &Path,
+    documents: &Path,
+    output: &Path,
+    scratch: &Path,
+    include_data: bool,
+) -> io::Result<String> {
     crate::archive::validate_firmware(root)?;
-    let tree = tree_bytes(root)?;
     let work = tempfile::Builder::new()
         .prefix(".retrobox-ipsw-")
         .tempdir_in(scratch)?;
+    // Stage a merged tree: the system, with /private/var replaced by the
+    // guest's user data when requested. Hard links keep staging cheap;
+    // entries are only added or removed, never written through.
+    let staged = work.path().join("rootfs");
+    copy_tree(root, &staged)?;
+    if include_data {
+        let var = staged.join("private/var");
+        remove_entry(&var)?;
+        if let Some(parent) = var.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if data.is_dir() {
+            copy_tree(data, &var)?;
+        } else {
+            fs::create_dir_all(&var)?;
+        }
+        if documents.is_dir() {
+            copy_tree(documents, &var.join(DOCUMENTS_DIR))?;
+        }
+    }
+    let tree = tree_bytes(&staged)?;
     let raw = work.path().join("rootfs.raw");
-    build_hfs(root, &raw, tree)?;
+    build_hfs(&staged, &raw, tree)?;
     let dmg = work.path().join("rootfs.dmg");
     write_udif(&raw, &dmg)?;
     let _ = fs::remove_file(&raw);
     let encrypted = work.path().join("rootfs.enc");
     encrypt(&dmg, &encrypted)?;
     let _ = fs::remove_file(&dmg);
-    write_zip(&encrypted, output)?;
+    write_zip(&encrypted, output, include_data)?;
     let bytes = output.metadata()?.len();
     Ok(format!("{:.0} MB", bytes as f64 / 1_000_000.0))
+}
+
+/// Copy a tree preserving symlinks and modes; regular files are hard
+/// linked when possible so staging a whole rootfs stays cheap.
+pub(crate) fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    let meta = source.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        return symlink(fs::read_link(source)?, destination);
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        fs::set_permissions(destination, fs::Permissions::from_mode(meta.permissions().mode()))?;
+        return Ok(());
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::hard_link(source, destination).is_err() {
+        fs::copy(source, destination)?;
+        fs::set_permissions(destination, fs::Permissions::from_mode(meta.permissions().mode()))?;
+    }
+    Ok(())
+}
+
+fn remove_entry(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Bytes the tree will occupy, counting hard links once and adding a
@@ -166,16 +237,19 @@ fn encrypt(dmg: &Path, encrypted: &Path) -> io::Result<()> {
     sink.flush()
 }
 
-fn write_zip(encrypted: &Path, output: &Path) -> io::Result<()> {
+fn write_zip(encrypted: &Path, output: &Path, include_data: bool) -> io::Result<()> {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
         .large_file(true);
     let mut zip = ZipWriter::new(File::create(output)?);
+    let restore = RESTORE_PLIST.replace(
+        "USER_DATA_FLAG",
+        if include_data { "<true/>" } else { "<false/>" },
+    );
     for (name, text) in [
-        (MARKER, MARKER_PLIST),
-        ("Restore.plist", RESTORE_PLIST),
+        ("Restore.plist", restore.as_str()),
         ("BuildManifest.plist", BUILD_MANIFEST_PLIST),
     ] {
         zip.start_file(name, options).map_err(io::Error::other)?;
@@ -187,26 +261,6 @@ fn write_zip(encrypted: &Path, output: &Path) -> io::Result<()> {
     zip.finish().map_err(io::Error::other)?;
     Ok(())
 }
-
-const MARKER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Format</key>
-	<string>RetroBoxIPSW</string>
-	<key>FormatVersion</key>
-	<integer>1</integer>
-	<key>ProductType</key>
-	<string>iPhone3,1</string>
-	<key>ProductVersion</key>
-	<string>6.0</string>
-	<key>ProductBuildVersion</key>
-	<string>10A403</string>
-	<key>Note</key>
-	<string>Packed by RetroBox from its installed iOS 6 root file system (HFS+ via fstool, UDZO, encrcdsa with a fixed public key). Not Apple-signed; cannot be restored onto real hardware. Import it back into RetroBox to rebuild the guest. User records and imported apps are not included; use the .pqbackup backup for those.</string>
-</dict>
-</plist>
-"#;
 
 const RESTORE_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -222,6 +276,8 @@ const RESTORE_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<string>Erase</string>
 	<key>SystemPartitionPadding</key>
 	<integer>80</integer>
+	<key>RetroBoxUserData</key>
+	USER_DATA_FLAG
 </dict>
 </plist>
 "#;

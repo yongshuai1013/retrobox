@@ -30,14 +30,12 @@ final class NativeRuntime {
     static native String[] nativeAppDetails(String application, String volume, String storage) throws IOException;
     static native String nativeAppDataChange(int action, String volume, String storage, String identifier)
         throws IOException;
-    /** Writes every guest record and imported app archive to output. Stop the guest first. */
-    static native String nativeExportAll(String volume, String documents, String output, String version)
+    /** Packs the guest into one standard IPSW; includeData writes user data into /private/var. */
+    static native String nativeExportIpsw(String firmwareRoot, String data, String documents,
+                                          String output, String scratch, boolean includeData)
         throws IOException;
-    /** Replaces every guest record and imported app archive with a backup. Stop the guest first. */
-    static native String nativeImportAll(String volume, String documents, String archive)
-        throws IOException;
-    /** Packs the installed iOS rootfs back into an IPSW-shaped archive. Stop the guest first. */
-    static native String nativeExportIpsw(String firmwareRoot, String output, String scratch)
+    /** Restores only user data from a backup IPSW; false when it carries none. */
+    static native boolean nativeRestoreUserData(int fd, String filesDir, String scratch)
         throws IOException;
 
     /** The imported app SpringBoard was asked to delete, or null. */
